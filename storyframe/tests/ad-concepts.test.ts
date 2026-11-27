@@ -722,6 +722,15 @@ describe("grounded ad concepts", () => {
     expect(variants.variants.map((variant) => variant.hook)).toEqual(selected.manifest!.hooks);
     expect(provider.videoSubmits).toHaveLength(3);
 
+    // A retry with the same key replays all three slots without a new provider call.
+    const replayed = await apiRequest(testApp.url, `/api/ad-concepts/${created.id}/variants`, {
+      method: "POST",
+      headers: { "Idempotency-Key": "variants-route-test-key" },
+      body: JSON.stringify({ projectRevision: updated.version }),
+    });
+    expect(replayed.status).toBe(202);
+    expect(provider.videoSubmits).toHaveLength(3);
+
     for (const [index, movie] of provider.videoSubmits.entries()) {
       expect(movie.resolution).toBe("instagram-story");
       expect(movie.elements).toContainEqual({
@@ -737,6 +746,54 @@ describe("grounded ad concepts", () => {
         duration: -2,
       });
     }
+  });
+
+  it("refuses the whole variant batch before any reservation when its total cost exceeds the budget", async () => {
+    const provider = stubProvider();
+    const testApp = await startTestServer({
+      fetchImpl: provider.impl,
+      env: {
+        JSON2VIDEO_API_KEY: "json2video-test-key",
+        VIDEO_SWEEP_INTERVAL_MS: "0",
+        // Three 15-second variants need 45 credits; this account has 30.
+        VIDEO_DAILY_CREDITS_PER_USER: "30",
+      },
+    });
+    app = testApp;
+    const project = await createProject(testApp);
+    seedImage(testApp, ASSET_ID, project.id);
+    seedImage(testApp, LOGO_ID, project.id);
+    const product = await createProduct(testApp);
+    const campaign = await createCampaign(testApp, product.id, USER_A.token, project.id);
+    provider.replies.push(conceptReply(product.approvedClaims[0].id));
+
+    const created = ((
+      await (await generate(testApp, product.id, campaign.id)).json()
+    ) as { conceptSet: ProductAdConceptRecord }).conceptSet;
+    await apiRequest(testApp.url, `/api/ad-concepts/${created.id}/select`, {
+      method: "POST",
+      body: JSON.stringify({ index: 0 }),
+    });
+    const applied = await apiRequest(testApp.url, `/api/ad-concepts/${created.id}/project`, {
+      method: "POST",
+      body: "{}",
+    });
+    expect(applied.status).toBe(200);
+    const projectRevision = ((await applied.json()) as { projectRevision: number }).projectRevision;
+
+    const variantsResponse = await apiRequest(testApp.url, `/api/ad-concepts/${created.id}/variants`, {
+      method: "POST",
+      headers: { "Idempotency-Key": "variants-budget-test-key" },
+      body: JSON.stringify({ projectRevision }),
+    });
+    expect(variantsResponse.status).toBe(429);
+    expect(((await variantsResponse.json()) as { error: { code: string } }).error.code).toBe(
+      "VIDEO_BUDGET_EXCEEDED",
+    );
+    expect(provider.videoSubmits).toHaveLength(0);
+    expect(testApp.supabase.renders).toHaveLength(0);
+    expect(testApp.supabase.jobs).toHaveLength(0);
+    expect(testApp.supabase.videoUsage).toHaveLength(0);
   });
 
   it("revalidates catalog images before a paid generation and before freezing a manifest", async () => {

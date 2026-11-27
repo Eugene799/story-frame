@@ -164,7 +164,10 @@ afterEach(async () => {
 async function startExportApp(
   providerOptions: Partial<FakeProvider> = {},
   env: Record<string, string> = {},
-  supabase: { missingVariantIndex?: boolean } = {},
+  supabase: {
+    missingVariantIndex?: boolean | "render_snapshots" | "provider_jobs";
+    variantSchemaUnavailable?: boolean;
+  } = {},
 ): Promise<{ app: TestApp; provider: FakeProvider }> {
   const { provider, fetchImpl } = fakeProvider(providerOptions);
   const app = await startTestServer({
@@ -252,8 +255,12 @@ async function awaitStatus(
 }
 
 describe("video exports", () => {
-  it("refuses an export before spending when the variant migration is missing", async () => {
-    const { app, provider } = await startExportApp({}, {}, { missingVariantIndex: true });
+  it.each([
+    ["render_snapshots", { missingVariantIndex: true }, "VIDEO_SCHEMA_OUTDATED"],
+    ["provider_jobs", { missingVariantIndex: "provider_jobs" }, "VIDEO_SCHEMA_OUTDATED"],
+    ["an unknown schema response", { variantSchemaUnavailable: true }, "VIDEO_STORE_UNAVAILABLE"],
+  ] as const)("refuses an export before spending when %s is not ready", async (_label, supabase, code) => {
+    const { app, provider } = await startExportApp({}, {}, supabase);
     const project = await createProject(
       app,
       exportDocument([approvedScene({ id: "a", durationSeconds: 5 })]),
@@ -262,7 +269,7 @@ describe("video exports", () => {
     const submitted = await exportRequest(app, project.id, project.version);
     expect(submitted.status).toBe(503);
     const body = (await submitted.json()) as { error: { code: string } };
-    expect(body.error.code).toBe("VIDEO_SCHEMA_OUTDATED");
+    expect(body.error.code).toBe(code);
     expect(provider.submits).toBe(0);
     expect(app.supabase.renders).toHaveLength(0);
     expect(app.supabase.jobs).toHaveLength(0);

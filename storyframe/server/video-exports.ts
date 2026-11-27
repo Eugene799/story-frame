@@ -245,8 +245,8 @@ export interface VideoExportUpdate {
 export interface VideoExportStore {
   findByIdempotencyKey(ownerId: string, key: string): Promise<VideoExportRecord | null>;
   findLive(ownerId: string, projectId: string): Promise<VideoExportRecord | null>;
-  /** False when the Phase 11 variant_index column is absent. */
-  hasVariantSlot(): Promise<boolean>;
+  /** Checks both tables the Phase 11 variant migration touches. */
+  probeVariantSchema(): Promise<{ ready: true } | { ready: false; missingColumn: string }>;
   create(ownerId: string, projectId: string, write: VideoExportWrite): Promise<VideoExportRecord>;
   get(ownerId: string, projectId: string, exportId: string): Promise<VideoExportRecord>;
   list(ownerId: string, projectId: string, limit: number): Promise<VideoExportRecord[]>;
@@ -561,19 +561,30 @@ export function createSupabaseVideoExportStore(
       return found.length === 0 ? null : toRecord(found[0]);
     },
 
-    async hasVariantSlot() {
-      const { status } = await raw(
-        url("render_snapshots", { select: "variant_index", limit: "1" }),
-        { headers: readHeaders },
-        "the export schema read",
-      );
-      if (status >= 200 && status < 300) return true;
-      if (status === 400 || status === 404) return false;
-      throw new ApiError(
-        503,
-        "VIDEO_STORE_UNAVAILABLE",
-        `The video export store rejected the schema read (HTTP ${status}).`,
-      );
+    async probeVariantSchema() {
+      // Both columns come from the same migration. A partial apply must fail
+      // here, before a reservation, rather than after the first render row.
+      for (const table of ["render_snapshots", "provider_jobs"] as const) {
+        const { status, payload } = await raw(
+          url(table, { select: "variant_index", limit: "1" }),
+          { headers: readHeaders },
+          `the ${table} schema read`,
+        );
+        if (status >= 200 && status < 300) continue;
+        const detail = isRecord(payload) ? payload : null;
+        // PostgREST reports an unknown selected column as 42703. Anything else
+        // (including a missing table or a wrong URL) is an outage, not a
+        // migration signal, and must not be reported as schema-outdated.
+        if (status === 400 && detail?.code === "42703") {
+          return { ready: false as const, missingColumn: `${table}.variant_index` };
+        }
+        throw new ApiError(
+          503,
+          "VIDEO_STORE_UNAVAILABLE",
+          `The video export store rejected the ${table} schema read (HTTP ${status}).`,
+        );
+      }
+      return { ready: true as const };
     },
 
     async create(ownerId, projectId, write) {
@@ -900,6 +911,13 @@ export interface VideoExportService {
     idempotencyKey: string,
     options?: VideoExportSubmitOptions,
   ): Promise<VideoExportSubmitResult>;
+  /** A read-only check for a multi-variant batch, before any reservation. */
+  assertBatchBudget(
+    ownerId: string,
+    projectId: string,
+    projectRevision: number,
+    idempotencyKeys: readonly string[],
+  ): Promise<void>;
   list(ownerId: string, projectId: string): Promise<{ exports: VideoExportRecord[]; usage: VideoUsageSummary }>;
   get(ownerId: string, projectId: string, exportId: string): Promise<VideoExportDetail>;
   playback(ownerId: string, projectId: string, exportId: string): Promise<VideoExportPlayback>;
@@ -941,18 +959,67 @@ export function createVideoExportService(deps: VideoExportDeps): VideoExportServ
   let sweeping: Promise<void> | null = null;
   // A successful probe is stable for this process; a failed one is retried on
   // the next submit so applying the migration does not require a restart.
-  let variantSlotReady = false;
+  let variantSchemaReady = false;
 
-  async function assertVariantSlotReady(): Promise<void> {
-    if (variantSlotReady) return;
-    if (!(await deps.store.hasVariantSlot())) {
+  async function assertVariantSchemaReady(): Promise<void> {
+    if (variantSchemaReady) return;
+    const probe = await deps.store.probeVariantSchema();
+    if (!probe.ready) {
       throw new ApiError(
         503,
         "VIDEO_SCHEMA_OUTDATED",
-        "The video export database is missing the Phase 11 variant_index column. Apply migration 20261127130000_allow_ad_concept_variants.sql before exporting.",
+        `The video export database is missing ${probe.missingColumn}. Apply migration 20261127130000_allow_ad_concept_variants.sql before exporting.`,
       );
     }
-    variantSlotReady = true;
+    variantSchemaReady = true;
+  }
+
+  /**
+   * Checks the whole batch's credit need before the first variant creates a
+   * reservation. Already-submitted variants are skipped, so retrying a partial
+   * batch only asks for the slots that are still missing.
+   */
+  async function assertBatchBudget(
+    ownerId: string,
+    projectId: string,
+    projectRevision: number,
+    idempotencyKeys: readonly string[],
+  ): Promise<void> {
+    await assertVariantSchemaReady();
+    const project = await deps.projects.get(ownerId, projectId);
+    if (project.version !== projectRevision) {
+      throw new ApiError(
+        409,
+        "PROJECT_REVISION_NOT_FOUND",
+        "projectRevision must be the project's saved revision. Save the project, then export.",
+      );
+    }
+    let missing = 0;
+    for (const key of idempotencyKeys) {
+      const existing = await deps.store.findByIdempotencyKey(ownerId, key);
+      if (existing) {
+        if (existing.projectId !== projectId) {
+          throw new ApiError(404, "VIDEO_EXPORT_NOT_FOUND", EXPORT_NOT_FOUND);
+        }
+        continue;
+      }
+      missing += 1;
+    }
+    // A full replay needs no new credits and no fresh render validation.
+    if (missing === 0) return;
+
+    const timelineSeconds = assertRenderableDocument(project.document, limits.maxSeconds);
+    const creditsPerVariant = Math.ceil(timelineSeconds * VIDEO_CREDITS_PER_SECOND);
+    const usage = await usageSummary(ownerId);
+    if (usage.creditsLimit === null) return;
+    const required = creditsPerVariant * missing;
+    if (usage.creditsUsed + required <= usage.creditsLimit) return;
+    const remaining = Math.max(0, usage.creditsLimit - usage.creditsUsed);
+    throw new ApiError(
+      429,
+      "VIDEO_BUDGET_EXCEEDED",
+      `This batch needs ${required} video credits for ${missing} variant${missing === 1 ? "" : "s"}, but only ${remaining} of ${usage.creditsLimit} remain in the spend window.`,
+    );
   }
 
   function providerOptions(): Json2VideoRequestOptions {
@@ -1630,7 +1697,7 @@ export function createVideoExportService(deps: VideoExportDeps): VideoExportServ
         "JSON2Video export is disabled because JSON2VIDEO_API_KEY is not configured.",
       );
     }
-    await assertVariantSlotReady();
+    await assertVariantSchemaReady();
     if (submitting.has(ownerId)) {
       throw new ApiError(
         429,
@@ -1884,6 +1951,7 @@ export function createVideoExportService(deps: VideoExportDeps): VideoExportServ
 
   return {
     submit,
+    assertBatchBudget,
     list: async (ownerId, projectId) => ({
       exports: await deps.store.list(ownerId, projectId, 50),
       usage: await usageSummary(ownerId),

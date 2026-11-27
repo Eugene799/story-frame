@@ -2739,6 +2739,12 @@ export function createStoryframeServer(options: ServerOptions = {}): Server {
 
     const idempotencyKey = readIdempotencyKey(request);
     const service = requireVideoExports();
+    const variantKeys = manifest.hooks.map(
+      (_, index) => `${idempotencyKey.slice(0, 120)}:v${index}`,
+    );
+    // A short budget must fail before the first variant queues, not after two
+    // paid renders and a third reservation refusal.
+    await service.assertBatchBudget(user.id, project.id, project.version, variantKeys);
     const variants: ProductAdVariantExport[] = [];
     let usage: VideoUsageSummary | null = null;
     for (const [index, hook] of manifest.hooks.entries()) {
@@ -2746,7 +2752,7 @@ export function createStoryframeServer(options: ServerOptions = {}): Server {
         user.id,
         project.id,
         { projectRevision: project.version },
-        `${idempotencyKey.slice(0, 120)}:v${index}`,
+        variantKeys[index],
         { allowLive: true, variant: { index, hook, conceptId: manifest.conceptId } },
       );
       usage = result.usage;
