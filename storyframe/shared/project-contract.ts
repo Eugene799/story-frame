@@ -1,3 +1,5 @@
+import type { CampaignAspectRatio } from "./product-contract";
+
 /** Version of the stored project document shape. Bump this when the shape changes. */
 export const PROJECT_SCHEMA_VERSION = 2;
 
@@ -49,6 +51,23 @@ export interface ProjectStoryNotes {
   continuity: string;
 }
 
+/**
+ * Phase 11 ad metadata applied with a selected manifest. It carries the frozen
+ * facts the render needs but the scenes cannot express: the campaign ratio, the
+ * exact price/currency, and the product logo that must overlay the video.
+ */
+export interface ProjectProductAd {
+  conceptId: string;
+  productId: string;
+  campaignId: string;
+  snapshotHash: string;
+  logoMediaId: string | null;
+  price: number;
+  currency: string;
+  aspectRatio: CampaignAspectRatio;
+  cta: string;
+}
+
 /** Document v2: Phase 4 brief, scenes, locks, approvals, and optional story notes. */
 export interface ProjectDocumentV2 {
   schemaVersion: 2;
@@ -57,6 +76,8 @@ export interface ProjectDocumentV2 {
   scenes: ProjectScene[];
   /** Fiction notes are optional so existing schema 2 rows stay readable. */
   storyNotes?: ProjectStoryNotes;
+  /** Present only on a project that rendered an applied product-ad manifest. */
+  productAd?: ProjectProductAd;
 }
 
 /** Document v1, kept so rows written before Phase 4 remain readable. */

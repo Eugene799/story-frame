@@ -71,8 +71,20 @@ export interface Json2VideoVisualElement {
 export interface Json2VideoTextElement {
   type: "text";
   text: string;
-  x: "center";
-  y: "bottom";
+  x?: "center" | "left" | "right";
+  y?: "bottom" | "top" | "center";
+  position?: "top-left" | "top-center" | "top-right" | "bottom-left" | "bottom-center" | "bottom-right";
+  duration?: -2;
+}
+
+/** Movie-level image overlay; it sits above every scene, so it can be a logo. */
+export interface Json2VideoImageElement {
+  type: "image";
+  src: string;
+  duration: -2;
+  resize: "contain";
+  position: "top-right";
+  width: number;
 }
 
 export interface Json2VideoAudioElement {
@@ -87,6 +99,7 @@ export interface Json2VideoAudioElement {
 export type Json2VideoElement =
   | Json2VideoVisualElement
   | Json2VideoTextElement
+  | Json2VideoImageElement
   | Json2VideoAudioElement;
 
 export interface Json2VideoScene {
@@ -100,7 +113,8 @@ export interface Json2VideoMovie {
   /** Correlates a poll result with our own row; hyphenated, as the API requires. */
   "client-data": { renderId: string; projectRevision: number };
   scenes: Json2VideoScene[];
-  elements?: Json2VideoAudioElement[];
+  /** Movie-level overlays (audio, hook, price, logo) that cover every scene. */
+  elements?: Json2VideoElement[];
 }
 
 /** One scene's chosen visual, already resolved to a presigned GET URL. */
@@ -125,6 +139,10 @@ export interface BuildVideoMovieInput {
   visuals: Readonly<Record<string, VideoRenderVisual>>;
   narration: VideoRenderAudio | null;
   music: VideoRenderAudio | null;
+  /** A product logo that must be visible for the whole movie. */
+  logo?: VideoRenderVisual | null;
+  /** The variant's hook, overlaid above the scenes when present. */
+  hookText?: string | null;
 }
 
 export interface BuiltVideoMovie {
@@ -253,6 +271,52 @@ function visualElement(visual: VideoRenderVisual): Json2VideoVisualElement {
   };
 }
 
+/**
+ * Campaign ratios map to the provider's own presets. A provider preset is used
+ * instead of a custom canvas so the export's aspect ratio cannot disagree with
+ * the campaign; `full-hd` remains the fallback for a project without ad facts.
+ */
+export function resolutionForAspectRatio(ratio: string): VideoResolution | null {
+  switch (ratio) {
+    case "16:9":
+      return "full-hd";
+    case "9:16":
+      return "instagram-story";
+    case "1:1":
+      return "squared";
+    case "4:5":
+      return "instagram-feed";
+    default:
+      return null;
+  }
+}
+
+function overlayText(text: string, position: Json2VideoTextElement["position"]): Json2VideoTextElement {
+  return { type: "text", text, position, duration: -2 };
+}
+
+function logoElement(logo: VideoRenderVisual): Json2VideoImageElement {
+  assertHttpsUrl(logo.url);
+  return {
+    type: "image",
+    src: logo.url,
+    duration: -2,
+    resize: "contain",
+    position: "top-right",
+    width: 160,
+  };
+}
+
+/** The exact structured price the catalog approved, or null for a plain video. */
+function priceOverlayText(document: ProjectDocumentV2): string | null {
+  const ad = document.productAd;
+  if (!ad) return null;
+  if (!Number.isFinite(ad.price) || ad.price < 0 || !/^[A-Z]{3}$/.test(ad.currency)) {
+    throw new ApiError(422, "VIDEO_INPUT_INVALID", "The applied ad price is not usable.");
+  }
+  return `${ad.price.toFixed(2)} ${ad.currency}`;
+}
+
 function audioElement(audio: VideoRenderAudio, loop: boolean): Json2VideoAudioElement {
   assertHttpsUrl(audio.url);
   if (!Number.isFinite(audio.volume) || audio.volume < 0 || audio.volume > 10) {
@@ -303,9 +367,25 @@ export function buildVideoMovie(input: BuildVideoMovieInput): BuiltVideoMovie {
     return { duration: round3(scene.durationSeconds), elements };
   });
 
-  const movieElements: Json2VideoAudioElement[] = [];
+  const movieElements: Json2VideoElement[] = [];
   if (input.narration) movieElements.push(audioElement(input.narration, false));
   if (input.music) movieElements.push(audioElement(input.music, true));
+
+  const hook = input.hookText?.trim() ?? "";
+  if (hook.length > 0) {
+    if (Array.from(hook).length > VIDEO_TEXT_MAX_CHARS) {
+      throw new ApiError(
+        422,
+        "VIDEO_TEXT_TOO_LONG",
+        `A variant hook is limited to ${VIDEO_TEXT_MAX_CHARS} characters.`,
+      );
+    }
+    movieElements.push(overlayText(hook, "top-center"));
+  }
+
+  const price = priceOverlayText(input.document);
+  if (price) movieElements.push(overlayText(price, "top-left"));
+  if (input.logo) movieElements.push(logoElement(input.logo));
 
   const movie: Json2VideoMovie = {
     resolution: input.resolution,

@@ -169,6 +169,8 @@ function conceptSetFixture(status: "proposed" | "selected"): ProductAdConceptRec
             totalSeconds: 15,
             aspectRatio: "16:9",
             durationSeconds: 15,
+            price: CAMPAIGN.price,
+            currency: CAMPAIGN.currency,
             callToAction: CAMPAIGN.cta,
             destination: CAMPAIGN.destination,
             disclaimer: "",

@@ -6,6 +6,7 @@ import {
   type BriefMode,
   type ProjectBrief,
   type ProjectDocumentV2,
+  type ProjectProductAd,
   type ProjectRecord,
   type ProjectRevisionSummary,
   type ProjectScene,
@@ -296,11 +297,67 @@ function parseScene(value: unknown, index: number): ProjectScene {
   };
 }
 
+const ASPECT_RATIOS = ["16:9", "9:16", "1:1", "4:5"] as const;
+
+/** Validates the frozen ad facts applied with a manifest. */
+function parseProductAd(value: unknown): ProjectProductAd {
+  if (!isRecord(value)) {
+    throw new ApiError(400, "INVALID_PROJECT", "document.productAd must be an object.");
+  }
+  requireExactKeys(
+    value,
+    [
+      "conceptId",
+      "productId",
+      "campaignId",
+      "snapshotHash",
+      "logoMediaId",
+      "price",
+      "currency",
+      "aspectRatio",
+      "cta",
+    ],
+    "document.productAd",
+  );
+
+  const logoMediaId = value.logoMediaId;
+  if (
+    logoMediaId !== null &&
+    (typeof logoMediaId !== "string" || logoMediaId.length === 0 || logoMediaId.length > PROJECT_LIMITS.assetIdChars)
+  ) {
+    throw new ApiError(400, "INVALID_PROJECT", "document.productAd.logoMediaId must be a media id or null.");
+  }
+  const currency = readBoundedText(value.currency, "document.productAd.currency", 3);
+  if (!/^[A-Z]{3}$/.test(currency)) {
+    throw new ApiError(400, "INVALID_PROJECT", "document.productAd.currency must be a three-letter code.");
+  }
+  const aspectRatio = value.aspectRatio;
+  if (typeof aspectRatio !== "string" || !(ASPECT_RATIOS as readonly string[]).includes(aspectRatio)) {
+    throw new ApiError(400, "INVALID_PROJECT", "document.productAd.aspectRatio is not supported.");
+  }
+
+  return {
+    conceptId: readBoundedText(value.conceptId, "document.productAd.conceptId", 64),
+    productId: readBoundedText(value.productId, "document.productAd.productId", 64),
+    campaignId: readBoundedText(value.campaignId, "document.productAd.campaignId", 64),
+    snapshotHash: readBoundedText(value.snapshotHash, "document.productAd.snapshotHash", 64),
+    logoMediaId: logoMediaId as string | null,
+    price: readBoundedNumber(value.price, "document.productAd.price", 0, 1_000_000_000),
+    currency,
+    aspectRatio: aspectRatio as ProjectProductAd["aspectRatio"],
+    cta: readBoundedText(value.cta, "document.productAd.cta", 200),
+  };
+}
+
 function parseDocumentValue(value: unknown): ProjectDocumentV2 {
   if (!isRecord(value)) {
     throw new ApiError(400, "INVALID_PROJECT", "document must be an object.");
   }
-  requireExactKeys(value, ["schemaVersion", "summary", "brief", "scenes", "storyNotes"], "document");
+  requireExactKeys(
+    value,
+    ["schemaVersion", "summary", "brief", "scenes", "storyNotes", "productAd"],
+    "document",
+  );
 
   if (value.schemaVersion !== PROJECT_SCHEMA_VERSION) {
     throw new ApiError(
@@ -333,12 +390,14 @@ function parseDocumentValue(value: unknown): ProjectDocumentV2 {
   }
 
   const storyNotes = parseStoryNotes(value.storyNotes);
+  const productAd = value.productAd === undefined ? undefined : parseProductAd(value.productAd);
   return {
     schemaVersion: PROJECT_SCHEMA_VERSION,
     summary,
     brief: parseBrief(value.brief),
     scenes: parsed,
     ...(storyNotes === undefined ? {} : { storyNotes }),
+    ...(productAd === undefined ? {} : { productAd }),
   };
 }
 

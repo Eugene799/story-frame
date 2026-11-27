@@ -73,7 +73,8 @@ import {
   type AdConceptStore,
 } from "./ad-concepts";
 import { manifestMediaIds, mergeAdConceptScenes } from "./ad-concept-project";
-import { AD_CONCEPT_LIMITS } from "../shared/ad-concept-contract";
+import { AD_CONCEPT_LIMITS, type ProductAdVariantExport } from "../shared/ad-concept-contract";
+import type { VideoUsageSummary } from "../shared/video-contract";
 import { ApiError } from "./api-error";
 import type { MediaKind, MediaRecord } from "../shared/media-contract";
 import type { ProductRecord } from "../shared/product-contract";
@@ -2028,9 +2029,14 @@ export function createStoryframeServer(options: ServerOptions = {}): Server {
   async function assertReadySceneAssets(
     ownerId: string,
     projectId: string,
-    document: { scenes: { assetIds: string[] }[] },
+    document: {
+      scenes: { assetIds: string[] }[];
+      productAd?: { logoMediaId: string | null };
+    },
   ): Promise<void> {
     const assetIds = [...new Set(document.scenes.flatMap((scene) => scene.assetIds))];
+    const logoId = document.productAd?.logoMediaId ?? null;
+    if (logoId && !assetIds.includes(logoId)) assetIds.push(logoId);
     const malformed = assetIds.find((assetId) => !isMediaId(assetId));
     if (malformed) {
       throw new HttpError(422, "MEDIA_ASSET_INVALID", `Scene asset id ${malformed} is not a valid media id.`);
@@ -2660,6 +2666,96 @@ export function createStoryframeServer(options: ServerOptions = {}): Server {
     sendJson(response, 200, { ok: true, project: updated, projectRevision: updated.version });
   }
 
+  /**
+   * Renders the selected concept's three hooks from the same applied document.
+   * The scenes, narration, logo, ratio, and price are identical across the
+   * three movies; only the movie-level hook overlay changes, so a variant can
+   * never silently rewrite approved copy.
+   */
+  async function handleAdConceptVariants(
+    request: IncomingMessage,
+    response: ServerResponse,
+    user: AuthenticatedUser,
+    conceptSetId: string,
+  ): Promise<void> {
+    const conceptSet = await requireAdConcepts().getAdConceptSet(user.id, conceptSetId);
+    if (!conceptSet) {
+      throw new HttpError(404, "AD_CONCEPT_NOT_FOUND", AD_CONCEPT_NOT_FOUND_MESSAGE);
+    }
+    if (conceptSet.status !== "selected" || !conceptSet.manifest) {
+      throw new HttpError(
+        409,
+        "AD_CONCEPT_NOT_SELECTED",
+        "Select a concept before exporting its variants.",
+      );
+    }
+    if (hashAdSnapshot(conceptSet.snapshot) !== conceptSet.snapshotHash) {
+      throw new HttpError(
+        503,
+        "AD_CONCEPT_SNAPSHOT_INVALID",
+        "The frozen product snapshot does not match its recorded hash.",
+      );
+    }
+    const manifest = conceptSet.manifest;
+    if (!manifest.projectId) {
+      throw new HttpError(
+        409,
+        "AD_CONCEPT_PROJECT_REQUIRED",
+        "This campaign does not name a project. Set the campaign's projectId so the ad renders into the project that holds its product images.",
+      );
+    }
+
+    const input = parseVideoExportInput(await readJsonBody(request, PROJECT_LIMITS.bodyBytes));
+    const project = await requireProjects().get(user.id, manifest.projectId);
+    if (project.version !== input.projectRevision) {
+      throw new HttpError(
+        409,
+        "PROJECT_REVISION_NOT_FOUND",
+        "projectRevision must be the project's saved revision. Apply the manifest, then export its variants.",
+      );
+    }
+    const applied = project.document.productAd;
+    if (
+      !applied ||
+      applied.conceptId !== manifest.conceptId ||
+      applied.snapshotHash !== manifest.snapshotHash ||
+      applied.productId !== manifest.productId ||
+      applied.campaignId !== manifest.campaignId ||
+      applied.logoMediaId !== manifest.logoMediaId ||
+      applied.price !== manifest.price ||
+      applied.currency !== manifest.currency ||
+      applied.aspectRatio !== manifest.aspectRatio ||
+      applied.cta !== manifest.callToAction
+    ) {
+      throw new HttpError(
+        409,
+        "AD_CONCEPT_NOT_APPLIED",
+        "Apply this manifest to its project before exporting variants, so every video uses the approved scenes, logo, and price.",
+      );
+    }
+    if (manifest.hooks.length !== 3) {
+      throw new HttpError(422, "AD_CONCEPT_VARIANTS_INVALID", "A selected manifest must carry three hooks.");
+    }
+
+    const idempotencyKey = readIdempotencyKey(request);
+    const service = requireVideoExports();
+    const variants: ProductAdVariantExport[] = [];
+    let usage: VideoUsageSummary | null = null;
+    for (const [index, hook] of manifest.hooks.entries()) {
+      const result = await service.submit(
+        user.id,
+        project.id,
+        { projectRevision: project.version },
+        `${idempotencyKey.slice(0, 120)}:v${index}`,
+        { allowLive: true, variant: { index, hook, conceptId: manifest.conceptId } },
+      );
+      usage = result.usage;
+      variants.push({ index, hook, conceptId: manifest.conceptId, export: result.record });
+    }
+
+    sendJson(response, 202, { ok: true, variants, usage });
+  }
+
   async function handleAdConcepts(
     request: IncomingMessage,
     response: ServerResponse,
@@ -2764,6 +2860,18 @@ export function createStoryframeServer(options: ServerOptions = {}): Server {
         );
       }
       sendJson(response, 200, { ok: true, conceptSet: selected });
+      return;
+    }
+
+    if (rest.endsWith("/variants")) {
+      if (method !== "POST") {
+        throw new HttpError(405, "METHOD_NOT_ALLOWED", "Use POST to export the selected concept's variants.");
+      }
+      const conceptSetId = rest.slice(0, -"variants".length - 1);
+      if (!isProductId(conceptSetId)) {
+        throw new HttpError(404, "AD_CONCEPT_NOT_FOUND", AD_CONCEPT_NOT_FOUND_MESSAGE);
+      }
+      await handleAdConceptVariants(request, response, user, conceptSetId);
       return;
     }
 

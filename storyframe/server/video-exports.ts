@@ -20,6 +20,7 @@ import {
   deleteMovie,
   getMovie,
   Json2VideoError,
+  resolutionForAspectRatio,
   submitMovie,
   type Json2VideoMovieStatus,
   type Json2VideoRequestOptions,
@@ -202,6 +203,8 @@ export interface VideoExportWrite {
   projectRevision: number;
   creditsEstimate: number;
   idempotencyKey: string | null;
+  /** 0 for a normal export; 0-2 for the three hooks of one selected concept. */
+  variantIndex?: number;
 }
 
 export interface VideoUsageReservation {
@@ -252,7 +255,7 @@ export interface VideoExportStore {
   createJob(
     ownerId: string,
     projectId: string,
-    write: { externalId: string | null; request: Record<string, unknown> },
+    write: { externalId: string | null; request: Record<string, unknown>; variantIndex?: number },
   ): Promise<VideoExportJobRow>;
   attachJob(ownerId: string, exportId: string, jobId: string): Promise<void>;
   updateJob(
@@ -571,6 +574,7 @@ export function createSupabaseVideoExportStore(
             kind: EXPORT_KIND,
             credits_estimate: write.creditsEstimate,
             idempotency_key: write.idempotencyKey,
+            variant_index: write.variantIndex ?? 0,
             updated_at: new Date().toISOString(),
           }),
         },
@@ -696,6 +700,7 @@ export function createSupabaseVideoExportStore(
               status: "queued",
               external_id: write.externalId,
               request: write.request,
+              variant_index: write.variantIndex ?? 0,
             }),
           },
           "the export job save",
@@ -876,6 +881,7 @@ export interface VideoExportService {
     projectId: string,
     input: { projectRevision: number },
     idempotencyKey: string,
+    options?: VideoExportSubmitOptions,
   ): Promise<VideoExportSubmitResult>;
   list(ownerId: string, projectId: string): Promise<{ exports: VideoExportRecord[]; usage: VideoUsageSummary }>;
   get(ownerId: string, projectId: string, exportId: string): Promise<VideoExportDetail>;
@@ -885,10 +891,18 @@ export interface VideoExportService {
   sweep(): Promise<void>;
 }
 
+/** The batch variant route submits three controlled movies for one document. */
+export interface VideoExportSubmitOptions {
+  /** The values enforce one live render per project; a batch needs all three. */
+  allowLive?: boolean;
+  variant?: { index: number; hook: string; conceptId: string };
+}
+
 interface ResolvedInputs {
   visuals: Record<string, VideoRenderVisual>;
   narration: VideoRenderAudio | null;
   music: VideoRenderAudio | null;
+  logo: VideoRenderVisual | null;
   /** What the stored request may keep: keys and expiries, never signed URLs. */
   stored: Record<string, unknown>;
   scenesWithoutVisual: number;
@@ -1017,6 +1031,8 @@ export function createVideoExportService(deps: VideoExportDeps): VideoExportServ
     let music: VideoRenderAudio | null = null;
     let storedNarration: Record<string, unknown> | null = null;
     let storedMusic: Record<string, unknown> | null = null;
+    let logo: VideoRenderVisual | null = null;
+    let storedLogo: Record<string, unknown> | null = null;
 
     if (active.narration) {
       const track = active.narration;
@@ -1073,15 +1089,36 @@ export function createVideoExportService(deps: VideoExportDeps): VideoExportServ
       };
     }
 
+    const logoId = document.productAd?.logoMediaId ?? null;
+    if (logoId) {
+      const logoMedia = byId.get(logoId);
+      if (!logoMedia || logoMedia.status !== "ready" || logoMedia.kind !== "image") {
+        throw new ApiError(
+          409,
+          "VIDEO_MEDIA_NOT_READY",
+          "The applied ad logo is not a ready image in this project.",
+        );
+      }
+      const presigned = await presignMedia(ownerId, projectId, logoId, "visual");
+      logo = { kind: "image", url: presigned.url };
+      storedLogo = {
+        mediaId: logoId,
+        objectKey: presigned.key,
+        urlExpiresAt: presigned.expiresAt,
+      };
+    }
+
     return {
       visuals,
       narration,
       music,
+      logo,
       scenesWithoutVisual,
       stored: {
         scenes: storedScenes,
         narration: storedNarration,
         music: storedMusic,
+        logo: storedLogo,
       },
     };
   }
@@ -1544,6 +1581,7 @@ export function createVideoExportService(deps: VideoExportDeps): VideoExportServ
     projectId: string,
     input: { projectRevision: number },
     idempotencyKey: string,
+    options?: VideoExportSubmitOptions,
   ): Promise<VideoExportSubmitResult> {
     const replay = await deps.store.findByIdempotencyKey(ownerId, idempotencyKey);
     if (replay) {
@@ -1570,7 +1608,7 @@ export function createVideoExportService(deps: VideoExportDeps): VideoExportServ
     submitting.add(ownerId);
 
     try {
-      if (await deps.store.findLive(ownerId, projectId)) {
+      if (!options?.allowLive && (await deps.store.findLive(ownerId, projectId))) {
         throw new ApiError(
           429,
           "VIDEO_RENDER_IN_FLIGHT",
@@ -1590,6 +1628,8 @@ export function createVideoExportService(deps: VideoExportDeps): VideoExportServ
       // Approval and duration gates run before any reservation or provider call.
       const timelineSeconds = assertRenderableDocument(project.document, limits.maxSeconds);
       const inputs = await resolveInputs(ownerId, projectId, project.document, timelineSeconds);
+      const resolution =
+        resolutionForAspectRatio(project.document.productAd?.aspectRatio ?? "") ?? limits.resolution;
 
       const exportId = randomUUID();
       const creditsEstimate = Math.ceil(timelineSeconds * VIDEO_CREDITS_PER_SECOND);
@@ -1598,6 +1638,7 @@ export function createVideoExportService(deps: VideoExportDeps): VideoExportServ
         projectRevision: input.projectRevision,
         creditsEstimate,
         idempotencyKey,
+        variantIndex: options?.variant?.index ?? 0,
       });
 
       const reservation = await deps.store.reserve(ownerId, projectId, exportId, creditsEstimate, {
@@ -1623,23 +1664,33 @@ export function createVideoExportService(deps: VideoExportDeps): VideoExportServ
           renderId: exportId,
           projectRevision: input.projectRevision,
           document: project.document,
-          resolution: limits.resolution,
+          resolution,
           maxSeconds: limits.maxSeconds,
           visuals: inputs.visuals,
           narration: inputs.narration,
           music: inputs.music,
+          logo: inputs.logo,
+          hookText: options?.variant?.hook ?? null,
         });
 
         const job = await deps.store.createJob(ownerId, projectId, {
           externalId: null,
+          variantIndex: options?.variant?.index ?? 0,
           // Signed URLs never enter storage: keys and expiries only.
           request: {
             kind: EXPORT_KIND,
             projectRevision: input.projectRevision,
-            resolution: limits.resolution,
+            resolution,
             durationSeconds: built.durationSeconds,
             scenesWithoutVisual: built.scenesWithoutVisual,
             movieBytes: built.byteSize,
+            ...(options?.variant
+              ? {
+                  adConceptId: options.variant.conceptId,
+                  adVariantIndex: options.variant.index,
+                  adHook: options.variant.hook,
+                }
+              : {}),
             ...inputs.stored,
           },
         });

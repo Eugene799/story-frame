@@ -1,5 +1,6 @@
 import type { CampaignAspectRatio, CampaignRecord, ProductClaim, ProductRecord } from "./product-contract";
 import type { ProjectRecord } from "./project-contract";
+import type { VideoExportRecord, VideoUsageSummary } from "./video-contract";
 
 /**
  * Phase 11: grounded ad concepts.
@@ -123,6 +124,9 @@ export interface ProductAdManifest {
   totalSeconds: number;
   aspectRatio: CampaignAspectRatio;
   durationSeconds: number;
+  /** Exact campaign price and currency, carried for a structured render overlay. */
+  price: number;
+  currency: string;
   callToAction: string;
   destination: string;
   disclaimer: string;
@@ -180,4 +184,19 @@ export interface AdConceptProjectResponse {
   project: ProjectRecord;
   /** The revision that now holds the ad; submit it to a video export. */
   projectRevision: number;
+}
+
+/** One of the selected concept's three hooks, rendered as a controlled variant. */
+export interface ProductAdVariantExport {
+  index: number;
+  hook: string;
+  conceptId: string;
+  export: VideoExportRecord;
+}
+
+/** The reply to `POST /api/ad-concepts/:id/variants`. */
+export interface AdConceptVariantsResponse {
+  ok: true;
+  variants: ProductAdVariantExport[];
+  usage: VideoUsageSummary;
 }

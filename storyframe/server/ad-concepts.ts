@@ -610,6 +610,8 @@ export function buildAdManifest(
     totalSeconds: concept.totalSeconds,
     aspectRatio: snapshot.campaign.aspectRatio,
     durationSeconds: snapshot.campaign.durationSeconds,
+    price: snapshot.campaign.price,
+    currency: snapshot.campaign.currency,
     callToAction: snapshot.campaign.cta,
     destination: snapshot.campaign.destination,
     disclaimer: snapshot.campaign.disclaimer,

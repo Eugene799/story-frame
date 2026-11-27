@@ -6,9 +6,15 @@ import {
   buildVideoMovie,
   estimateVideoExport,
   parseVideoExportInput,
+  resolutionForAspectRatio,
   type BuildVideoMovieInput,
 } from "../server/json2video";
-import type { ProjectBrief, ProjectDocumentV2, ProjectScene } from "../shared/project-contract";
+import type {
+  ProjectBrief,
+  ProjectDocumentV2,
+  ProjectProductAd,
+  ProjectScene,
+} from "../shared/project-contract";
 import { VIDEO_MOVIE_MAX_BYTES } from "../shared/video-contract";
 
 const BRIEF: ProjectBrief = {
@@ -41,6 +47,22 @@ function scene(overrides: Partial<ProjectScene> = {}): ProjectScene {
 
 function document(scenes: ProjectScene[]): ProjectDocumentV2 {
   return { schemaVersion: 2, summary: "", brief: BRIEF, scenes };
+}
+
+const AD: ProjectProductAd = {
+  conceptId: "concept-1",
+  productId: "product-1",
+  campaignId: "campaign-1",
+  snapshotHash: "a".repeat(64),
+  logoMediaId: "logo-1",
+  price: 24.5,
+  currency: "USD",
+  aspectRatio: "9:16",
+  cta: "Shop the kit",
+};
+
+function adDocument(scenes: ProjectScene[]): ProjectDocumentV2 {
+  return { ...document(scenes), productAd: AD };
 }
 
 function build(overrides: Partial<BuildVideoMovieInput> = {}) {
@@ -118,6 +140,58 @@ describe("video movie builder", () => {
     const serialized = JSON.stringify(withoutText.movie);
     expect(serialized).not.toContain("background-color");
     expect(serialized).not.toContain("fps");
+  });
+
+  it("maps every campaign ratio to a provider preset, never a default 16:9", () => {
+    expect(resolutionForAspectRatio("16:9")).toBe("full-hd");
+    expect(resolutionForAspectRatio("9:16")).toBe("instagram-story");
+    expect(resolutionForAspectRatio("1:1")).toBe("squared");
+    expect(resolutionForAspectRatio("4:5")).toBe("instagram-feed");
+    expect(resolutionForAspectRatio("custom")).toBeNull();
+  });
+
+  it("overlays the applied logo, exact price, and variant hook above every scene", () => {
+    const logo = { kind: "image" as const, url: "https://r2.example/media/logo.png" };
+    const result = build({
+      document: adDocument([scene()]),
+      resolution: resolutionForAspectRatio(AD.aspectRatio) ?? "full-hd",
+      logo,
+      hookText: "Calm skin, no ceremony",
+    });
+
+    expect(result.movie.resolution).toBe("instagram-story");
+    expect(result.movie.elements).toEqual([
+      { type: "text", text: "Calm skin, no ceremony", position: "top-center", duration: -2 },
+      { type: "text", text: "24.50 USD", position: "top-left", duration: -2 },
+      {
+        type: "image",
+        src: "https://r2.example/media/logo.png",
+        duration: -2,
+        resize: "contain",
+        position: "top-right",
+        width: 160,
+      },
+    ]);
+    expect(result.movie.scenes[0].elements).toEqual([
+      {
+        type: "image",
+        src: "https://r2.example/media/a.jpg",
+        duration: -2,
+        resize: "cover",
+        position: "center-center",
+      },
+    ]);
+  });
+
+  it("omits movie overlays entirely for a plain video", () => {
+    const result = build({ document: document([scene()]) });
+    expect(result.movie.elements).toBeUndefined();
+  });
+
+  it("refuses a hook longer than the scene text limit", () => {
+    expect(codeOf(() => build({ document: adDocument([scene()]), hookText: "x".repeat(2001) }))).toBe(
+      "VIDEO_TEXT_TOO_LONG",
+    );
   });
 
   it("places narration at natural length and loops music under it", () => {

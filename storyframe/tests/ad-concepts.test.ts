@@ -4,6 +4,7 @@ import { AD_CONCEPT_LIMITS, type ProductAdConceptRecord } from "../shared/ad-con
 import type { CampaignRecord, ProductRecord } from "../shared/product-contract";
 import type { ProjectRecord } from "../shared/project-contract";
 import { emptyDocument } from "../shared/project-defaults";
+import { sceneFingerprint } from "../shared/scene-fingerprint";
 import { buildAdConceptPrompt, buildAdSnapshot, validateAdConceptPayload } from "../server/ad-concepts";
 import { PLANNING_LIMITS, PLANNING_ROUTE_OUTPUT_LIMITS } from "../server/planning";
 import { PRODUCT_LIMITS } from "../server/products";
@@ -23,12 +24,29 @@ interface ProviderCall {
 }
 
 /** Queued replies; the last reply repeats when the server asks again. */
+const JSON2VIDEO_URL = "https://api.json2video.com/v2/movies";
+
 function stubProvider() {
   const calls: ProviderCall[] = [];
   const replies: string[] = [];
+  const videoSubmits: Record<string, unknown>[] = [];
   let index = 0;
   const impl = vi.fn<typeof fetch>(async (input, init) => {
-    if (!String(input).endsWith("/api/chat")) return new Response("not found", { status: 404 });
+    const url = String(input);
+    if (url === JSON2VIDEO_URL && init?.method === "POST") {
+      videoSubmits.push(JSON.parse(String(init.body)) as Record<string, unknown>);
+      return new Response(
+        JSON.stringify({ success: true, project: "abcdefghijklmnop", timestamp: 1 }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }
+    if (url.startsWith(JSON2VIDEO_URL) && url.includes("project=")) {
+      return new Response(
+        JSON.stringify({ success: true, movie: { project: "abcdefghijklmnop", status: "running" } }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }
+    if (!url.endsWith("/api/chat")) return new Response("not found", { status: 404 });
     const body = JSON.parse(String(init?.body ?? "{}")) as {
       model?: string;
       messages?: { content?: string }[];
@@ -46,7 +64,7 @@ function stubProvider() {
       { status: 200, headers: { "Content-Type": "application/json" } },
     );
   });
-  return { impl, calls, replies };
+  return { impl, calls, replies, videoSubmits };
 }
 
 let app: TestApp | null = null;
@@ -68,6 +86,15 @@ function seedImage(
     project_id: projectId,
     status: "ready",
     kind: "image",
+    scene_key: null,
+    content_type: "image/png",
+    byte_size: 2048,
+    object_key: `media/${USER_A.id}/${id}`,
+    upload_expires_at: null,
+    ready_at: "2026-11-27T12:00:00.000Z",
+    deleted_at: null,
+    created_at: "2026-11-27T12:00:00.000Z",
+    provenance: null,
   });
 }
 
@@ -390,6 +417,8 @@ describe("grounded ad concepts", () => {
     expect(manifest?.callToAction).toBe("Shop the kit");
     expect(manifest?.aspectRatio).toBe("9:16");
     expect(manifest?.durationSeconds).toBe(15);
+    expect(manifest?.price).toBe(campaign.price);
+    expect(manifest?.currency).toBe(campaign.currency);
     expect(manifest?.hooks).toHaveLength(3);
     expect(manifest?.beats).toHaveLength(3);
     expect(manifest?.beats[0].assetMediaId).toBe(LOGO_ID);
@@ -542,6 +571,17 @@ describe("grounded ad concepts", () => {
     expect(body.projectRevision).toBe(2);
     expect(body.project.id).toBe(project.id);
     expect(body.project.document.scenes).toHaveLength(3);
+    expect(body.project.document.productAd).toMatchObject({
+      conceptId: selected.concepts[0].id,
+      productId: product.id,
+      campaignId: campaign.id,
+      snapshotHash: selected.snapshotHash,
+      logoMediaId: LOGO_ID,
+      price: campaign.price,
+      currency: campaign.currency,
+      aspectRatio: "9:16",
+      cta: campaign.cta,
+    });
 
     const scenes = body.project.document.scenes;
     for (const [index, scene] of scenes.entries()) {
@@ -599,6 +639,104 @@ describe("grounded ad concepts", () => {
     expect(((await noProject.json()) as { error: { code: string } }).error.code).toBe(
       "AD_CONCEPT_PROJECT_REQUIRED",
     );
+  });
+
+  it("queues three hook variants from one applied document, each at the campaign ratio", async () => {
+    const provider = stubProvider();
+    const testApp = await startTestServer({
+      fetchImpl: provider.impl,
+      env: { JSON2VIDEO_API_KEY: "json2video-test-key", VIDEO_SWEEP_INTERVAL_MS: "0" },
+    });
+    app = testApp;
+    const project = await createProject(testApp);
+    seedImage(testApp, ASSET_ID, project.id);
+    seedImage(testApp, LOGO_ID, project.id);
+    const product = await createProduct(testApp);
+    const campaign = await createCampaign(testApp, product.id, USER_A.token, project.id);
+    provider.replies.push(conceptReply(product.approvedClaims[0].id));
+
+    const created = ((
+      await (await generate(testApp, product.id, campaign.id)).json()
+    ) as { conceptSet: ProductAdConceptRecord }).conceptSet;
+    const selected = ((
+      await (
+        await apiRequest(testApp.url, `/api/ad-concepts/${created.id}/select`, {
+          method: "POST",
+          body: JSON.stringify({ index: 2 }),
+        })
+      ).json()
+    ) as { conceptSet: ProductAdConceptRecord }).conceptSet;
+    expect(selected.manifest?.hooks).toHaveLength(3);
+
+    const applied = (await (
+      await apiRequest(testApp.url, `/api/ad-concepts/${created.id}/project`, {
+        method: "POST",
+        body: "{}",
+      })
+    ).json()) as { project: ProjectRecord; projectRevision: number };
+    expect(applied.project.document.productAd).toBeDefined();
+
+    // The manifest's concept 3 is assetless; removing the logo and stale scene
+    // ids keeps this route test on the movie builder and provider submission.
+    const document = applied.project.document;
+    const scenes = document.scenes.map((scene) => {
+      const next = { ...scene, assetIds: [], approvedFingerprint: null };
+      return { ...next, approvedFingerprint: sceneFingerprint(next) };
+    });
+    const updatedResponse = await apiRequest(testApp.url, `/api/projects/${project.id}`, {
+      method: "PUT",
+      body: JSON.stringify({
+        title: applied.project.title,
+        version: applied.projectRevision,
+        document: {
+          ...document,
+          scenes,
+          productAd: { ...document.productAd!, logoMediaId: null },
+        },
+      }),
+    });
+    expect(updatedResponse.status).toBe(200);
+    const updated = ((await updatedResponse.json()) as { project: ProjectRecord }).project;
+
+    // Keep the frozen manifest and the applied document in agreement after this
+    // test removes the logo to stay on the builder path without R2 URLs.
+    const storedSet = testApp.supabase.productAdConcepts.find((row) => row.id === created.id);
+    expect(storedSet?.manifest).toBeDefined();
+    storedSet!.manifest = {
+      ...(storedSet!.manifest as Record<string, unknown>),
+      logoMediaId: null,
+    };
+
+    const variantsResponse = await apiRequest(testApp.url, `/api/ad-concepts/${created.id}/variants`, {
+      method: "POST",
+      headers: { "Idempotency-Key": "variants-route-test-key" },
+      body: JSON.stringify({ projectRevision: updated.version }),
+    });
+    if (variantsResponse.status !== 202) {
+      throw new Error(`variant route returned ${variantsResponse.status}: ${await variantsResponse.text()}`);
+    }
+    const variants = (await variantsResponse.json()) as {
+      variants: { index: number; hook: string; export: { status: string } }[];
+    };
+    expect(variants.variants).toHaveLength(3);
+    expect(variants.variants.map((variant) => variant.hook)).toEqual(selected.manifest!.hooks);
+    expect(provider.videoSubmits).toHaveLength(3);
+
+    for (const [index, movie] of provider.videoSubmits.entries()) {
+      expect(movie.resolution).toBe("instagram-story");
+      expect(movie.elements).toContainEqual({
+        type: "text",
+        text: selected.manifest!.hooks[index],
+        position: "top-center",
+        duration: -2,
+      });
+      expect(movie.elements).toContainEqual({
+        type: "text",
+        text: "24.50 USD",
+        position: "top-left",
+        duration: -2,
+      });
+    }
   });
 
   it("revalidates catalog images before a paid generation and before freezing a manifest", async () => {

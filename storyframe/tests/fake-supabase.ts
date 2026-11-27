@@ -904,10 +904,11 @@ export async function startFakeSupabase(
                   (row) =>
                     row.kind === "video-export" &&
                     row.project_id === body.project_id &&
-                    row.status === "pending",
+                    row.status === "pending" &&
+                    (row.variant_index ?? 0) === (body.variant_index ?? 0),
                 )
               ) {
-                sendJson(response, 409, { code: "23505", message: "one live video export per project" });
+                sendJson(response, 409, { code: "23505", message: "one live video export per project slot" });
                 return;
               }
               if (
@@ -928,10 +929,11 @@ export async function startFakeSupabase(
                   (row) =>
                     row.kind === "video-export" &&
                     row.project_id === body.project_id &&
-                    (row.status === "queued" || row.status === "running"),
+                    (row.status === "queued" || row.status === "running") &&
+                    (row.variant_index ?? 0) === (body.variant_index ?? 0),
                 )
               ) {
-                sendJson(response, 409, { code: "23505", message: "one live export job per project" });
+                sendJson(response, 409, { code: "23505", message: "one live export job per project slot" });
                 return;
               }
 

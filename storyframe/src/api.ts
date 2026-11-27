@@ -56,6 +56,7 @@ import type {
   AdConceptListResponse,
   AdConceptProjectResponse,
   AdConceptResponse,
+  AdConceptVariantsResponse,
   ProductAdConceptRecord,
 } from "../shared/ad-concept-contract";
 import type {
@@ -892,6 +893,24 @@ export async function applyAdConceptToProject(
     method: "POST",
     body: {},
   });
+}
+
+/** Queues the selected concept's three hooks against one applied revision. */
+export async function exportAdConceptVariants(
+  accessToken: string,
+  conceptSetId: string,
+  projectRevision: number,
+  idempotencyKey: string,
+): Promise<AdConceptVariantsResponse> {
+  return authorizedJson<AdConceptVariantsResponse>(
+    `/api/ad-concepts/${conceptSetId}/variants`,
+    accessToken,
+    {
+      method: "POST",
+      body: { projectRevision },
+      headers: { "Idempotency-Key": idempotencyKey },
+    },
+  );
 }
 
 export interface AiTestOutcome {

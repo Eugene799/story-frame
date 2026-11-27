@@ -10,6 +10,7 @@ import {
   createProduct,
   deleteCampaign,
   deleteProduct,
+  exportAdConceptVariants,
   generateAdConcepts,
   listAdConceptSets,
   listCampaigns,
@@ -135,6 +136,8 @@ export function CatalogPanel({ getAccessToken, onBusyChange }: CatalogPanelProps
   const [generating, setGenerating] = useState(false);
   const [selecting, setSelecting] = useState<string | null>(null);
   const [applying, setApplying] = useState<string | null>(null);
+  const [exportingVariants, setExportingVariants] = useState<string | null>(null);
+  const [appliedRevisions, setAppliedRevisions] = useState<Record<string, number>>({});
   const [confirmingDelete, setConfirmingDelete] = useState<"product" | "campaign" | null>(null);
   const [deleting, setDeleting] = useState<"product" | "campaign" | null>(null);
 
@@ -449,13 +452,45 @@ export function CatalogPanel({ getAccessToken, onBusyChange }: CatalogPanelProps
     onBusyChange?.(true);
     try {
       const result = await applyAdConceptToProject(await getAccessToken(), set.id);
+      setAppliedRevisions((current) => ({ ...current, [set.id]: result.projectRevision }));
       setNotice(
-        `Applied "${set.manifest?.title ?? set.snapshot.product.name}" to "${result.project.title}" as revision ${result.projectRevision}. Open it in Projects to export the render.`,
+        `Applied "${set.manifest?.title ?? set.snapshot.product.name}" to "${result.project.title}" as revision ${result.projectRevision}. Export its three hook variants when ready.`,
       );
     } catch (cause) {
       setError(messageFor(cause));
     } finally {
       setApplying(null);
+      onBusyChange?.(false);
+    }
+  }
+
+  async function exportVariants(set: ProductAdConceptRecord) {
+    if (exportingVariants) return;
+    const projectRevision = appliedRevisions[set.id];
+    if (!projectRevision) {
+      setError("Apply this manifest to its project before exporting variants.");
+      return;
+    }
+    setExportingVariants(set.id);
+    setError(null);
+    setNotice(null);
+    onBusyChange?.(true);
+    try {
+      const result = await exportAdConceptVariants(
+        await getAccessToken(),
+        set.id,
+        projectRevision,
+        `ad-variants-${crypto.randomUUID()}`,
+      );
+      setNotice(
+        `Queued ${result.variants.length} hook variants: ${result.variants
+          .map((variant) => `\"${variant.hook}\" (${variant.export.status})`)
+          .join(", ")}. They share the same scenes and differ only in the hook overlay.`,
+      );
+    } catch (cause) {
+      setError(messageFor(cause));
+    } finally {
+      setExportingVariants(null);
       onBusyChange?.(false);
     }
   }
@@ -1095,6 +1130,11 @@ export function CatalogPanel({ getAccessToken, onBusyChange }: CatalogPanelProps
             </div>
             {set.manifest && (
               <>
+                <p className="hint">
+                  {typeof set.manifest.price === "number" ? set.manifest.price.toFixed(2) : "—"}{" "}
+                  {set.manifest.currency ?? ""} · {set.manifest.aspectRatio} ·{" "}
+                  {set.manifest.logoMediaId ? "logo included" : "no logo"} · {set.manifest.durationSeconds}s
+                </p>
                 <div className="button-row">
                   <button
                     type="button"
@@ -1104,9 +1144,22 @@ export function CatalogPanel({ getAccessToken, onBusyChange }: CatalogPanelProps
                   >
                     {applying === set.id ? "Applying..." : "Apply to project"}
                   </button>
+                  <button
+                    type="button"
+                    className="button-small"
+                    onClick={() => void exportVariants(set)}
+                    disabled={
+                      deleting !== null ||
+                      applying !== null ||
+                      exportingVariants !== null ||
+                      !appliedRevisions[set.id]
+                    }
+                  >
+                    {exportingVariants === set.id ? "Queueing variants..." : "Export 3 hook variants"}
+                  </button>
                   <span className="hint">
                     {set.manifest.projectId
-                      ? "Saves the approved scenes into the campaign's render project."
+                      ? "Apply first, then export three controlled renders that share the same scenes."
                       : "Set the campaign's render project before applying."}
                   </span>
                 </div>

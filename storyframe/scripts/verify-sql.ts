@@ -36,6 +36,7 @@ const MIGRATIONS = [
   "20261126120000_create_job_leases.sql",
   "20261127090000_create_products_and_campaigns.sql",
   "20261127120000_create_product_ad_concepts.sql",
+  "20261127130000_allow_ad_concept_variants.sql",
 ];
 const MIGRATIONS_DIR = join(dirname(fileURLToPath(import.meta.url)), "..", "supabase", "migrations");
 
@@ -578,6 +579,20 @@ const exportRender = `insert into public.render_snapshots
 await as("service_role", null, exportRender, [PROJECT_A, USER_A, "export-key-1"]);
 check("render_snapshots: a second pending video export is rejected (23505)",
   (await errorCode(() => as("service_role", null, exportRender, [PROJECT_A, USER_A, "export-key-2"]))) === "23505");
+
+// A selected concept's three hooks each reserve a distinct live slot; the
+// existing export above occupies slot 0, so slots 1 and 2 can coexist.
+const exportVariant = `insert into public.render_snapshots
+    (project_id, owner_id, project_revision, status, kind, credits_estimate, idempotency_key, variant_index)
+  values ($1, $2, 1, 'pending', 'video-export', 12, $3, $4)`;
+await as("service_role", null, exportVariant, [PROJECT_A, USER_A, "export-key-v1", 1]);
+await as("service_role", null, exportVariant, [PROJECT_A, USER_A, "export-key-v2", 2]);
+check("render_snapshots: two other variant slots can be live with slot 0",
+  (await count("render_snapshots", "project_id = $1 and kind = 'video-export' and status = 'pending'", [PROJECT_A])) === 3);
+check("render_snapshots: a fourth live export in the same slot is rejected (23505)",
+  (await errorCode(() => as("service_role", null, exportVariant, [PROJECT_A, USER_A, "export-key-v3", 1]))) === "23505");
+check("render_snapshots: a variant slot above 2 is rejected (23514)",
+  (await errorCode(() => as("service_role", null, exportVariant, [PROJECT_A, USER_A, "export-key-v4", 3]))) === "23514");
 await as("service_role", null,
   `insert into public.render_snapshots (project_id, owner_id, project_revision, status)
    values ($1, $2, 1, 'pending')`, [PROJECT_A, USER_A]);
@@ -611,6 +626,18 @@ const exportJob = `insert into public.provider_jobs (project_id, owner_id, provi
 await as("service_role", null, exportJob, [PROJECT_A, USER_A]);
 check("provider_jobs: a second live video export job is rejected (23505)",
   (await errorCode(() => as("service_role", null, exportJob, [PROJECT_A, USER_A]))) === "23505");
+
+const exportVariantJob = `insert into public.provider_jobs
+    (project_id, owner_id, provider, status, kind, variant_index)
+  values ($1, $2, 'json2video', 'queued', 'video-export', $3)`;
+await as("service_role", null, exportVariantJob, [PROJECT_A, USER_A, 1]);
+await as("service_role", null, exportVariantJob, [PROJECT_A, USER_A, 2]);
+check("provider_jobs: two other variant slots can be live with slot 0",
+  (await count("provider_jobs", "project_id = $1 and kind = 'video-export' and status = 'queued'", [PROJECT_A])) === 3);
+check("provider_jobs: a fourth live job in the same slot is rejected (23505)",
+  (await errorCode(() => as("service_role", null, exportVariantJob, [PROJECT_A, USER_A, 1]))) === "23505");
+check("provider_jobs: a variant slot above 2 is rejected (23514)",
+  (await errorCode(() => as("service_role", null, exportVariantJob, [PROJECT_A, USER_A, 3]))) === "23514");
 await as("service_role", null,
   `insert into public.provider_jobs (project_id, owner_id, provider, status)
    values ($1, $2, 'json2video', 'queued')`, [PROJECT_A, USER_A]);

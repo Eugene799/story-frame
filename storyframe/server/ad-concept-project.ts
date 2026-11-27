@@ -1,5 +1,5 @@
 import type { ProductAdManifest } from "../shared/ad-concept-contract";
-import type { ProjectDocumentV2, ProjectScene, SceneLocks } from "../shared/project-contract";
+import type { ProjectDocumentV2, ProjectProductAd, ProjectScene, SceneLocks } from "../shared/project-contract";
 import { sceneFingerprint } from "../shared/scene-fingerprint";
 import { ApiError } from "./api-error";
 import { PROJECT_LIMITS } from "./projects";
@@ -46,6 +46,21 @@ export function buildAdConceptScenes(manifest: ProductAdManifest): ProjectScene[
   });
 }
 
+/** The frozen render facts a manifest contributes to the project document. */
+export function projectProductAd(manifest: ProductAdManifest): ProjectProductAd {
+  return {
+    conceptId: manifest.conceptId,
+    productId: manifest.productId,
+    campaignId: manifest.campaignId,
+    snapshotHash: manifest.snapshotHash,
+    logoMediaId: manifest.logoMediaId,
+    price: manifest.price,
+    currency: manifest.currency,
+    aspectRatio: manifest.aspectRatio,
+    cta: manifest.callToAction,
+  };
+}
+
 /**
  * Adds the manifest's scenes to a copy of the document, replacing scenes with
  * the same ids. A project cannot hold more scenes than an editor save accepts,
@@ -68,7 +83,7 @@ export function mergeAdConceptScenes(
       `This project already holds ${document.scenes.length} scenes, and the ad needs ${manifest.beats.length} more. Delete unused scenes before applying the manifest.`,
     );
   }
-  return { ...document, scenes };
+  return { ...document, scenes, productAd: projectProductAd(manifest) };
 }
 
 /** Beat assets plus the logo: every image that must exist in the render project. */

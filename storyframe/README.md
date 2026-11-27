@@ -1204,8 +1204,30 @@ form and saves them with `PATCH /api/products/:id`; **Edit campaign** loads the 
 campaign and its concept sets after confirmation, leaving the product and its media references intact. The larger
 **Delete product** action remains separate and still removes the product's campaigns and concept sets.
 
-Phase 11's routes and UI are implementation-complete and covered by the migration check and test suite. Unlike Phase 10,
-no paid live acceptance run is recorded for Phase 11.
+**Phase 11 fixes (2026-11-27).** The first paid Phase 11 run passed 37/41 checks but exposed four acceptance
+failures: a 9:16 campaign exported as 1920×1080, the logo was absent, no structured price reached the movie, and only
+one render existed instead of three variants. The fixes keep the approved document authoritative:
+
+- **Ratio.** A campaign ratio now selects the provider preset (`16:9 → full-hd`, `9:16 → instagram-story`, `1:1 →
+  squared`, `4:5 → instagram-feed`). A project with no ad facts still uses the configured `VIDEO_RESOLUTION`.
+- **Structured ad facts.** Applying a manifest stores an optional `productAd` on the document (concept, snapshot hash,
+  logo media id, price, currency, ratio, CTA). Existing schema 2 documents remain valid, and a project save re-checks the
+  logo as ready media in the same project.
+- **Movie overlays.** The JSON2Video movie gets movie-level elements above every scene: the variant hook at top centre,
+  the exact `price currency` at top left, and the logo image at top right. Scene content is never rewritten.
+- **Three variants.** `POST /api/ad-concepts/:id/variants` submits the selected concept's three hooks against one applied
+  revision. The scenes, narration, logo, price, and ratio are identical; only the hook overlay changes. The database's
+  one-live-export index now reserves a variant slot 0–2, so the batch can be live together while a normal export still
+  uses slot 0.
+- **UI.** The catalog's selected manifest shows price, ratio, logo, and duration, and **Export 3 hook variants** appears
+  after the manifest is applied.
+
+The routes, UI, ratio mapping, overlays, metadata, variant guard, and cleanup are covered by the test suite. A committed
+opt-in acceptance script, `npm run verify:phase11-live`, creates one disposable user and project, uploads a product image
+and logo, generates concepts, selects and applies one, generates a real Deepgram narration, and exports all three
+variants. It asserts portrait output, reloaded logo/price/ratio, distinct hooks in the provider jobs, downloadable MP4s,
+and full cleanup. It spends real credit (one concept generation, one narration, three 15-second renders) and is **not**
+run by CI or by this branch's checks; run it only with explicit approval and provider keys.
 
 ## Phase 5: six-model routing and AI planning (2026-11-25)
 
