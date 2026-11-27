@@ -245,6 +245,8 @@ export interface VideoExportUpdate {
 export interface VideoExportStore {
   findByIdempotencyKey(ownerId: string, key: string): Promise<VideoExportRecord | null>;
   findLive(ownerId: string, projectId: string): Promise<VideoExportRecord | null>;
+  /** False when the Phase 11 variant_index column is absent. */
+  hasVariantSlot(): Promise<boolean>;
   create(ownerId: string, projectId: string, write: VideoExportWrite): Promise<VideoExportRecord>;
   get(ownerId: string, projectId: string, exportId: string): Promise<VideoExportRecord>;
   list(ownerId: string, projectId: string, limit: number): Promise<VideoExportRecord[]>;
@@ -557,6 +559,21 @@ export function createSupabaseVideoExportStore(
         "the live export read",
       );
       return found.length === 0 ? null : toRecord(found[0]);
+    },
+
+    async hasVariantSlot() {
+      const { status } = await raw(
+        url("render_snapshots", { select: "variant_index", limit: "1" }),
+        { headers: readHeaders },
+        "the export schema read",
+      );
+      if (status >= 200 && status < 300) return true;
+      if (status === 400 || status === 404) return false;
+      throw new ApiError(
+        503,
+        "VIDEO_STORE_UNAVAILABLE",
+        `The video export store rejected the schema read (HTTP ${status}).`,
+      );
     },
 
     async create(ownerId, projectId, write) {
@@ -922,6 +939,21 @@ export function createVideoExportService(deps: VideoExportDeps): VideoExportServ
   // tabs cannot both reserve and submit.
   const submitting = new Set<string>();
   let sweeping: Promise<void> | null = null;
+  // A successful probe is stable for this process; a failed one is retried on
+  // the next submit so applying the migration does not require a restart.
+  let variantSlotReady = false;
+
+  async function assertVariantSlotReady(): Promise<void> {
+    if (variantSlotReady) return;
+    if (!(await deps.store.hasVariantSlot())) {
+      throw new ApiError(
+        503,
+        "VIDEO_SCHEMA_OUTDATED",
+        "The video export database is missing the Phase 11 variant_index column. Apply migration 20261127130000_allow_ad_concept_variants.sql before exporting.",
+      );
+    }
+    variantSlotReady = true;
+  }
 
   function providerOptions(): Json2VideoRequestOptions {
     return { settings: deps.settings, fetchImpl, timeoutMs: limits.timeoutMs };
@@ -1598,6 +1630,7 @@ export function createVideoExportService(deps: VideoExportDeps): VideoExportServ
         "JSON2Video export is disabled because JSON2VIDEO_API_KEY is not configured.",
       );
     }
+    await assertVariantSlotReady();
     if (submitting.has(ownerId)) {
       throw new ApiError(
         429,

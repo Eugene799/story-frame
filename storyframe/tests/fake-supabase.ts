@@ -117,6 +117,8 @@ export interface FakeSupabaseOptions {
   loseConditionalUpdate?: boolean;
   /** Simulate the schema before the planning preflight migration. */
   missingProjectIdColumn?: boolean;
+  /** Simulate the schema before the Phase 11 variant-slot migration. */
+  missingVariantIndex?: boolean;
   /** Answer the next project-pending read as empty, to simulate a preflight/insert race. */
   hideNextPendingProjectAttempt?: boolean;
 }
@@ -1106,6 +1108,21 @@ export async function startFakeSupabase(
           }
 
           if (request.method === "GET") {
+            const selected = url.searchParams
+              .get("select")
+              ?.split(",")
+              .map((column) => column.trim());
+            if (
+              options.missingVariantIndex &&
+              table === "render_snapshots" &&
+              selected?.includes("variant_index")
+            ) {
+              sendJson(response, 400, {
+                code: "42703",
+                message: "column render_snapshots.variant_index does not exist",
+              });
+              return;
+            }
             let rows = data.filter(matches);
             const order = url.searchParams.get("order");
             if (order === "position.asc") {

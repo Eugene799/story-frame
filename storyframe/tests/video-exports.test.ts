@@ -164,6 +164,7 @@ afterEach(async () => {
 async function startExportApp(
   providerOptions: Partial<FakeProvider> = {},
   env: Record<string, string> = {},
+  supabase: { missingVariantIndex?: boolean } = {},
 ): Promise<{ app: TestApp; provider: FakeProvider }> {
   const { provider, fetchImpl } = fakeProvider(providerOptions);
   const app = await startTestServer({
@@ -175,6 +176,7 @@ async function startExportApp(
       VIDEO_DOWNLOAD_TIMEOUT_MS: "2000",
       ...env,
     },
+    supabase,
   });
   apps.push(app);
   return { app, provider };
@@ -250,6 +252,23 @@ async function awaitStatus(
 }
 
 describe("video exports", () => {
+  it("refuses an export before spending when the variant migration is missing", async () => {
+    const { app, provider } = await startExportApp({}, {}, { missingVariantIndex: true });
+    const project = await createProject(
+      app,
+      exportDocument([approvedScene({ id: "a", durationSeconds: 5 })]),
+    );
+
+    const submitted = await exportRequest(app, project.id, project.version);
+    expect(submitted.status).toBe(503);
+    const body = (await submitted.json()) as { error: { code: string } };
+    expect(body.error.code).toBe("VIDEO_SCHEMA_OUTDATED");
+    expect(provider.submits).toBe(0);
+    expect(app.supabase.renders).toHaveLength(0);
+    expect(app.supabase.jobs).toHaveLength(0);
+    expect(app.supabase.videoUsage).toHaveLength(0);
+  });
+
   it("submits once, copies the finished MP4, and settles the measured credits", async () => {
     const { app, provider } = await startExportApp();
     const project = await createProject(

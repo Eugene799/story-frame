@@ -244,6 +244,25 @@ describe("CatalogPanel", () => {
         return jsonResponse({ ok: true, conceptSet: conceptSetFixture("selected") });
       }
       if (
+        url.pathname === `/api/ad-concepts/${conceptSetFixture("selected").id}/variants` &&
+        method === "POST"
+      ) {
+        const selected = conceptSetFixture("selected");
+        return jsonResponse(
+          {
+            ok: true,
+            variants: selected.manifest!.hooks.map((hook, index) => ({
+              index,
+              hook,
+              conceptId: selected.manifest!.conceptId,
+              export: { status: "pending" },
+            })),
+            usage: { windowHours: 24, creditsUsed: 45, creditsLimit: 600, resetAt: NOW },
+          },
+          202,
+        );
+      }
+      if (
         url.pathname === `/api/ad-concepts/${conceptSetFixture("selected").id}/project` &&
         method === "POST"
       ) {
@@ -336,6 +355,7 @@ describe("CatalogPanel", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "Apply to project" }));
     expect(await screen.findByText(/as revision 2/)).toBeTruthy();
+    expect(screen.getByText(/24\.50 USD · 16:9 · logo included/)).toBeTruthy();
     expect(
       requests.some(
         (request) =>
@@ -343,6 +363,16 @@ describe("CatalogPanel", () => {
           request.path === `/api/ad-concepts/${conceptSetFixture("selected").id}/project`,
       ),
     ).toBe(true);
+
+    fireEvent.click(screen.getByRole("button", { name: "Export 3 hook variants" }));
+    expect(await screen.findByText(/Queued 3 hook variants/)).toBeTruthy();
+    const variantsRequest = requests.find(
+      (request) =>
+        request.method === "POST" &&
+        request.path === `/api/ad-concepts/${conceptSetFixture("selected").id}/variants`,
+    );
+    expect(variantsRequest?.body).toEqual({ projectRevision: 2 });
+    expect(variantsRequest?.idempotency).toMatch(/^ad-variants-[0-9a-f-]{36}$/i);
 
     fireEvent.click(screen.getByRole("button", { name: "Delete product" }));
     fireEvent.click(screen.getByRole("button", { name: "Confirm delete product" }));
