@@ -127,8 +127,10 @@ NODE_ENV=production HOST=0.0.0.0 PORT=8080 npm start
   deploy values it checks the Supabase trio, the R2 quartet, and `APP_ORIGIN` (including that it names the origin being
   probed), warning about provider keys whose feature stays disabled; then it fetches `/` and asserts the page references
   a built bundle and that the bundle is served, `/api/health` and asserts the instance is ready (naming any false flag),
-  and an unknown `/api` path that must be the JSON `404`. Exit `0` all passed, `1` something failed, `2` no usable
-  origin.
+  and an unknown `/api` path that must be the JSON `404`. With the Supabase values set it also reads
+  `render_snapshots.variant_index` and `provider_jobs.variant_index` with the service role, so a missing Phase 11
+  migration fails the deploy check instead of the first video export. Exit `0` all passed, `1` something failed, `2` no
+  usable origin.
 - [`render.yaml`](render.yaml) declares one always-on web service: `npm ci --include=dev && npm run build`, `npm start`,
   `healthCheckPath: /api/health`, `HOST=0.0.0.0`, `NODE_ENV=production`, `autoDeployTrigger: checksPass` so a deploy waits
   for CI, and every credential as `sync: false` so it is entered in the dashboard. The instance has to stay awake on a
@@ -250,9 +252,10 @@ NODE_ENV=production PORT=8788 HOST=0.0.0.0 \
 APP_ORIGIN=http://127.0.0.1:8788 npm run preflight:deploy -- http://127.0.0.1:8788
 ```
 
-Exit `0` with 13/13 means the probe itself works — the client and its bundle are served, `/api/health` is ready, an
-unknown `/api` path is the JSON `404` — and the startup line already shows the three caps, so the evidence you will rely
-on in step 4 has been seen once before it matters. This step cannot speak for the host: `dist/` here is built by the
+Exit `0` with 15/15 means the probe itself works — the client and its bundle are served, `/api/health` is ready, an
+unknown `/api` path is the JSON `404`, and both video-export schema columns are readable. The two schema checks fail,
+and the command exits `1`, until `20261127130000_allow_ad_concept_variants.sql` is applied. The startup line already
+shows the three caps, so the evidence you will rely on in step 4 has been seen once before it matters. This step cannot speak for the host: `dist/` here is built by the
 command above, and every value it checks comes from this shell or this `.env`. Stop the server (`Ctrl-C`, or kill its
 PID) before moving on.
 
@@ -321,9 +324,11 @@ APP_ORIGIN=https://<service>.onrender.com \
 ```
 
 Exit `0` with every line `PASS`: the eight required values, `APP_ORIGIN` naming the probed origin, the origin serving the
-built client and its referenced bundle, `/api/health` at `200` with `ok:true` and no false `ready` flags, and an unknown
-`/api` path returning the JSON `404`. Readiness failures name the group to fix: `auth` → `SUPABASE_URL` or the
-publishable key, `ledger` → the service-role key, `storage` → one of the four `R2_*` values.
+built client and its referenced bundle, `/api/health` at `200` with `ok:true` and no false `ready` flags, an unknown
+`/api` path returning the JSON `404`, and both `render_snapshots.variant_index` and `provider_jobs.variant_index`
+readable. A missing Phase 11 migration fails the two schema checks here. Readiness failures name the group to fix:
+`auth` → `SUPABASE_URL` or the publishable key, `ledger` → the service-role key, `storage` → one of the four `R2_*`
+values.
 
 Those eight value checks read the environment of the shell running `preflight` (falling back to its `.env`), **not** the
 deployed host: they catch a value you are about to paste wrong, while the host's own configuration is visible only
@@ -377,7 +382,7 @@ that applies the new plan. Add the paid provider keys only once the instance is 
 report `serviceDetails.plan: "starter"`. *Build Pipeline* has its own Starter tier and can read Starter while the
 instance is still `free`. Wait for the deploy the switch triggers to reach `live`; its startup line must show the same
 three caps as `render.yaml` (`video.maxBytes=67108864`, `lipsync.maxInputBytes=16777216`,
-`lipsync.maxOutputBytes=67108864`). Re-run step 4 unchanged: 13/13 `PASS`, exit `0`, then `/api/health` `200` with
+`lipsync.maxOutputBytes=67108864`). Re-run step 4 unchanged: 15/15 `PASS`, exit `0`, then `/api/health` `200` with
 `auth`, `ledger`, and `storage` true. To prove the instance stays awake, note the time of a successful health request,
 leave the service idle for at least 20 minutes, and request `/api/health` again: it should answer without the ~1 minute
 boot, the logs should show no new startup banner, and *Events* should show no spin-down. A pending image or render
@@ -463,7 +468,9 @@ these tables. Apply them in filename order:
 19. `20261126100000_create_video_usage.sql` (Phase 9: credits ledger and atomic per-account reservation)
 20. `20261126110000_create_lipsync_exports.sql` (Phase 9: lip sync exports and the provider-seconds ledger)
 21. `20261126120000_create_job_leases.sql` (Phase 9: one durable advancement lease per sweep name, with claim and renew functions)
-22. `20261127120000_create_product_ad_concepts.sql` (Phase 11: frozen-snapshot ad-concept sets, one-way selection, manifest)
+22. `20261127090000_create_products_and_campaigns.sql` (Phase 11: owner-scoped products and campaigns)
+23. `20261127120000_create_product_ad_concepts.sql` (Phase 11: frozen-snapshot ad-concept sets, one-way selection, manifest)
+24. `20261127130000_allow_ad_concept_variants.sql` (Phase 11: variant slots on render and job rows, and their unique indexes)
 
 Run the compatibility check first. It must return no rows:
 
@@ -498,14 +505,18 @@ Afterwards, check the running server rather than assuming the schema is ready:
 3. Run `npm run smoke:live` (five billable calls, described under Tests). It creates and deletes
    its own disposable Supabase user; no pre-existing session token is used.
 
-**The migration set through Phase 11 is applied to the configured project (`myrohtkfsuppcabedwmn`): the sixth on
-2026-11-24, the seventh and eighth (Phase 5) on 2026-11-25, the ninth through seventeenth (Phases 6–8) on 2026-11-25, and
-the eighteenth through twenty-first (Phase 9) through the management API, the last on 2026-11-26. The twenty-second and
-twenty-third (Phase 11) followed through the same API on 2026-11-27; `verify:sql` then reported 162/162, and a direct
-probe confirmed all three tables, their select-own policies, an anon request refused with `42501`, and a service-role
-read of `product_ad_concepts` returning `200 []`. `npm run verify:sql`
-still proves every one locally first, and after applying the first two Phase 9 migrations a PostgREST probe returned
-`200` for `render_snapshots.kind`, `render_snapshots.media_id`, and `video_usage`.** The Phase 6 catalog was
+**The migrations through `20261127120000_create_product_ad_concepts.sql` are applied to the configured project
+(`myrohtkfsuppcabedwmn`): the sixth on 2026-11-24, the seventh and eighth (Phase 5) on 2026-11-25, the ninth through
+seventeenth (Phases 6–8) on 2026-11-25, and the eighteenth through twenty-first (Phase 9) through the management API,
+the last on 2026-11-26. The twenty-second and twenty-third (Phase 11) followed through the same API on 2026-11-27; a
+direct probe confirmed all three tables, their select-own policies, an anon request refused with `42501`, and a
+service-role read of `product_ad_concepts` returning `200 []`. The twenty-fourth,
+`20261127130000_allow_ad_concept_variants.sql`, is **not applied**: a PostgREST read of
+`render_snapshots.variant_index` returns `400` with code `42703`. Apply it before deploying this code; until then a
+deployment running it answers `503 VIDEO_SCHEMA_OUTDATED` for every new video export, and `npm run preflight:deploy`
+fails its two schema checks. `npm run verify:sql` proves all twenty-four files locally first and now reports 168/168;
+after applying the first two Phase 9 migrations a PostgREST probe returned `200` for `render_snapshots.kind`,
+`render_snapshots.media_id`, and `video_usage`.** The Phase 6 catalog was
 checked directly after applying it: `media_metadata.provenance` and its object constraint exist,
 `media_metadata_ready_stock_import_key` is a partial unique index on the owner, project, provider, asset id, and
 rendition where `status = 'ready'`, and `stock_search_cache` exists with RLS enabled, no `authenticated` grants, and

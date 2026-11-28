@@ -4,12 +4,15 @@ import { fileURLToPath } from "node:url";
 /**
  * One-command check of a deployed StoryFrame instance.
  *
- * It answers two questions that a deploy can get wrong independently:
+ * It answers three questions that a deploy can get wrong independently:
  * 1. Is the production environment complete? Run from the machine or dashboard
  *    shell that holds the deploy values, it checks the Supabase trio, the R2
  *    quartet, and `APP_ORIGIN`, and warns about provider keys (a missing one
  *    disables that feature rather than breaking the instance).
- * 2. Does the target origin actually serve the app? It fetches the client shell
+ * 2. Is the database schema ready? A read-only PostgREST select checks each
+ *    required column, so a missing migration fails here instead of the first
+ *    paid call.
+ * 3. Does the target origin actually serve the app? It fetches the client shell
  *    and the asset it references, `/api/health` (which answers 503 when auth,
  *    ledger, or storage is unconfigured), and an unknown `/api` path, which must
  *    be the JSON 404 rather than the client.
@@ -105,6 +108,73 @@ if (provided === 0) {
   }
   for (const [name, configured] of optional) {
     if (configured === null) warn(`${name} is not set`, "that feature stays disabled on this deployment");
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Schema readiness (read-only)
+// ---------------------------------------------------------------------------
+
+interface RequiredColumn {
+  table: string;
+  column: string;
+  migration: string;
+}
+
+/**
+ * Columns the server reads before it accepts a new video export. Each check is
+ * a `select ... limit 1` with the service role; it writes nothing. Add a row
+ * when a migration adds a column that code probes before a paid call.
+ */
+const requiredColumns: RequiredColumn[] = [
+  {
+    table: "render_snapshots",
+    column: "variant_index",
+    migration: "20261127130000_allow_ad_concept_variants.sql",
+  },
+  {
+    table: "provider_jobs",
+    column: "variant_index",
+    migration: "20261127130000_allow_ad_concept_variants.sql",
+  },
+];
+
+const supabaseUrl = value("SUPABASE_URL")?.replace(/\/+$/, "") ?? null;
+const serviceRoleKey = value("SUPABASE_SERVICE_ROLE_KEY");
+if (!supabaseUrl || !serviceRoleKey) {
+  skip("database schema", "SUPABASE_URL or SUPABASE_SERVICE_ROLE_KEY is not set");
+} else {
+  for (const { table, column, migration } of requiredColumns) {
+    let response: Response | null = null;
+    try {
+      response = await fetch(`${supabaseUrl}/rest/v1/${table}?select=${column}&limit=1`, {
+        headers: {
+          apikey: serviceRoleKey,
+          Authorization: `Bearer ${serviceRoleKey}`,
+          Accept: "application/json",
+        },
+        signal: AbortSignal.timeout(15_000),
+      });
+    } catch {
+      // Reported as an unreadable schema below; the deployment is unverified.
+    }
+    if (response?.ok) {
+      check(`${table}.${column} exists`, true);
+      continue;
+    }
+    const body = (await response?.json().catch(() => null)) as { code?: unknown } | null;
+    const code = typeof body?.code === "string" ? body.code : null;
+    // Only PostgREST 42703 names a missing column; anything else is a failed
+    // read, not proof of an old schema (the server probe draws the same line).
+    check(
+      `${table}.${column} exists`,
+      false,
+      response === null
+        ? "the schema read failed"
+        : response.status === 400 && code === "42703"
+          ? `apply ${migration}`
+          : `HTTP ${response.status}${code === null ? "" : ` ${code}`}`,
+    );
   }
 }
 
