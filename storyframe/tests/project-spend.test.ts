@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { USER_A, USER_B, pendingUsageRow } from "./fake-supabase";
+import { R2_ACCOUNTING_NOTE } from "../shared/r2-contract";
 import { documentFixture } from "./project-fixture";
 import { apiRequest, startTestServer, type TestApp } from "./server-helpers";
 
@@ -8,6 +9,25 @@ const PROJECT_ID = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
 const EMPTY_PROJECT_ID = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
 const UNKNOWN_PROJECT_ID = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
 const NOW = "2026-11-28T00:00:00.000Z";
+const ZERO_R2 = {
+  storageBytes: 0,
+  storageGbMonth: 0,
+  storageUsd: 0,
+  storageRateVersion: null,
+  operations: {
+    classA: { quantity: 0, usd: 0, estimated: false, rateVersion: null },
+    classB: { quantity: 0, usd: 0, estimated: false, rateVersion: null },
+  },
+  operationsUsd: 0,
+  totalUsd: 0,
+  freeTier: {
+    storageGbMonth: 10,
+    classAOperations: 1_000_000,
+    classBOperations: 10_000_000,
+    scope: "account" as const,
+  },
+  note: R2_ACCOUNTING_NOTE,
+};
 
 function seedProject(app: TestApp, id: string, ownerId = USER_A.id): void {
   app.supabase.projects.push({
@@ -69,6 +89,33 @@ function seedSpend(app: TestApp): void {
       rate_status: "estimated",
       rate_version: "everypixel-lipsync-2026-11",
       effective_from: "2026-11-25T00:00:00Z",
+    },
+    {
+      provider: "r2",
+      model_key: "standard",
+      unit: "gb_month",
+      rate_usd: 0.015,
+      rate_status: "fixed",
+      rate_version: "r2-standard-2026-11-28",
+      effective_from: "2026-11-28T00:00:00Z",
+    },
+    {
+      provider: "r2",
+      model_key: "class-a",
+      unit: "operation",
+      rate_usd: 0.0000045,
+      rate_status: "fixed",
+      rate_version: "r2-standard-2026-11-28",
+      effective_from: "2026-11-28T00:00:00Z",
+    },
+    {
+      provider: "r2",
+      model_key: "class-b",
+      unit: "operation",
+      rate_usd: 0.00000036,
+      rate_status: "fixed",
+      rate_version: "r2-standard-2026-11-28",
+      effective_from: "2026-11-28T00:00:00Z",
     },
   );
 
@@ -165,6 +212,7 @@ describe("project spend", () => {
           credits: 30,
           seconds: 0,
         },
+        r2: ZERO_R2,
         byProvider: [
           {
             provider: "cloudflare",
@@ -261,6 +309,77 @@ describe("project spend", () => {
     });
   });
 
+  it("reports project-attributable R2 storage and class totals", async () => {
+    const readyAt = new Date(Date.now() - 15 * 24 * 60 * 60 * 1000).toISOString();
+    app.supabase.media.push({
+      id: randomUUID(),
+      owner_id: USER_A.id,
+      project_id: PROJECT_ID,
+      status: "ready",
+      byte_size: 1_000_000_000,
+      ready_at: readyAt,
+      created_at: readyAt,
+      deleted_at: null,
+    });
+    app.supabase.r2Usage.push(
+      {
+        owner_id: USER_A.id,
+        project_id: PROJECT_ID,
+        operation_class: "a",
+        operation: "put_object",
+        quantity: 2,
+        is_estimated: true,
+        rate_version: "r2-standard-2026-11-28",
+      },
+      {
+        owner_id: USER_A.id,
+        project_id: PROJECT_ID,
+        operation_class: "b",
+        operation: "get_object",
+        quantity: 3,
+        is_estimated: false,
+        rate_version: "r2-standard-2026-11-28",
+      },
+    );
+
+    const response = await apiRequest(app.url, `/api/projects/${PROJECT_ID}/spend`);
+    expect(response.status).toBe(200);
+    const body = (await response.json()) as {
+      spend: {
+        r2: {
+          storageBytes: number;
+          storageGbMonth: number;
+          storageUsd: number | null;
+          storageRateVersion: string | null;
+          operationsUsd: number;
+          totalUsd: number | null;
+          operations: {
+            classA: { quantity: number; usd: number; estimated: boolean; rateVersion: string | null };
+            classB: { quantity: number; usd: number; estimated: boolean; rateVersion: string | null };
+          };
+        };
+      };
+    };
+    expect(body.spend.r2.storageBytes).toBe(1_000_000_000);
+    expect(body.spend.r2.storageGbMonth).toBeCloseTo(0.5, 2);
+    expect(body.spend.r2.storageRateVersion).toBe("r2-standard-2026-11-28");
+    expect(body.spend.r2.storageUsd).toBeGreaterThan(0);
+    expect(body.spend.r2.operations.classA).toEqual({
+      quantity: 2,
+      usd: 0.000009,
+      estimated: true,
+      rateVersion: "r2-standard-2026-11-28",
+    });
+    expect(body.spend.r2.operations.classB).toEqual({
+      quantity: 3,
+      usd: 0.00000108,
+      estimated: false,
+      rateVersion: "r2-standard-2026-11-28",
+    });
+    expect(body.spend.r2.operationsUsd).toBe(0.00001008);
+    expect(body.spend.r2.totalUsd).toBeCloseTo((body.spend.r2.storageUsd ?? 0) + 0.00001008, 9);
+  });
+
   it("pages the breakdown instead of truncating after 200 groups", async () => {
     for (let index = 0; index < 201; index += 1) {
       app.supabase.imageGenerations.push({
@@ -306,6 +425,7 @@ describe("project spend", () => {
           seconds: 0,
         },
         byProvider: [],
+        r2: ZERO_R2,
       },
     });
   });

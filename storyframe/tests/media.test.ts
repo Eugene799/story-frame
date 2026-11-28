@@ -110,6 +110,28 @@ describe("private media storage", () => {
         byteSize: PNG.length,
         sceneKey: "scene-1",
       });
+      expect(app.supabase.r2Usage).toHaveLength(2);
+      expect(app.supabase.r2Usage).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            owner_id: USER_A.id,
+            project_id: projectId,
+            media_id: ticket.media.id,
+            operation_class: "a",
+            operation: "put_object",
+            source: "media_lifecycle",
+            is_estimated: true,
+            dedupe_key: `media-ready:${ticket.media.id}:a`,
+            rate_version: "r2-standard-2026-11-28",
+          }),
+          expect.objectContaining({
+            operation_class: "b",
+            operation: "head_object",
+            source: "server_observed",
+            is_estimated: false,
+          }),
+        ]),
+      );
 
       const playbackResponse = await apiRequest(
         app.url,
@@ -119,6 +141,13 @@ describe("private media storage", () => {
       const playback = (await playbackResponse.json()) as { url: string; contentType: string; byteSize: number };
       expect(playback.contentType).toBe("image/png");
       expect(playback.byteSize).toBe(PNG.length);
+      expect(app.supabase.r2Usage).toHaveLength(4);
+      expect(app.supabase.r2Usage).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({ operation: "head_object", source: "server_observed" }),
+          expect.objectContaining({ operation: "get_object", source: "playback_url", is_estimated: true }),
+        ]),
+      );
 
       const downloaded = Buffer.from(await (await fetch(playback.url)).arrayBuffer());
       expect(downloaded.equals(PNG)).toBe(true);

@@ -42,6 +42,7 @@ import type { ProjectStore } from "./projects";
 import type { RowClaim } from "./job-lease";
 import type { R2Client } from "./r2";
 import { R2Error } from "./r2";
+import { recordR2UsageBestEffort, type R2UsageStore } from "./r2-usage";
 
 /**
  * Phase 9 slice 1: the export row, its provider job, and the single copy.
@@ -879,6 +880,8 @@ export interface VideoExportDeps {
   mediaLimits: MediaLimits;
   /** One export at a time: a refused claim leaves the row to its holder. */
   claimRow: RowClaim;
+  /** Optional append-only R2 operation ledger. */
+  r2Usage?: R2UsageStore;
   fetchImpl?: typeof fetch;
   now?: () => number;
   logger?: { error(message: string): void };
@@ -1915,6 +1918,34 @@ export function createVideoExportService(deps: VideoExportDeps): VideoExportServ
       throw new ApiError(409, "VIDEO_RENDER_NOT_READY", "The stored render is missing from the bucket.");
     }
     const presigned = deps.objects.presignGet(stored.objectKey, deps.mediaLimits.downloadUrlSeconds);
+    await recordR2UsageBestEffort(
+      deps.r2Usage,
+      [
+        {
+          ownerId,
+          projectId,
+          mediaId: record.mediaId,
+          objectKey: stored.objectKey,
+          operationClass: "b",
+          operation: "head_object",
+          quantity: 1,
+          source: "server_observed",
+          estimated: false,
+        },
+        {
+          ownerId,
+          projectId,
+          mediaId: record.mediaId,
+          objectKey: stored.objectKey,
+          operationClass: "b",
+          operation: "get_object",
+          quantity: 1,
+          source: "playback_url",
+          estimated: true,
+        },
+      ],
+      log,
+    );
     return {
       url: presigned.url,
       expiresAt: presigned.expiresAt,

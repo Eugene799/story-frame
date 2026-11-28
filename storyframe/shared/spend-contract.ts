@@ -1,4 +1,6 @@
-/** Phase 14 slices 1–2: read-only spend totals and provider provenance. */
+/** Phase 14 slices 1–4: spend totals, provider provenance, and R2 accounting. */
+
+import type { ProjectR2Spend } from "./r2-contract";
 
 export const SPEND_CURRENCY = "USD" as const;
 
@@ -52,6 +54,12 @@ export interface ProjectSpend {
   unpriced: UnpricedSpend;
   /** Cost provenance grouped by provider, model, unit, and rate. */
   byProvider: ProjectSpendBreakdown[];
+  /**
+   * Project-attributable R2 storage and operation accounting. This is kept
+   * separate from `committedUsd` because R2's monthly free allowance is
+   * account-level, not project-level.
+   */
+  r2: ProjectR2Spend;
 }
 
 export interface ProjectSpendResponse {

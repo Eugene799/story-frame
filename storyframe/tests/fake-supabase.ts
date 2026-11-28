@@ -97,6 +97,8 @@ export interface FakeSupabase {
   narrationUsage: Record<string, unknown>[];
   videoUsage: Record<string, unknown>[];
   lipsyncUsage: Record<string, unknown>[];
+  /** Append-only project R2 operation rows. */
+  r2Usage: Record<string, unknown>[];
   /** Server-only rate-card rows used by the spend views. */
   providerRates: Record<string, unknown>[];
   products: Record<string, unknown>[];
@@ -176,6 +178,7 @@ export async function startFakeSupabase(
   const narrationUsage: Record<string, unknown>[] = [];
   const videoUsage: Record<string, unknown>[] = [];
   const lipsyncUsage: Record<string, unknown>[] = [];
+  const r2Usage: Record<string, unknown>[] = [];
   const providerRates: Record<string, unknown>[] = [];
   const products: Record<string, unknown>[] = [];
   const campaigns: Record<string, unknown>[] = [];
@@ -198,6 +201,7 @@ export async function startFakeSupabase(
     narration_usage: narrationUsage,
     video_usage: videoUsage,
     lipsync_usage: lipsyncUsage,
+    r2_usage: r2Usage,
     provider_rate_card: providerRates,
     products,
     campaigns,
@@ -447,6 +451,106 @@ export async function startFakeSupabase(
       grouped.set(key, total);
     }
     return [...grouped.values()];
+  }
+
+  /** Mirrors project_r2_storage: current project-attributable byte-time. */
+  function projectR2Storage(): Record<string, unknown>[] {
+    const grouped = new Map<
+      string,
+      { owner_id: string; project_id: string; storage_bytes: number; byte_seconds: number }
+    >();
+    const now = Date.now();
+    for (const row of media) {
+      if (typeof row.owner_id !== "string" || typeof row.project_id !== "string") continue;
+      const bytes = ledgerNumber(row.byte_size) ?? 0;
+      if (bytes <= 0) continue;
+      const status = String(row.status);
+      if (status !== "ready" && status !== "deleted") continue;
+      const started = Date.parse(String(row.ready_at ?? row.created_at));
+      const ended = status === "deleted" ? Date.parse(String(row.deleted_at)) : now;
+      if (!Number.isFinite(started) || !Number.isFinite(ended)) continue;
+      const key = `${row.owner_id}\n${row.project_id}`;
+      const total = grouped.get(key) ?? {
+        owner_id: row.owner_id,
+        project_id: row.project_id,
+        storage_bytes: 0,
+        byte_seconds: 0,
+      };
+      if (status === "ready") total.storage_bytes += bytes;
+      total.byte_seconds += bytes * Math.max(0, (ended - started) / 1000);
+      grouped.set(key, total);
+    }
+    const rate = rateCardFor({
+      provider: "r2",
+      unit: "gb_month",
+      model_key: "standard",
+      occurred_at: new Date(now).toISOString(),
+    });
+    return [...grouped.values()].map((row) => {
+      const gbMonth = row.byte_seconds / 1_000_000_000 / 2_592_000;
+      return {
+        owner_id: row.owner_id,
+        project_id: row.project_id,
+        storage_bytes: row.storage_bytes,
+        gb_month: gbMonth,
+        rate_version: rate.rate_card_version,
+        rate_usd: rate.rate_usd,
+        usd_estimate:
+          rate.rate_usd === null ? null : Number((gbMonth * rate.rate_usd).toFixed(9)),
+      };
+    });
+  }
+
+  /** Mirrors project_r2_operations: gross project-attributable class totals. */
+  function r2OperationRate(rateVersion: unknown, operationClass: "a" | "b"): number {
+    const modelKey = operationClass === "a" ? "class-a" : "class-b";
+    const card = providerRates.find(
+      (row) =>
+        row.provider === "r2" &&
+        row.unit === "operation" &&
+        row.model_key === modelKey &&
+        row.rate_version === rateVersion,
+    );
+    return ledgerNumber(card?.rate_usd) ?? 0;
+  }
+
+  function projectR2Operations(): Record<string, unknown>[] {
+    const grouped = new Map<
+      string,
+      {
+        owner_id: string;
+        project_id: string;
+        operation_class: string;
+        quantity: number;
+        usd_estimate: number;
+        estimated: boolean;
+        rate_version: string | null;
+      }
+    >();
+    for (const row of r2Usage) {
+      if (typeof row.owner_id !== "string" || typeof row.project_id !== "string") continue;
+      const operationClass = row.operation_class === "a" || row.operation_class === "b"
+        ? row.operation_class
+        : null;
+      if (operationClass === null) continue;
+      const key = `${row.owner_id}\n${row.project_id}\n${operationClass}`;
+      const total = grouped.get(key) ?? {
+        owner_id: row.owner_id,
+        project_id: row.project_id,
+        operation_class: operationClass,
+        quantity: 0,
+        usd_estimate: 0,
+        estimated: false,
+        rate_version: null,
+      };
+      const quantity = ledgerNumber(row.quantity) ?? 0;
+      total.quantity += quantity;
+      total.usd_estimate += quantity * r2OperationRate(row.rate_version, operationClass);
+      total.estimated = total.estimated || row.is_estimated === true;
+      if (typeof row.rate_version === "string") total.rate_version = row.rate_version;
+      grouped.set(key, total);
+    }
+    return [...grouped.values()].map((row) => ({ ...row, usd_estimate: Number(row.usd_estimate.toFixed(9)) }));
   }
 
   let failWritesRemaining = options.failWrites ?? 0;
@@ -1042,7 +1146,9 @@ export async function startFakeSupabase(
       if (
         url.pathname === "/rest/v1/project_spend_totals" ||
         url.pathname === "/rest/v1/project_spend_unpriced" ||
-        url.pathname === "/rest/v1/project_spend_breakdown"
+        url.pathname === "/rest/v1/project_spend_breakdown" ||
+        url.pathname === "/rest/v1/project_r2_storage" ||
+        url.pathname === "/rest/v1/project_r2_operations"
       ) {
         if (
           request.headers.apikey !== SERVICE_ROLE_KEY ||
@@ -1060,7 +1166,11 @@ export async function startFakeSupabase(
             ? projectSpendTotals()
             : url.pathname === "/rest/v1/project_spend_unpriced"
               ? projectSpendUnpriced()
-              : projectSpendBreakdown();
+              : url.pathname === "/rest/v1/project_r2_storage"
+                ? projectR2Storage()
+                : url.pathname === "/rest/v1/project_r2_operations"
+                  ? projectR2Operations()
+                  : projectSpendBreakdown();
         const owner = url.searchParams.get("owner_id")?.replace(/^eq\./, "");
         const project = url.searchParams.get("project_id")?.replace(/^eq\./, "");
         const rows = data.filter(
@@ -1165,6 +1275,21 @@ export async function startFakeSupabase(
             const created: Record<string, unknown>[] = [];
 
             for (const body of bodies) {
+              // Mirrors the R2 ledger's unique lifecycle key when the client
+              // asks PostgREST to ignore conflicts on it.
+              if (
+                table === "r2_usage" &&
+                typeof body.dedupe_key === "string" &&
+                url.searchParams.get("on_conflict") === "dedupe_key" &&
+                data.some((row) => row.dedupe_key === body.dedupe_key)
+              ) {
+                if (String(request.headers.prefer ?? "").includes("ignore-duplicates")) {
+                  continue;
+                }
+                sendJson(response, 409, { code: "23505", message: "duplicate R2 lifecycle key" });
+                return;
+              }
+
               // Mirrors the partial unique index: one pending image generation
               // per owner, across instances.
               if (
@@ -1494,6 +1619,7 @@ export async function startFakeSupabase(
     narrationUsage,
     videoUsage,
     lipsyncUsage,
+    r2Usage,
     providerRates,
     products,
     campaigns,

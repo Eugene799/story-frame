@@ -1,4 +1,4 @@
-# StoryFrame — Phase 11 implemented; Phase 14 slices 1–2 landed
+# StoryFrame — Phase 11 implemented; Phase 14 slices 1–3 landed
 
 This repository state keeps the Phase 2 pieces — a **server-verified Supabase session boundary**, a **durable,
 idempotent usage ledger**, and the **project data model** with owner-scoped access — and the Phase 3 **private media
@@ -16,7 +16,9 @@ snapshot, a one-way selected manifest, a dashboard catalog panel, and an apply s
 into an approved project revision the existing video export can render. Phase 14 slices 1 and 2 add owner-scoped,
 read-only project spend totals over the existing ledgers plus an effective-dated provider rate card and provider/model
 cost provenance; the image ledger now survives project deletion so its cost history keeps counting toward the account
-guard. See [the roadmap and merge gates](../ROADMAP.md) for the remaining phases.
+guard. Slice 3 adds project-attributable R2 Standard storage and Class A/B operation accounting at verified rates, with
+server-written estimate provenance and the account-level free allowance reported separately. See [the roadmap and merge
+gates](../ROADMAP.md) for the remaining phases.
 
 The account screens use real Supabase email/password sign-in, sign-up, and password recovery, and the signed-in
 workspace handles projects, media, planning, and exports. The Phase 1–2 connection-test screen remains a development
@@ -255,9 +257,9 @@ NODE_ENV=production PORT=8788 HOST=0.0.0.0 \
 APP_ORIGIN=http://127.0.0.1:8788 npm run preflight:deploy -- http://127.0.0.1:8788
 ```
 
-Exit `0` with 20/20 means the probe itself works — the client and its bundle are served, `/api/health` is ready, an
-unknown `/api` path is the JSON `404`, and both video-export schema columns plus all four spend views are readable.
-The six schema checks fail, and the command exits `1`, until migrations 24, 25, and 27 are applied. The startup line already
+Exit `0` with 22/22 means the probe itself works — the client and its bundle are served, `/api/health` is ready, an
+unknown `/api` path is the JSON `404`, and both video-export schema columns plus all six spend/R2 views are readable.
+The eight schema checks fail, and the command exits `1`, until migrations 24, 25, 27, and 28 are applied. The startup line already
 shows the three caps, so the evidence you will rely on in step 4 has been seen once before it matters. This step cannot speak for the host: `dist/` here is built by the
 command above, and every value it checks comes from this shell or this `.env`. Stop the server (`Ctrl-C`, or kill its
 PID) before moving on.
@@ -386,7 +388,7 @@ that applies the new plan. Add the paid provider keys only once the instance is 
 report `serviceDetails.plan: "starter"`. *Build Pipeline* has its own Starter tier and can read Starter while the
 instance is still `free`. Wait for the deploy the switch triggers to reach `live`; its startup line must show the same
 three caps as `render.yaml` (`video.maxBytes=67108864`, `lipsync.maxInputBytes=16777216`,
-`lipsync.maxOutputBytes=67108864`). Re-run step 4 unchanged: 20/20 `PASS`, exit `0`, then `/api/health` `200` with
+`lipsync.maxOutputBytes=67108864`). Re-run step 4 unchanged: 22/22 `PASS`, exit `0`, then `/api/health` `200` with
 `auth`, `ledger`, and `storage` true. To prove the instance stays awake, note the time of a successful health request,
 leave the service idle for at least 20 minutes, and request `/api/health` again: it should answer without the ~1 minute
 boot, the logs should show no new startup banner, and *Events* should show no spin-down. A pending image or render
@@ -478,6 +480,7 @@ these tables. Apply them in filename order:
 25. `20261128090000_create_project_spend_views.sql` (Phase 14 slice 1: read-only project spend views and their indexes)
 26. `20261128091000_preserve_image_usage_on_project_delete.sql` (preserve image spend when a project is deleted)
 27. `20261128100000_add_provider_rate_card_and_spend_provenance.sql` (Phase 14 slice 2: effective-dated rate card and provider/model spend provenance)
+28. `20261128110000_add_project_r2_accounting.sql` (Phase 14 slice 3: verified R2 rates, append-only operation ledger, and project storage/operation views)
 
 Run the compatibility check first. It must return no rows:
 
@@ -521,14 +524,17 @@ service-role read of `product_ad_concepts` returning `200 []`. The twenty-fourth
 `20261127130000_allow_ad_concept_variants.sql`, is **not applied**: a PostgREST read of
 `render_snapshots.variant_index` returns `400` with code `42703`. Apply it before deploying this code; until then a
 deployment running it answers `503 VIDEO_SCHEMA_OUTDATED` for every new video export, and `npm run preflight:deploy`
-fails its two column checks plus its four spend-view checks. The twenty-fifth,
+fails its two column checks plus its six spend/R2 view checks. The twenty-fifth,
 `20261128090000_create_project_spend_views.sql`, is also **not applied**; until it is,
 `GET /api/projects/:id/spend` answers `503 SPEND_UNAVAILABLE`, while existing paid routes are unaffected. The
 twenty-sixth, `20261128091000_preserve_image_usage_on_project_delete.sql`, is **not applied** either; until it is,
 deleting a project still deletes its image cost rows. The twenty-seventh,
 `20261128100000_add_provider_rate_card_and_spend_provenance.sql`, is **not applied**; until it is, the spend route
-cannot read `project_spend_breakdown` and the preflight breakdown check fails. `npm run verify:sql` proves all
-twenty-seven files locally first and now reports 177/177; after applying the first two Phase 9 migrations a PostgREST probe returned `200` for
+cannot read `project_spend_breakdown` and the preflight breakdown check fails. The twenty-eighth,
+`20261128110000_add_project_r2_accounting.sql`, is also **not applied**; until it is, the spend route cannot read
+`project_r2_storage` or `project_r2_operations`, so R2 accounting fails the request and the two R2 preflight checks
+fail. Media upload and playback keep working because their R2 ledger writes are best-effort. `npm run verify:sql`
+proves all twenty-eight files locally first and now reports 183/183; after applying the first two Phase 9 migrations a PostgREST probe returned `200` for
 `render_snapshots.kind`, `render_snapshots.media_id`, and `video_usage`.** The Phase 6 catalog was
 checked directly after applying it: `media_metadata.provenance` and its object constraint exist,
 `media_metadata_ready_stock_import_key` is a partial unique index on the owner, project, provider, asset id, and
@@ -796,7 +802,7 @@ rejected request cannot append a revision.
 | `PUT /api/projects/:id` | Replace `{ title, document }`, sending the `version` last read. Scene asset ids must be UUID-shaped ready media in the same project (`422 MEDIA_ASSET_INVALID` otherwise). |
 | `DELETE /api/projects/:id` | Delete an owned project; its revisions cascade. Refused with `409 PROJECT_MEDIA_IN_USE` while a catalog product still references one of its images. |
 | `GET /api/projects/:id/revisions` | The owner's 20 newest revision summaries (no document payloads). |
-| `GET /api/projects/:id/spend` | Owner-scoped, read-only spend totals from the existing ledgers: committed, reserved, and actual USD, unpriced quantities by unit, and a `byProvider` breakdown with provider, model, unit, matched rate-card version/status, card USD rate, and per-rate totals. No budget and no provider call. |
+| `GET /api/projects/:id/spend` | Owner-scoped, read-only spend totals from the existing ledgers: committed, reserved, and actual USD, unpriced quantities by unit, and a `byProvider` breakdown with provider, model, unit, matched rate-card version/status, card USD rate, and per-rate totals. Also returns `r2`: project-attributable Standard storage bytes/GB-months and Class A/B operation counts, nominal USD, estimate provenance, and the separately scoped account free allowance. Operation USD is resolved from the exact rate-card version recorded on each row. No budget and no provider call. |
 | `POST /api/projects/:id/export` | Export the `{ title, document }` the editor is showing. Returns the document, one unique stock credit per referenced asset (creator, provider, source page, license, scene ids), and a render payload with per-scene credited assets. Attribution is read from stored media rows, never the request. |
 
 Ownership is enforced explicitly on every query: the server filters on the id verified from the session, never on a
@@ -1093,7 +1099,8 @@ $0.03 per 1,000 characters (`deepgram-aura-2-2026-11-25`), and **20 JSON2Video c
 10-second renders at the recorded one-credit-per-output-second rate (`json2video-2026-11-25`). The refused fiction
 submission reserved and consumed no render credit. JSON2Video publishes no credits-to-USD rate, so no dollar figure is
 invented. Each project uploaded two 1×1 PNGs; the two accepted renders
-added one MP4 each. R2 storage and request charges are not separately metered here. Narration and video ledger rows
+added one MP4 each. R2 storage and request charges were not separately metered in that run; the Phase 14 slice 3
+accounting is a nominal project-attributable estimate, not a provider invoice. Narration and video ledger rows
 were removed with the disposable user, so this table is the durable record of those calls. Earlier exploratory
 attempts from the same session are not itemized; the table covers only the runs whose output was retained in
 `/tmp/phase10-live.log` and `/tmp/phase10-live-fiction.log`.

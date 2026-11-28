@@ -2,6 +2,7 @@ import { ApiError } from "./api-error";
 import { detectMediaType, mediaObjectKey, newMediaId, type MediaLimits, type MediaStore } from "./media";
 import { readMp4DurationSeconds } from "./mp4";
 import { R2Error, type R2Client } from "./r2";
+import { recordR2UsageBestEffort, type R2UsageStore } from "./r2-usage";
 import type { RowClaim } from "./job-lease";
 import {
   EverypixelError,
@@ -370,6 +371,8 @@ export interface LipsyncDeps {
   mediaLimits: MediaLimits;
   /** One export at a time: a refused claim leaves the row to its holder. */
   claimRow: RowClaim;
+  /** Optional append-only R2 operation ledger. */
+  r2Usage?: R2UsageStore;
   fetchImpl?: typeof fetch;
   now?: () => number;
   logger?: { error(message: string): void };
@@ -848,6 +851,23 @@ export function createLipsyncService(deps: LipsyncDeps): LipsyncService {
       throw new ApiError(409, "LIPSYNC_NOT_READY", "The stored lip sync is no longer available.");
     }
     const presigned = deps.objects.presignGet(stored.objectKey, deps.mediaLimits.downloadUrlSeconds);
+    await recordR2UsageBestEffort(
+      deps.r2Usage,
+      [
+        {
+          ownerId,
+          projectId,
+          mediaId: row.outputMediaId,
+          objectKey: stored.objectKey,
+          operationClass: "b",
+          operation: "get_object",
+          quantity: 1,
+          source: "playback_url",
+          estimated: true,
+        },
+      ],
+      log,
+    );
     return {
       url: presigned.url,
       expiresAt: presigned.expiresAt,

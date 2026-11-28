@@ -40,6 +40,7 @@ const MIGRATIONS = [
   "20261128090000_create_project_spend_views.sql",
   "20261128091000_preserve_image_usage_on_project_delete.sql",
   "20261128100000_add_provider_rate_card_and_spend_provenance.sql",
+  "20261128110000_add_project_r2_accounting.sql",
 ];
 const MIGRATIONS_DIR = join(dirname(fileURLToPath(import.meta.url)), "..", "supabase", "migrations");
 
@@ -881,6 +882,68 @@ check("provider_rate_card: the service role reads the seeded card",
   (await count("provider_rate_card", "provider = 'deepgram' and rate_status = 'fixed'", [])) === 1);
 check("provider_rate_card: authenticated reads are refused (42501)",
   (await errorCode(() => as("authenticated", USER_A, "select count(*) from public.provider_rate_card"))) === "42501");
+check("provider_rate_card: R2 storage and class rates are seeded",
+  (await count("provider_rate_card",
+    "provider = 'r2' and unit = 'gb_month' and rate_usd = 0.015", [])) === 1 &&
+    (await count("provider_rate_card",
+      "provider = 'r2' and unit = 'operation' and model_key = 'class-a' and rate_usd = 0.0000045", [])) === 1 &&
+    (await count("provider_rate_card",
+      "provider = 'r2' and unit = 'operation' and model_key = 'class-b' and rate_usd = 0.00000036", [])) === 1);
+
+// 10c-bis. R2 accounting is project-attributable, append-only, and gross of the
+// account-level free allowance.
+const r2MediaId = "ffffffff-ffff-4fff-8fff-ffffffffffff";
+await as("service_role", null,
+  `insert into public.media_metadata
+     (id, project_id, owner_id, kind, object_key, content_type, status, byte_size, ready_at)
+   values ($1, $2, $3, 'image', $4, 'image/png', 'ready', 1000000000, now() - interval '15 days')`,
+  [r2MediaId, PROJECT_SPEND, USER_B, `media/${USER_B}/${r2MediaId}`]);
+await as("service_role", null,
+  `insert into public.r2_usage
+     (owner_id, project_id, media_id, operation_class, operation, quantity, source,
+      is_estimated, rate_version)
+   values ($1, $2, $3, 'a', 'put_object', 2, 'media_lifecycle', true,
+           'r2-standard-2026-11-28'),
+          ($1, $2, $3, 'b', 'get_object', 3, 'playback_url', false,
+           'r2-standard-2026-11-28')`,
+  [USER_B, PROJECT_SPEND, r2MediaId]);
+const r2Storage = await as<Record<string, unknown>>("service_role", null,
+  `select storage_bytes, gb_month, rate_version, usd_estimate
+     from public.project_r2_storage where project_id = $1`,
+  [PROJECT_SPEND]);
+check("project R2 storage accrues project-attributable byte-time at the verified rate",
+  r2Storage.length === 1 &&
+    Number(r2Storage[0].storage_bytes) === 1000000000 &&
+    Math.abs(Number(r2Storage[0].gb_month) - 0.5) < 0.01 &&
+    r2Storage[0].rate_version === "r2-standard-2026-11-28" &&
+    Math.abs(Number(r2Storage[0].usd_estimate) - 0.0075) < 0.0001,
+  JSON.stringify(r2Storage));
+const r2Operations = await as<Record<string, unknown>>("service_role", null,
+  `select operation_class, quantity, usd_estimate, estimated
+     from public.project_r2_operations where project_id = $1 order by operation_class`,
+  [PROJECT_SPEND]);
+check("project R2 operations group class totals and preserve estimate provenance",
+  r2Operations.length === 2 &&
+    r2Operations[0].operation_class === "a" &&
+    Number(r2Operations[0].quantity) === 2 &&
+    Number(r2Operations[0].usd_estimate) === 0.000009 &&
+    r2Operations[0].estimated === true &&
+    r2Operations[1].operation_class === "b" &&
+    Number(r2Operations[1].quantity) === 3 &&
+    Number(r2Operations[1].usd_estimate) === 0.00000108 &&
+    r2Operations[1].estimated === false,
+  JSON.stringify(r2Operations));
+check("r2_usage: authenticated reads are refused (42501)",
+  (await errorCode(() => as("authenticated", USER_A, "select count(*) from public.r2_usage"))) === "42501");
+check("project_r2_storage: authenticated reads are refused (42501)",
+  (await errorCode(() => as("authenticated", USER_A, "select count(*) from public.project_r2_storage"))) === "42501");
+check("an unknown R2 operation class is rejected (23514)",
+  (await errorCode(() => as("service_role", null,
+    `insert into public.r2_usage
+       (owner_id, project_id, operation_class, operation, quantity, source,
+        rate_version)
+     values ($1, $2, 'c', 'get_object', 1, 'server_observed', 'r2-standard-2026-11-28')`,
+    [USER_B, PROJECT_SPEND]))) === "23514");
 
 const spendBreakdown = await as<Record<string, unknown>>("service_role", null,
   `select provider, model_key, unit, rate_version, rate_card_version, rate_status,

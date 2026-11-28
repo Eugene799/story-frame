@@ -583,6 +583,17 @@ describe("image generation", () => {
       jobId: "job-orphan",
     });
 
+    // The orphan blocks a new generation, but there is no project to refresh it
+    // through; the refusal must point only at owner settlement.
+    const nextProject = await createProject(app);
+    const blocked = await api(app, USER_A.token, "POST", `/api/projects/${nextProject}/image-generations`, {
+      modelKey: "cloudflare:flux-1-schnell",
+      prompt: "while orphan pending",
+    });
+    expect(blocked.status).toBe(429);
+    expect(blocked.body.error.message).toContain("Settle it");
+    expect(blocked.body.error.message).not.toContain("Refresh");
+
     const foreign = await api(
       app,
       USER_B.token,
@@ -604,7 +615,6 @@ describe("image generation", () => {
       errorCode: "IMAGE_PROJECT_DELETED",
     });
 
-    const nextProject = await createProject(app);
     const created = await api(app, USER_A.token, "POST", `/api/projects/${nextProject}/image-generations`, {
       modelKey: "cloudflare:flux-1-schnell",
       prompt: "after orphan settle",

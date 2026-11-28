@@ -143,11 +143,14 @@ const requiredColumns: RequiredColumn[] = [
 // own existence check. Each read below asks for at most one row and writes nothing.
 const spendViewsMigration = "20261128090000_create_project_spend_views.sql";
 const spendProvenanceMigration = "20261128100000_add_provider_rate_card_and_spend_provenance.sql";
+const r2AccountingMigration = "20261128110000_add_project_r2_accounting.sql";
 const requiredViews = [
   { name: "project_spend", migration: spendViewsMigration },
   { name: "project_spend_totals", migration: spendViewsMigration },
   { name: "project_spend_unpriced", migration: spendViewsMigration },
   { name: "project_spend_breakdown", migration: spendProvenanceMigration },
+  { name: "project_r2_storage", migration: r2AccountingMigration },
+  { name: "project_r2_operations", migration: r2AccountingMigration },
 ];
 
 const supabaseUrl = value("SUPABASE_URL")?.replace(/\/+$/, "") ?? null;

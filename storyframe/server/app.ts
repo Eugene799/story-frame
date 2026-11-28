@@ -121,6 +121,11 @@ import {
   type MediaStore,
 } from "./media";
 import { R2Error, createR2Client, type R2Client } from "./r2";
+import {
+  createSupabaseR2UsageStore,
+  recordR2UsageBestEffort,
+  type R2UsageStore,
+} from "./r2-usage";
 import { DEEPGRAM_PREVIEW_TEXT, loadDeepgramSettings, synthesizeSpeech } from "./deepgram";
 import {
   createSupabaseNarrationUsageStore,
@@ -611,12 +616,25 @@ export function createStoryframeServer(options: ServerOptions = {}): Server {
         })
       : null;
 
+  // Accounting is optional: media uploads must keep working while migration 28
+  // is unapplied, and the ledger holds only project-attributable operations.
+  const r2UsageStore: R2UsageStore | null =
+    config.supabaseUrl && config.supabaseServiceRoleKey
+      ? createSupabaseR2UsageStore({
+          url: config.supabaseUrl,
+          serviceRoleKey: config.supabaseServiceRoleKey,
+          timeoutMs: config.authTimeoutMs,
+        })
+      : null;
+
   const mediaStore: MediaStore | null =
     config.supabaseUrl && config.supabaseServiceRoleKey
       ? createSupabaseMediaStore({
           url: config.supabaseUrl,
           serviceRoleKey: config.supabaseServiceRoleKey,
           timeoutMs: config.authTimeoutMs,
+          r2Usage: r2UsageStore ?? undefined,
+          logger: log,
         })
       : null;
 
@@ -687,6 +705,7 @@ export function createStoryframeServer(options: ServerOptions = {}): Server {
           fetchImpl,
           now,
           logger: log,
+          r2Usage: r2UsageStore ?? undefined,
           claimRow: rowClaimer("video-row", "VIDEO_ROW"),
         })
       : null;
@@ -713,6 +732,7 @@ export function createStoryframeServer(options: ServerOptions = {}): Server {
           fetchImpl,
           now,
           logger: log,
+          r2Usage: r2UsageStore ?? undefined,
           claimRow: rowClaimer("lipsync-row", "LIPSYNC_ROW"),
         })
       : null;
@@ -1608,10 +1628,11 @@ export function createStoryframeServer(options: ServerOptions = {}): Server {
         pending.projectId === null
           ? "for a project that was deleted"
           : `in project ${pending.projectId}`;
+      const recovery = pending.projectId === null ? "Settle it" : "Refresh or settle it";
       throw new HttpError(
         429,
         "IMAGE_GENERATION_IN_FLIGHT",
-        `A generation is still pending ${where}${pending.jobId ? ` (job ${pending.jobId})` : ""}. Refresh or settle it, or wait for it to expire.`,
+        `A generation is still pending ${where}${pending.jobId ? ` (job ${pending.jobId})` : ""}. ${recovery}, or wait for it to expire.`,
         { pending: pendingJobView(pending) },
       );
     }
@@ -4049,6 +4070,22 @@ export function createStoryframeServer(options: ServerOptions = {}): Server {
         );
       }
 
+      await recordR2UsageBestEffort(
+        r2UsageStore,
+        [
+          {
+            ownerId: user.id,
+            projectId,
+            mediaId,
+            operationClass: "b",
+            operation: "head_object",
+            quantity: 1,
+            source: "server_observed",
+            estimated: false,
+          },
+        ],
+        log,
+      );
       const media = await store.markReady(user.id, projectId, mediaId, {
         contentType: detected.contentType,
         byteSize: head.byteSize,
@@ -4070,6 +4107,34 @@ export function createStoryframeServer(options: ServerOptions = {}): Server {
         throw new HttpError(409, "MEDIA_OBJECT_MISSING", "The stored object is missing from the bucket.");
       }
       const playback = objects.presignGet(objectKey, config.media.downloadUrlSeconds);
+      await recordR2UsageBestEffort(
+        r2UsageStore,
+        [
+          {
+            ownerId: user.id,
+            projectId,
+            mediaId,
+            objectKey,
+            operationClass: "b",
+            operation: "head_object",
+            quantity: 1,
+            source: "server_observed",
+            estimated: false,
+          },
+          {
+            ownerId: user.id,
+            projectId,
+            mediaId,
+            objectKey,
+            operationClass: "b",
+            operation: "get_object",
+            quantity: 1,
+            source: "playback_url",
+            estimated: true,
+          },
+        ],
+        log,
+      );
       sendJson(response, 200, {
         ok: true,
         url: playback.url,

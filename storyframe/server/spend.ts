@@ -7,6 +7,13 @@ import {
   type SpendUnit,
   type UnpricedSpend,
 } from "../shared/spend-contract";
+import {
+  R2_ACCOUNTING_NOTE,
+  R2_FREE_TIER,
+  type ProjectR2Spend,
+  type R2OperationClass,
+  type R2OperationSummary,
+} from "../shared/r2-contract";
 
 interface SupabaseProjectSpendStoreOptions {
   url: string;
@@ -40,6 +47,9 @@ const RATE_STATUSES: readonly SpendRateStatus[] = [
   "provider_unit",
   "unpriced",
 ];
+const R2_STORAGE_COLUMNS = "storage_bytes,gb_month,usd_estimate,rate_version";
+const R2_OPERATION_COLUMNS =
+  "operation_class,quantity,usd_estimate,estimated,rate_version";
 const BREAKDOWN_PAGE_SIZE = 200;
 const BREAKDOWN_ORDER = [
   "provider.asc",
@@ -74,6 +84,27 @@ function amount(value: unknown): number {
 
 function rounded(value: number): number {
   return Number(value.toFixed(6));
+}
+
+function roundedR2(value: number): number {
+  return Number(value.toFixed(9));
+}
+
+function operationSummary(
+  row: Record<string, unknown> | undefined,
+): R2OperationSummary {
+  if (!row) return { quantity: 0, usd: 0, estimated: false, rateVersion: null };
+  return {
+    quantity: amount(row.quantity),
+    usd: roundedR2(amount(row.usd_estimate)),
+    estimated: row.estimated === true,
+    rateVersion: nullableText(row.rate_version, "R2 rate version"),
+  };
+}
+
+function r2OperationClass(value: unknown): R2OperationClass {
+  if (value === "a" || value === "b") return value;
+  throw new ApiError(503, "SPEND_STORE_CORRUPT", "The spend store returned an unknown R2 class.");
 }
 
 const UNIT_FIELD: Record<SpendUnit, keyof UnpricedSpend> = {
@@ -219,6 +250,49 @@ export function createSupabaseProjectSpendStore(
         breakdownSortKey(left).localeCompare(breakdownSortKey(right)),
       );
 
+      const storageQuery = new URLSearchParams({
+        select: R2_STORAGE_COLUMNS,
+        owner_id: `eq.${ownerId}`,
+        project_id: `eq.${projectId}`,
+        limit: "1",
+      });
+      const storage = await read("project_r2_storage", storageQuery, "the R2 storage read");
+      const storageRow = storage[0];
+
+      const operationsQuery = new URLSearchParams({
+        select: R2_OPERATION_COLUMNS,
+        owner_id: `eq.${ownerId}`,
+        project_id: `eq.${projectId}`,
+        limit: "10",
+      });
+      const operationRows = await read(
+        "project_r2_operations",
+        operationsQuery,
+        "the R2 operation read",
+      );
+      const byClass = new Map<R2OperationClass, R2OperationSummary>();
+      for (const row of operationRows) {
+        byClass.set(r2OperationClass(row.operation_class), operationSummary(row));
+      }
+      const classA = byClass.get("a") ?? operationSummary(undefined);
+      const classB = byClass.get("b") ?? operationSummary(undefined);
+      const operationsUsd = roundedR2(classA.usd + classB.usd);
+      const storageUsd = storageRow === undefined ? 0 : nullableAmount(storageRow.usd_estimate);
+      const r2: ProjectR2Spend = {
+        storageBytes: storageRow === undefined ? 0 : amount(storageRow.storage_bytes),
+        storageGbMonth: storageRow === undefined ? 0 : amount(storageRow.gb_month),
+        storageUsd: storageUsd === null ? null : roundedR2(storageUsd),
+        storageRateVersion:
+          storageRow === undefined
+            ? null
+            : nullableText(storageRow.rate_version, "R2 storage rate version"),
+        operations: { classA, classB },
+        operationsUsd,
+        totalUsd: storageUsd === null ? null : roundedR2(storageUsd + operationsUsd),
+        freeTier: R2_FREE_TIER,
+        note: R2_ACCOUNTING_NOTE,
+      };
+
       return {
         projectId,
         currency: SPEND_CURRENCY,
@@ -227,6 +301,7 @@ export function createSupabaseProjectSpendStore(
         actualUsd: rounded(amount(total.actual_usd)),
         unpriced,
         byProvider,
+        r2,
       };
     },
   };

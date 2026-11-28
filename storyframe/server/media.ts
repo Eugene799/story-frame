@@ -10,6 +10,7 @@ import type {
 import { ApiError } from "./api-error";
 import type { RowClaim } from "./job-lease";
 import type { R2Client } from "./r2";
+import { recordR2UsageBestEffort, type R2UsageStore } from "./r2-usage";
 
 /**
  * Phase 3: private media.
@@ -469,6 +470,9 @@ interface SupabaseMediaStoreOptions {
   url: string;
   serviceRoleKey: string;
   timeoutMs: number;
+  /** Optional append-only R2 operation ledger; lifecycle writes are best-effort. */
+  r2Usage?: R2UsageStore;
+  logger?: { error(message: string): void };
 }
 
 export function createSupabaseMediaStore(options: SupabaseMediaStoreOptions): MediaStore {
@@ -871,6 +875,23 @@ export function createSupabaseMediaStore(options: SupabaseMediaStoreOptions): Me
       );
       if (updated.length === 0) return null;
       const counts = await referenceCounts(ownerId, [mediaId]);
+      await recordR2UsageBestEffort(
+        options.r2Usage,
+        [
+          {
+            ownerId,
+            projectId,
+            mediaId,
+            operationClass: "a",
+            operation: "put_object",
+            quantity: 1,
+            source: "media_lifecycle",
+            estimated: true,
+            dedupeKey: `media-ready:${mediaId}:a`,
+          },
+        ],
+        options.logger,
+      );
       return toMedia(updated[0], counts.get(mediaId) ?? 0);
     },
 
