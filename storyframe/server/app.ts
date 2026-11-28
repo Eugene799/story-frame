@@ -2744,7 +2744,7 @@ export function createStoryframeServer(options: ServerOptions = {}): Server {
     );
     // A short budget must fail before the first variant queues, not after two
     // paid renders and a third reservation refusal.
-    await service.assertBatchBudget(user.id, project.id, project.version, variantKeys);
+    await service.assertBatchBudget(user.id, project.id, project.document, variantKeys);
     const variants: ProductAdVariantExport[] = [];
     let usage: VideoUsageSummary | null = null;
     for (const [index, hook] of manifest.hooks.entries()) {

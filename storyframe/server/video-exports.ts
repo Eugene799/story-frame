@@ -915,7 +915,7 @@ export interface VideoExportService {
   assertBatchBudget(
     ownerId: string,
     projectId: string,
-    projectRevision: number,
+    document: ProjectDocumentV2,
     idempotencyKeys: readonly string[],
   ): Promise<void>;
   list(ownerId: string, projectId: string): Promise<{ exports: VideoExportRecord[]; usage: VideoUsageSummary }>;
@@ -982,7 +982,7 @@ export function createVideoExportService(deps: VideoExportDeps): VideoExportServ
   async function assertBatchBudget(
     ownerId: string,
     projectId: string,
-    projectRevision: number,
+    document: ProjectDocumentV2,
     idempotencyKeys: readonly string[],
   ): Promise<void> {
     let missing = 0;
@@ -996,22 +996,16 @@ export function createVideoExportService(deps: VideoExportDeps): VideoExportServ
         throw new ApiError(404, "VIDEO_EXPORT_NOT_FOUND", EXPORT_NOT_FOUND);
       }
     }
-    // A full replay matches submit(): no schema probe, credits, or project read.
+    // A full replay matches submit(): no schema probe or credit math.
     if (missing === 0) return;
 
     await assertVariantSchemaReady();
-    const project = await deps.projects.get(ownerId, projectId);
-    if (project.version !== projectRevision) {
-      throw new ApiError(
-        409,
-        "PROJECT_REVISION_NOT_FOUND",
-        "projectRevision must be the project's saved revision. Save the project, then export.",
-      );
-    }
     // A disabled limit is unlimited; there is nothing to compare in usage.
     if (limits.dailyCreditsLimit <= 0) return;
 
-    const timelineSeconds = assertRenderableDocument(project.document, limits.maxSeconds);
+    // The route passes the revision it already validated; each submit re-reads
+    // the project and rechecks that revision before it writes anything.
+    const timelineSeconds = assertRenderableDocument(document, limits.maxSeconds);
     const creditsPerVariant = Math.ceil(timelineSeconds * VIDEO_CREDITS_PER_SECOND);
     const required = creditsPerVariant * missing;
     const usage = await usageSummary(ownerId);
