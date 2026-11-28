@@ -96,6 +96,9 @@ export interface FakeSupabase {
   narrationTracks: Record<string, unknown>[];
   narrationUsage: Record<string, unknown>[];
   videoUsage: Record<string, unknown>[];
+  lipsyncUsage: Record<string, unknown>[];
+  /** Server-only rate-card rows used by the spend views. */
+  providerRates: Record<string, unknown>[];
   products: Record<string, unknown>[];
   campaigns: Record<string, unknown>[];
   productAdConcepts: Record<string, unknown>[];
@@ -172,6 +175,8 @@ export async function startFakeSupabase(
   const narrationTracks: Record<string, unknown>[] = [];
   const narrationUsage: Record<string, unknown>[] = [];
   const videoUsage: Record<string, unknown>[] = [];
+  const lipsyncUsage: Record<string, unknown>[] = [];
+  const providerRates: Record<string, unknown>[] = [];
   const products: Record<string, unknown>[] = [];
   const campaigns: Record<string, unknown>[] = [];
   const productAdConcepts: Record<string, unknown>[] = [];
@@ -192,6 +197,8 @@ export async function startFakeSupabase(
     narration_tracks: narrationTracks,
     narration_usage: narrationUsage,
     video_usage: videoUsage,
+    lipsync_usage: lipsyncUsage,
+    provider_rate_card: providerRates,
     products,
     campaigns,
     product_ad_concepts: productAdConcepts,
@@ -203,64 +210,193 @@ export async function startFakeSupabase(
     return Number.isFinite(parsed) ? parsed : null;
   }
 
-  /** Mirrors the rows the two aggregate views consume. */
+  /** Mirrors the effective-dated rate-card lookup in project_spend. */
+  function rateCardFor(row: Record<string, unknown>): {
+    rate_card_version: string | null;
+    rate_status: string;
+    rate_usd: number | null;
+  } {
+    const occurred = Date.parse(String(row.occurred_at));
+    const match = providerRates
+      .filter((card) => {
+        const effective = Date.parse(String(card.effective_from));
+        return (
+          Number.isFinite(occurred) &&
+          Number.isFinite(effective) &&
+          effective <= occurred &&
+          card.provider === row.provider &&
+          card.unit === row.unit &&
+          (card.model_key === row.model_key || card.model_key === "*")
+        );
+      })
+      .sort((left, right) => {
+        const leftExact = left.model_key === row.model_key ? 1 : 0;
+        const rightExact = right.model_key === row.model_key ? 1 : 0;
+        if (leftExact !== rightExact) return rightExact - leftExact;
+        return Date.parse(String(right.effective_from)) - Date.parse(String(left.effective_from));
+      })[0];
+    return {
+      rate_card_version: typeof match?.rate_version === "string" ? match.rate_version : null,
+      rate_status: typeof match?.rate_status === "string" ? match.rate_status : "unpriced",
+      rate_usd: ledgerNumber(match?.rate_usd),
+    };
+  }
+
+  /** Mirrors the rows the aggregate views consume. */
   function projectSpendRows(): Record<string, unknown>[] {
     const rows: Record<string, unknown>[] = [];
+    const withRate = (row: Record<string, unknown>): Record<string, unknown> => ({
+      ...row,
+      ...rateCardFor(row),
+    });
     for (const row of usage) {
       if (typeof row.project_id !== "string") continue;
       const tokens = (row.prompt_eval_count ?? 0) + (row.eval_count ?? 0);
-      rows.push({
+      rows.push(withRate({
         owner_id: row.user_id,
         project_id: row.project_id,
+        occurred_at: row.created_at,
         state: row.status === "pending" ? "reserved" : "settled",
         usd_counted: null,
         actual_usd: null,
         unpriced_quantity: tokens,
         unit: "token",
-      });
+        provider: "ollama",
+        model_key: row.returned_model ?? row.configured_model,
+        rate_version: "unpriced",
+      }));
     }
     for (const row of imageGenerations) {
       if (typeof row.project_id !== "string") continue;
       const actual = ledgerNumber(row.actual_usd);
       const counted = actual ?? ledgerNumber(row.estimated_usd);
-      rows.push({
+      rows.push(withRate({
         owner_id: row.owner_id,
         project_id: row.project_id,
+        occurred_at: row.created_at,
         state: row.status === "pending" ? "reserved" : "settled",
         usd_counted: counted,
         actual_usd: actual,
         unpriced_quantity: counted === null ? 1 : null,
         unit: "image",
-      });
+        provider: row.provider,
+        model_key: row.model_key,
+        rate_version: row.rate_version,
+      }));
     }
     for (const row of narrationUsage) {
       if (typeof row.project_id !== "string") continue;
       const cost = ledgerNumber(row.cost_usd) ?? 0;
       const pending = row.status === "pending";
-      rows.push({
+      rows.push(withRate({
         owner_id: row.owner_id,
         project_id: row.project_id,
+        occurred_at: row.created_at,
         state: pending ? "reserved" : "settled",
         usd_counted: cost,
         actual_usd: pending ? null : cost,
         unpriced_quantity: null,
         unit: "character",
-      });
+        provider: "deepgram",
+        model_key: "aura-2",
+        rate_version: row.rate_version,
+      }));
     }
     for (const row of videoUsage) {
       if (typeof row.project_id !== "string") continue;
       const credits = ledgerNumber(row.credits_counted) ?? 0;
-      rows.push({
+      rows.push(withRate({
         owner_id: row.owner_id,
         project_id: row.project_id,
+        occurred_at: row.created_at,
         state: row.status === "pending" ? "reserved" : "settled",
         usd_counted: null,
         actual_usd: null,
         unpriced_quantity: credits,
         unit: "credit",
-      });
+        provider: "json2video",
+        model_key: "video-export",
+        rate_version: row.rate_version,
+      }));
+    }
+    for (const row of lipsyncUsage) {
+      if (typeof row.project_id !== "string") continue;
+      const pending = row.status === "pending";
+      rows.push(withRate({
+        owner_id: row.owner_id,
+        project_id: row.project_id,
+        occurred_at: row.created_at,
+        state: pending ? "reserved" : "settled",
+        usd_counted: ledgerNumber(row.usd_estimate) ?? 0,
+        actual_usd: null,
+        unpriced_quantity: null,
+        unit: "second",
+        provider: "everypixel",
+        model_key: "lipsync",
+        rate_version: row.rate_version,
+      }));
     }
     return rows;
+  }
+
+  function projectSpendBreakdown(): Record<string, unknown>[] {
+    const grouped = new Map<
+      string,
+      {
+        owner_id: string;
+        project_id: string;
+        provider: string;
+        model_key: string | null;
+        unit: string;
+        rate_version: string | null;
+        rate_card_version: string | null;
+        rate_status: string;
+        rate_usd: number | null;
+        committed_usd: number;
+        reserved_usd: number;
+        actual_usd: number;
+        unpriced_quantity: number;
+        events: number;
+      }
+    >();
+    for (const row of projectSpendRows()) {
+      const key = JSON.stringify([
+        row.owner_id,
+        row.project_id,
+        row.provider,
+        row.model_key ?? null,
+        row.unit,
+        row.rate_version ?? null,
+        row.rate_card_version ?? null,
+        row.rate_status,
+        row.rate_usd ?? null,
+      ]);
+      const total = grouped.get(key) ?? {
+        owner_id: String(row.owner_id),
+        project_id: String(row.project_id),
+        provider: String(row.provider),
+        model_key: typeof row.model_key === "string" ? row.model_key : null,
+        unit: String(row.unit),
+        rate_version: typeof row.rate_version === "string" ? row.rate_version : null,
+        rate_card_version:
+          typeof row.rate_card_version === "string" ? row.rate_card_version : null,
+        rate_status: String(row.rate_status),
+        rate_usd: ledgerNumber(row.rate_usd),
+        committed_usd: 0,
+        reserved_usd: 0,
+        actual_usd: 0,
+        unpriced_quantity: 0,
+        events: 0,
+      };
+      const counted = ledgerNumber(row.usd_counted) ?? 0;
+      total.committed_usd += counted;
+      if (row.state === "reserved") total.reserved_usd += counted;
+      if (row.state === "settled") total.actual_usd += ledgerNumber(row.actual_usd) ?? 0;
+      total.unpriced_quantity += ledgerNumber(row.unpriced_quantity) ?? 0;
+      total.events += 1;
+      grouped.set(key, total);
+    }
+    return [...grouped.values()];
   }
 
   function projectSpendTotals(): Record<string, unknown>[] {
@@ -905,7 +1041,8 @@ export async function startFakeSupabase(
 
       if (
         url.pathname === "/rest/v1/project_spend_totals" ||
-        url.pathname === "/rest/v1/project_spend_unpriced"
+        url.pathname === "/rest/v1/project_spend_unpriced" ||
+        url.pathname === "/rest/v1/project_spend_breakdown"
       ) {
         if (
           request.headers.apikey !== SERVICE_ROLE_KEY ||
@@ -921,7 +1058,9 @@ export async function startFakeSupabase(
         const data =
           url.pathname === "/rest/v1/project_spend_totals"
             ? projectSpendTotals()
-            : projectSpendUnpriced();
+            : url.pathname === "/rest/v1/project_spend_unpriced"
+              ? projectSpendUnpriced()
+              : projectSpendBreakdown();
         const owner = url.searchParams.get("owner_id")?.replace(/^eq\./, "");
         const project = url.searchParams.get("project_id")?.replace(/^eq\./, "");
         const rows = data.filter(
@@ -931,9 +1070,11 @@ export async function startFakeSupabase(
         );
         const rawLimit = Number(url.searchParams.get("limit") ?? "100");
         const limit = Number.isFinite(rawLimit) ? Math.max(0, Math.min(200, Math.floor(rawLimit))) : 100;
+        const rawOffset = Number(url.searchParams.get("offset") ?? "0");
+        const offset = Number.isFinite(rawOffset) ? Math.max(0, Math.floor(rawOffset)) : 0;
         const select = url.searchParams.get("select");
         const columns = select ? select.split(",").map((column) => column.trim()).filter(Boolean) : null;
-        const page = rows.slice(0, limit).map((row) => {
+        const page = rows.slice(offset, offset + limit).map((row) => {
           if (!columns || columns.includes("*")) return row;
           return Object.fromEntries(columns.map((column) => [column, row[column]]));
         });
@@ -1352,6 +1493,8 @@ export async function startFakeSupabase(
     narrationTracks,
     narrationUsage,
     videoUsage,
+    lipsyncUsage,
+    providerRates,
     products,
     campaigns,
     productAdConcepts,

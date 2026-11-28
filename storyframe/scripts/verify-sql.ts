@@ -39,6 +39,7 @@ const MIGRATIONS = [
   "20261127130000_allow_ad_concept_variants.sql",
   "20261128090000_create_project_spend_views.sql",
   "20261128091000_preserve_image_usage_on_project_delete.sql",
+  "20261128100000_add_provider_rate_card_and_spend_provenance.sql",
 ];
 const MIGRATIONS_DIR = join(dirname(fileURLToPath(import.meta.url)), "..", "supabase", "migrations");
 
@@ -54,6 +55,7 @@ const CAMPAIGN_B = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
 const CONCEPT_A = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
 const CONCEPT_B = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
 const PROJECT_SPEND = "dddddddd-dddd-4ddd-8ddd-dddddddddddd";
+const PROJECT_RATE = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee";
 
 const DOCUMENT = {
   schemaVersion: 1,
@@ -875,8 +877,72 @@ check("project spend unpriced quantities are grouped by unit",
     spendUnpriced[1].unit === "token" &&
     Number(spendUnpriced[1].unpriced_quantity) === 150,
   JSON.stringify(spendUnpriced));
+check("provider_rate_card: the service role reads the seeded card",
+  (await count("provider_rate_card", "provider = 'deepgram' and rate_status = 'fixed'", [])) === 1);
+check("provider_rate_card: authenticated reads are refused (42501)",
+  (await errorCode(() => as("authenticated", USER_A, "select count(*) from public.provider_rate_card"))) === "42501");
+
+const spendBreakdown = await as<Record<string, unknown>>("service_role", null,
+  `select provider, model_key, unit, rate_version, rate_card_version, rate_status,
+          committed_usd, actual_usd, unpriced_quantity, events
+     from public.project_spend_breakdown
+    where project_id = $1
+    order by provider`,
+  [PROJECT_SPEND]);
+check("project spend breakdown keeps provider and model provenance",
+  spendBreakdown.length === 5 &&
+    spendBreakdown[0].provider === "cloudflare" &&
+    spendBreakdown[0].model_key === "cloudflare:flux-1-schnell" &&
+    spendBreakdown[0].rate_card_version === "cloudflare-flux-schnell-2026-11-25" &&
+    spendBreakdown[0].rate_status === "variable" &&
+    spendBreakdown[1].provider === "deepgram" &&
+    spendBreakdown[1].model_key === "aura-2" &&
+    spendBreakdown[1].rate_status === "fixed" &&
+    Number(spendBreakdown[1].committed_usd) === 0.2 &&
+    spendBreakdown[2].provider === "everypixel" &&
+    spendBreakdown[2].rate_status === "estimated" &&
+    Number(spendBreakdown[2].committed_usd) === 0.075 &&
+    spendBreakdown[3].provider === "json2video" &&
+    spendBreakdown[3].rate_status === "provider_unit" &&
+    Number(spendBreakdown[3].unpriced_quantity) === 30 &&
+    spendBreakdown[4].provider === "ollama" &&
+    spendBreakdown[4].rate_status === "unpriced" &&
+    Number(spendBreakdown[4].unpriced_quantity) === 150,
+  JSON.stringify(spendBreakdown));
 check("another account reads no project spend totals",
   (await count("project_spend_totals", "project_id = $1 and owner_id = $2", [PROJECT_SPEND, USER_A])) === 0);
+
+// 10d. A rate card row becomes effective only from its effective_from date.
+await as("service_role", null,
+  `insert into public.provider_rate_card
+     (provider, model_key, unit, rate_usd, rate_status, rate_version, effective_from)
+   values ('cloudflare', 'cloudflare:flux-1-schnell', 'image', null, 'variable',
+           'cloudflare-flux-schnell-future', now() + interval '1 day')`);
+await as("service_role", null,
+  `insert into public.projects (id, owner_id, project_type, title, schema_version, document)
+   values ($1, $2, 'story', 'Rate fixture', 1, $3::jsonb)`,
+  [PROJECT_RATE, USER_B, JSON.stringify(DOCUMENT)]);
+await as("service_role", null,
+  `insert into public.image_generations
+     (id, owner_id, project_id, provider, model_key, prompt, settings, status,
+      estimated_usd, actual_usd, rate_version, created_at)
+   values (gen_random_uuid(), $1, $2, 'cloudflare', 'cloudflare:flux-1-schnell', 'x', '{}'::jsonb,
+           'succeeded', 0.8, 0.7, 'cloudflare-flux-schnell-2026-11-25', now() + interval '2 days')`,
+  [USER_B, PROJECT_RATE]);
+const currentRate = await as<Record<string, unknown>>("service_role", null,
+  `select rate_card_version from public.project_spend
+    where project_id = $1 and provider = 'cloudflare'`,
+  [PROJECT_SPEND]);
+const futureRate = await as<Record<string, unknown>>("service_role", null,
+  `select rate_card_version from public.project_spend
+    where project_id = $1 and provider = 'cloudflare'`,
+  [PROJECT_RATE]);
+check("the effective rate card changes at its effective date",
+  currentRate.length === 1 &&
+    currentRate[0].rate_card_version === "cloudflare-flux-schnell-2026-11-25" &&
+    futureRate.length === 1 &&
+    futureRate[0].rate_card_version === "cloudflare-flux-schnell-future",
+  JSON.stringify({ currentRate, futureRate }));
 
 // 11. Deleting a project cascades revisions and child rows, but preserves the
 // Deepgram ledger so deleting a project cannot reset the spending guard.

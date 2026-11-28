@@ -142,7 +142,13 @@ const requiredColumns: RequiredColumn[] = [
 // The spend views are intentionally not columns on a table, so they need their
 // own existence check. Each read below asks for at most one row and writes nothing.
 const spendViewsMigration = "20261128090000_create_project_spend_views.sql";
-const requiredViews = ["project_spend", "project_spend_totals", "project_spend_unpriced"];
+const spendProvenanceMigration = "20261128100000_add_provider_rate_card_and_spend_provenance.sql";
+const requiredViews = [
+  { name: "project_spend", migration: spendViewsMigration },
+  { name: "project_spend_totals", migration: spendViewsMigration },
+  { name: "project_spend_unpriced", migration: spendViewsMigration },
+  { name: "project_spend_breakdown", migration: spendProvenanceMigration },
+];
 
 const supabaseUrl = value("SUPABASE_URL")?.replace(/\/+$/, "") ?? null;
 const serviceRoleKey = value("SUPABASE_SERVICE_ROLE_KEY");
@@ -189,20 +195,20 @@ if (!supabaseUrl || !serviceRoleKey) {
   }
 
   for (const view of requiredViews) {
-    const response = await readSchema(`${view}?select=owner_id,project_id&limit=1`);
+    const response = await readSchema(`${view.name}?select=owner_id,project_id&limit=1`);
     if (response?.ok) {
-      check(`${view} view exists`, true);
+      check(`${view.name} view exists`, true);
       continue;
     }
     const body = (await response?.json().catch(() => null)) as { code?: unknown } | null;
     const code = typeof body?.code === "string" ? body.code : null;
     check(
-      `${view} view exists`,
+      `${view.name} view exists`,
       false,
       response === null
         ? "the schema read failed"
         : response.status === 404
-          ? `apply ${spendViewsMigration}`
+          ? `apply ${view.migration}`
           : `HTTP ${response.status}${code === null ? "" : ` ${code}`}`,
     );
   }

@@ -2,6 +2,8 @@ import { ApiError } from "./api-error";
 import {
   SPEND_CURRENCY,
   type ProjectSpend,
+  type ProjectSpendBreakdown,
+  type SpendRateStatus,
   type SpendUnit,
   type UnpricedSpend,
 } from "../shared/spend-contract";
@@ -17,6 +19,49 @@ export interface ProjectSpendStore {
 }
 
 const TOTALS_COLUMNS = "committed_usd,reserved_usd,actual_usd,unpriced_events";
+const BREAKDOWN_COLUMNS = [
+  "provider",
+  "model_key",
+  "unit",
+  "rate_version",
+  "rate_card_version",
+  "rate_status",
+  "rate_usd",
+  "committed_usd",
+  "reserved_usd",
+  "actual_usd",
+  "unpriced_quantity",
+  "events",
+].join(",");
+const RATE_STATUSES: readonly SpendRateStatus[] = [
+  "fixed",
+  "estimated",
+  "variable",
+  "provider_unit",
+  "unpriced",
+];
+const BREAKDOWN_PAGE_SIZE = 200;
+const BREAKDOWN_ORDER = [
+  "provider.asc",
+  "model_key.asc",
+  "unit.asc",
+  "rate_version.asc",
+  "rate_card_version.asc",
+  "rate_status.asc",
+  "rate_usd.asc",
+].join(",");
+
+function text(value: unknown, field: string): string {
+  if (typeof value !== "string" || value.length === 0) {
+    throw new ApiError(503, "SPEND_STORE_CORRUPT", `The spend store returned an invalid ${field}.`);
+  }
+  return value;
+}
+
+function nullableText(value: unknown, field: string): string | null {
+  if (value === null || value === undefined) return null;
+  return text(value, field);
+}
 
 function amount(value: unknown): number {
   if (value === null || value === undefined) return 0;
@@ -38,6 +83,53 @@ const UNIT_FIELD: Record<SpendUnit, keyof UnpricedSpend> = {
   credit: "credits",
   second: "seconds",
 };
+
+function spendUnit(value: unknown): SpendUnit {
+  if (typeof value === "string" && Object.prototype.hasOwnProperty.call(UNIT_FIELD, value)) {
+    return value as SpendUnit;
+  }
+  throw new ApiError(503, "SPEND_STORE_CORRUPT", "The spend store returned an unknown unit.");
+}
+
+function rateStatus(value: unknown): SpendRateStatus {
+  if (typeof value === "string" && (RATE_STATUSES as readonly string[]).includes(value)) {
+    return value as SpendRateStatus;
+  }
+  throw new ApiError(503, "SPEND_STORE_CORRUPT", "The spend store returned an unknown rate status.");
+}
+
+function nullableAmount(value: unknown): number | null {
+  return value === null || value === undefined ? null : amount(value);
+}
+
+function parseBreakdown(row: Record<string, unknown>): ProjectSpendBreakdown {
+  return {
+    provider: text(row.provider, "provider"),
+    modelKey: nullableText(row.model_key, "model key"),
+    unit: spendUnit(row.unit),
+    rateVersion: nullableText(row.rate_version, "rate version"),
+    rateCardVersion: nullableText(row.rate_card_version, "rate-card version"),
+    rateStatus: rateStatus(row.rate_status),
+    rateUsd: nullableAmount(row.rate_usd),
+    committedUsd: rounded(amount(row.committed_usd)),
+    reservedUsd: rounded(amount(row.reserved_usd)),
+    actualUsd: rounded(amount(row.actual_usd)),
+    unpricedQuantity: amount(row.unpriced_quantity),
+    events: amount(row.events),
+  };
+}
+
+function breakdownSortKey(row: ProjectSpendBreakdown): string {
+  return [
+    row.provider,
+    row.modelKey ?? "",
+    row.unit,
+    row.rateVersion ?? "",
+    row.rateCardVersion ?? "",
+    row.rateStatus,
+    row.rateUsd === null ? "" : String(row.rateUsd),
+  ].join("\u0000");
+}
 
 /**
  * Reads the read-only spend views. Every query carries the verified owner id,
@@ -106,15 +198,26 @@ export function createSupabaseProjectSpendStore(
       });
       const units = await read("project_spend_unpriced", unpricedQuery, "the unpriced read");
       for (const row of units) {
-        const unit = row.unit;
-        if (
-          typeof unit !== "string" ||
-          !Object.prototype.hasOwnProperty.call(UNIT_FIELD, unit)
-        ) {
-          throw new ApiError(503, "SPEND_STORE_CORRUPT", "The spend store returned an unknown unit.");
-        }
-        unpriced[UNIT_FIELD[unit as SpendUnit]] += amount(row.unpriced_quantity);
+        unpriced[UNIT_FIELD[spendUnit(row.unit)]] += amount(row.unpriced_quantity);
       }
+
+      const byProvider: ProjectSpendBreakdown[] = [];
+      for (let offset = 0; ; offset += BREAKDOWN_PAGE_SIZE) {
+        const breakdownQuery = new URLSearchParams({
+          select: BREAKDOWN_COLUMNS,
+          owner_id: `eq.${ownerId}`,
+          project_id: `eq.${projectId}`,
+          order: BREAKDOWN_ORDER,
+          limit: String(BREAKDOWN_PAGE_SIZE),
+          offset: String(offset),
+        });
+        const page = await read("project_spend_breakdown", breakdownQuery, "the breakdown read");
+        byProvider.push(...page.map(parseBreakdown));
+        if (page.length < BREAKDOWN_PAGE_SIZE) break;
+      }
+      byProvider.sort((left, right) =>
+        breakdownSortKey(left).localeCompare(breakdownSortKey(right)),
+      );
 
       return {
         projectId,
@@ -123,6 +226,7 @@ export function createSupabaseProjectSpendStore(
         reservedUsd: rounded(amount(total.reserved_usd)),
         actualUsd: rounded(amount(total.actual_usd)),
         unpriced,
+        byProvider,
       };
     },
   };
