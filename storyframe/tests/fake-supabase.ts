@@ -665,15 +665,18 @@ export async function startFakeSupabase(
           for (let position = revisions.length - 1; position >= 0; position -= 1) {
             if (revisions[position].project_id === removed.id) revisions.splice(position, 1);
           }
-          // Mirrors the child-table cascades. Narration usage is the exception:
-          // its project reference is cleared so the spending window survives.
+          // Mirrors the child-table cascades. Spending ledgers survive a project
+          // delete so a replacement project cannot reset a rolling window; a
+          // campaign also survives, with its project reference cleared.
           for (const [table, data] of Object.entries(childTables)) {
             for (let position = data.length - 1; position >= 0; position -= 1) {
               if (data[position].project_id !== removed.id) continue;
-              // Both spending ledgers survive a project delete so a replacement
-              // project cannot reset the rolling window. A campaign survives too;
-              // its project reference is cleared, mirroring on delete set null.
-              if (table === "narration_usage" || table === "video_usage" || table === "campaigns") {
+              if (
+                table === "image_generations" ||
+                table === "narration_usage" ||
+                table === "video_usage" ||
+                table === "campaigns"
+              ) {
                 data[position].project_id = null;
               } else data.splice(position, 1);
             }

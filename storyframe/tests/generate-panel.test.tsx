@@ -96,7 +96,7 @@ function jsonResponse(payload: unknown, status = 200): Response {
 interface BackendOptions {
   generationStatus?: "succeeded" | "pending";
   generationError?: { code: string; message: string };
-  blockedBy?: { projectId: string; generationId: string; jobId: string };
+  blockedBy?: { projectId: string | null; generationId: string; jobId: string };
   /** Reports the blocking job from the usage call made when the panel opens. */
   pendingOnOpen?: boolean;
 }
@@ -225,8 +225,10 @@ function installBackend(options: BackendOptions = {}) {
       }
       if (
         blockedBy &&
-        url.pathname ===
-          `/api/projects/${blockedBy.projectId}/image-generations/${blockedBy.generationId}/settle` &&
+        (blockedBy.projectId === null
+          ? url.pathname === `/api/image-generations/${blockedBy.generationId}/settle`
+          : url.pathname ===
+            `/api/projects/${blockedBy.projectId}/image-generations/${blockedBy.generationId}/settle`) &&
         method === "POST"
       ) {
         return jsonResponse({
@@ -238,7 +240,10 @@ function installBackend(options: BackendOptions = {}) {
             provider: "leonardo",
             modelKey: "leonardo:phoenix-1.0",
             status: "failed",
-            errorCode: "IMAGE_GENERATION_ABANDONED",
+            errorCode:
+              blockedBy.projectId === null
+                ? "IMAGE_PROJECT_DELETED"
+                : "IMAGE_GENERATION_ABANDONED",
           },
           media: null,
         });
@@ -420,6 +425,31 @@ describe("GeneratePanel", () => {
     fireEvent.click(within(alert).getByRole("button", { name: "Settle and unblock" }));
     expect(
       await screen.findByText("The pending job was settled; you can generate here now."),
+    ).toBeTruthy();
+  });
+
+  it("settles an orphaned pending job through the owner-scoped route", async () => {
+    const backend = installBackend({
+      blockedBy: { projectId: null, generationId: OTHER_GENERATION_ID, jobId: "job-orphan" },
+      pendingOnOpen: true,
+    });
+    renderPanel();
+
+    const alert = await screen.findByRole("alert", { name: "Pending image job" });
+    expect(within(alert).getByText(/project that was deleted/)).toBeTruthy();
+    expect(within(alert).queryByRole("button", { name: "Refresh pending job" })).toBeNull();
+
+    fireEvent.click(within(alert).getByRole("button", { name: "Settle and unblock" }));
+
+    expect(
+      await screen.findByText("The pending job was settled; you can generate here now."),
+    ).toBeTruthy();
+    expect(
+      backend.requests.find(
+        (request) =>
+          request.path === `/api/image-generations/${OTHER_GENERATION_ID}/settle` &&
+          request.method === "POST",
+      ),
     ).toBeTruthy();
   });
 

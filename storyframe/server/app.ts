@@ -785,6 +785,14 @@ export function createStoryframeServer(options: ServerOptions = {}): Server {
         const resumeBefore = new Date(now() - config.image.pollTimeoutMs).toISOString();
         const pending = await store.listPending(resumeBefore, IMAGE_RESUME_PASS_LIMIT);
         for (const { ownerId, generation } of pending) {
+          // The project is gone, so there is nowhere to store a result. Settle
+          // by owner and row id without spending a provider poll.
+          if (generation.projectId === null) {
+            await store
+              .settlePending(ownerId, null, generation.id, "IMAGE_PROJECT_DELETED")
+              .catch(() => undefined);
+            continue;
+          }
           // A row without a job id cannot be polled, and one past the abandon
           // window is settled below; neither is worth a provider call.
           if (!generation.jobId) continue;
@@ -795,7 +803,7 @@ export function createStoryframeServer(options: ServerOptions = {}): Server {
               timeoutMs: Math.min(30_000, config.image.pollTimeoutMs),
             });
             if (polled.status === "pending") continue;
-            await advancePendingImage(generation, ownerId, polled);
+            await advancePendingImage(generation, generation.projectId, ownerId, polled);
           } catch {
             // Transient: the job id stays on the row and the next pass retries.
             log.error("[image] IMAGE_RESUME_FAILED");
@@ -965,6 +973,16 @@ export function createStoryframeServer(options: ServerOptions = {}): Server {
     if (path === "/api/stock/search" || path === "/stock/search") {
       if (method !== "GET") throw new HttpError(405, "METHOD_NOT_ALLOWED", "Use GET for stock search.");
       await handleStockSearch(request, response, requestUrl);
+      return;
+    }
+
+    const ownedImageSettle = /^\/api\/image-generations\/([^/]+)\/settle$/.exec(path);
+    if (ownedImageSettle) {
+      if (method !== "POST") {
+        throw new HttpError(405, "METHOD_NOT_ALLOWED", "Use POST to settle a pending generation.");
+      }
+      checkOrigin(request);
+      await handleImageSettle(response, await authenticate(request), null, ownedImageSettle[1]);
       return;
     }
 
@@ -1586,10 +1604,14 @@ export function createStoryframeServer(options: ServerOptions = {}): Server {
   ): Promise<void> {
     const pending = await currentPending(store, ownerId);
     if (pending) {
+      const where =
+        pending.projectId === null
+          ? "for a project that was deleted"
+          : `in project ${pending.projectId}`;
       throw new HttpError(
         429,
         "IMAGE_GENERATION_IN_FLIGHT",
-        `A generation is still pending in project ${pending.projectId}${pending.jobId ? ` (job ${pending.jobId})` : ""}. Refresh or settle it, or wait for it to expire.`,
+        `A generation is still pending ${where}${pending.jobId ? ` (job ${pending.jobId})` : ""}. Refresh or settle it, or wait for it to expire.`,
         { pending: pendingJobView(pending) },
       );
     }
@@ -1749,7 +1771,7 @@ export function createStoryframeServer(options: ServerOptions = {}): Server {
         // This row is refreshable from any instance until the request returns, so
         // its own settle takes the same row claim and reports a result another
         // instance already stored rather than storing a second copy.
-        const settled = await advancePendingImage({ ...generation, providerCost }, user.id, polled);
+        const settled = await advancePendingImage({ ...generation, providerCost }, projectId, user.id, polled);
         if (!settled) {
           const pending = await store.get(user.id, projectId, generation.id);
           sendJson(response, 202, { ok: true, generation: pending ?? generation, media: null });
@@ -1774,18 +1796,28 @@ export function createStoryframeServer(options: ServerOptions = {}): Server {
     }
   }
 
-  /** Explicitly releases a pending job the caller no longer wants to wait for. */
+  /**
+   * Explicitly releases a pending job the caller no longer wants to wait for.
+   * A null project means its row outlived a deleted project, so the owner and
+   * generation id are the complete scope and no project read is needed.
+   */
   async function handleImageSettle(
     response: ServerResponse,
     user: AuthenticatedUser,
-    projectId: string,
+    projectId: string | null,
     generationId: string,
   ): Promise<void> {
     const store = requireImageStore();
-    await requireProjects().get(user.id, projectId);
+    if (projectId !== null) await requireProjects().get(user.id, projectId);
     const generation = await store.get(user.id, projectId, generationId);
     if (!generation) {
-      throw new HttpError(404, "IMAGE_GENERATION_NOT_FOUND", "No generation with that id is in this project.");
+      throw new HttpError(
+        404,
+        "IMAGE_GENERATION_NOT_FOUND",
+        projectId === null
+          ? "No generation with that id belongs to this account."
+          : "No generation with that id is in this project.",
+      );
     }
     if (generation.status !== "pending") {
       // Already settled: settling again is harmless and reports the real state.
@@ -1796,7 +1828,7 @@ export function createStoryframeServer(options: ServerOptions = {}): Server {
       user.id,
       projectId,
       generationId,
-      "IMAGE_GENERATION_ABANDONED",
+      projectId === null ? "IMAGE_PROJECT_DELETED" : "IMAGE_GENERATION_ABANDONED",
     );
     const final = settled ?? (await store.get(user.id, projectId, generationId)) ?? generation;
     sendJson(response, 200, { ok: true, generation: final, media: null });
@@ -1810,6 +1842,7 @@ export function createStoryframeServer(options: ServerOptions = {}): Server {
    */
   function advancePendingImage(
     generation: ImageGenerationRecord,
+    projectId: string,
     ownerId: string,
     polled: LeonardoGenerationStatus,
   ): Promise<ImageSettlement | null> {
@@ -1834,25 +1867,25 @@ export function createStoryframeServer(options: ServerOptions = {}): Server {
         // The claim serializes settlements and the row says whether one is still
         // needed, so a result settled while this poll ran is reported instead of
         // being stored again. A failed media read only costs the preview.
-        const current = await store.get(ownerId, generation.projectId, generation.id);
+        const current = await store.get(ownerId, projectId, generation.id);
         if (current && current.status !== "pending") {
           const stored = current.mediaId
             ? await requireMediaStore()
-                .get(ownerId, current.projectId, current.mediaId)
+                .get(ownerId, projectId, current.mediaId)
                 .catch(() => null)
             : null;
           return { generation: current, media: stored?.media ?? null };
         }
         if (polled.status !== "succeeded" || polled.imageUrls.length === 0) {
-          const failed = await store.update(ownerId, generation.projectId, generation.id, {
+          const failed = await store.update(ownerId, projectId, generation.id, {
             status: "failed",
             errorCode: "IMAGE_PROVIDER_FAILED",
           });
           return { generation: failed ?? generation, media: null };
         }
         const download = await downloadGeneratedImage(polled.imageUrls[0]);
-        const media = await persistGeneratedImage(ownerId, generation.projectId, download.bytes, download.contentType);
-        const updated = await store.update(ownerId, generation.projectId, generation.id, {
+        const media = await persistGeneratedImage(ownerId, projectId, download.bytes, download.contentType);
+        const updated = await store.update(ownerId, projectId, generation.id, {
           status: "succeeded",
           mediaId: media.id,
           ...leonardoCost(null, polled.apiCreditCost, polled.cost, generation.providerCost),
@@ -1887,7 +1920,7 @@ export function createStoryframeServer(options: ServerOptions = {}): Server {
       return;
     }
     try {
-      const settled = await advancePendingImage(generation, user.id, polled);
+      const settled = await advancePendingImage(generation, projectId, user.id, polled);
       if (!settled) {
         // Another instance holds the row claim and is settling it, so the row is
         // still pending for the next poll rather than stored twice.

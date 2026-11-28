@@ -60,7 +60,8 @@ export type ImageCostSource = "provider" | "rate" | "credits";
 
 export interface ImageGenerationRecord {
   id: string;
-  projectId: string;
+  /** Null after the owning project was deleted; the cost row is retained. */
+  projectId: string | null;
   provider: ImageProviderId;
   modelKey: string;
   prompt: string;
@@ -114,7 +115,8 @@ export interface ImageUsageResponse {
 /** The job blocking a new generation, wherever its project lives. */
 export interface ImagePendingJob {
   generationId: string;
-  projectId: string;
+  /** Null when the pending job's project was deleted. */
+  projectId: string | null;
   jobId: string | null;
   provider: ImageProviderId;
   modelKey: string;

@@ -531,14 +531,15 @@ export async function createImageGeneration(
 
 export async function settleImageGeneration(
   accessToken: string,
-  projectId: string,
+  projectId: string | null,
   generationId: string,
 ): Promise<ImageGenerationResponse> {
-  return authorizedJson<ImageGenerationResponse>(
-    `/api/projects/${projectId}/image-generations/${generationId}/settle`,
-    accessToken,
-    { method: "POST", body: {} },
-  );
+  // A deleted project leaves only the owner-scoped route able to reach the row.
+  const path =
+    projectId === null
+      ? `/api/image-generations/${generationId}/settle`
+      : `/api/projects/${projectId}/image-generations/${generationId}/settle`;
+  return authorizedJson<ImageGenerationResponse>(path, accessToken, { method: "POST", body: {} });
 }
 
 export async function refreshImageGeneration(

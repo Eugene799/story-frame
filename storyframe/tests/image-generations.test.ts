@@ -554,6 +554,65 @@ describe("image generation", () => {
     expect(created.status).toBe(201);
   });
 
+  it("preserves image spend after project deletion and lets its owner settle the orphan", async () => {
+    const app = await startImageApp();
+    const projectId = await createProject(app);
+    seedGeneration(app, {
+      project_id: projectId,
+      status: "pending",
+      job_id: "job-orphan",
+      media_id: null,
+      estimated_usd: 0.002,
+    });
+    const pendingId = app.supabase.imageGenerations[0].id as string;
+
+    const deleted = await api(app, USER_A.token, "DELETE", `/api/projects/${projectId}`);
+    expect(deleted.status).toBe(200);
+    expect(app.supabase.imageGenerations[0]).toMatchObject({
+      id: pendingId,
+      project_id: null,
+      status: "pending",
+    });
+
+    const usage = await api(app, USER_A.token, "GET", "/api/image-usage");
+    expect(usage.status).toBe(200);
+    expect(usage.body.usage.attempts).toBe(1);
+    expect(usage.body.pending).toMatchObject({
+      generationId: pendingId,
+      projectId: null,
+      jobId: "job-orphan",
+    });
+
+    const foreign = await api(
+      app,
+      USER_B.token,
+      "POST",
+      `/api/image-generations/${pendingId}/settle`,
+    );
+    expect(foreign.status).toBe(404);
+
+    const settled = await api(
+      app,
+      USER_A.token,
+      "POST",
+      `/api/image-generations/${pendingId}/settle`,
+    );
+    expect(settled.status).toBe(200);
+    expect(settled.body.generation).toMatchObject({
+      projectId: null,
+      status: "failed",
+      errorCode: "IMAGE_PROJECT_DELETED",
+    });
+
+    const nextProject = await createProject(app);
+    const created = await api(app, USER_A.token, "POST", `/api/projects/${nextProject}/image-generations`, {
+      modelKey: "cloudflare:flux-1-schnell",
+      prompt: "after orphan settle",
+    });
+    expect(created.status).toBe(201);
+    expect(app.supabase.imageGenerations).toHaveLength(2);
+  });
+
   it("settles a pending job automatically after the abandon deadline", async () => {
     const app = await startImageApp({}, { ...PROVIDER_ENV, IMAGE_PENDING_ABANDON_AFTER_MS: "60000" });
     const projectId = await createProject(app);

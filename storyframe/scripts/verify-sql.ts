@@ -38,6 +38,7 @@ const MIGRATIONS = [
   "20261127120000_create_product_ad_concepts.sql",
   "20261127130000_allow_ad_concept_variants.sql",
   "20261128090000_create_project_spend_views.sql",
+  "20261128091000_preserve_image_usage_on_project_delete.sql",
 ];
 const MIGRATIONS_DIR = join(dirname(fileURLToPath(import.meta.url)), "..", "supabase", "migrations");
 
@@ -888,6 +889,9 @@ check("deleting the project preserved its narration usage rows and cleared the p
 check("deleting the project preserved its video usage row and cleared the project reference",
   (await count("video_usage", "owner_id = $1", [USER_A])) === 1 &&
     (await count("video_usage", "owner_id = $1 and project_id is null", [USER_A])) === 1);
+check("deleting the project preserved its image generations and cleared the project reference",
+  (await count("image_generations", "owner_id = $1", [USER_A])) === 2 &&
+    (await count("image_generations", "owner_id = $1 and project_id is null", [USER_A])) === 2);
 check("deleting the project removed its revisions",
   (await count("project_revisions", "project_id = $1", [PROJECT_A])) === 0);
 for (const child of CHILD_ROWS) {
@@ -954,6 +958,8 @@ check("deleting the auth user removed their narration usage rows",
   (await count("narration_usage", "owner_id = $1", [USER_B])) === 0);
 check("deleting the auth user removed their video usage rows",
   (await count("video_usage", "owner_id = $1", [USER_B])) === 0);
+check("deleting the auth user removed their image generations",
+  (await count("image_generations", "owner_id = $1", [USER_B])) === 0);
 check("deleting the auth user removed their products",
   (await count("products", "owner_id = $1", [USER_B])) === 0);
 check("deleting the auth user removed their campaigns",

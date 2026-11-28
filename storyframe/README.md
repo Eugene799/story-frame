@@ -473,6 +473,7 @@ these tables. Apply them in filename order:
 23. `20261127120000_create_product_ad_concepts.sql` (Phase 11: frozen-snapshot ad-concept sets, one-way selection, manifest)
 24. `20261127130000_allow_ad_concept_variants.sql` (Phase 11: variant slots on render and job rows, and their unique indexes)
 25. `20261128090000_create_project_spend_views.sql` (Phase 14 slice 1: read-only project spend views and their indexes)
+26. `20261128091000_preserve_image_usage_on_project_delete.sql` (preserve image spend when a project is deleted)
 
 Run the compatibility check first. It must return no rows:
 
@@ -518,9 +519,11 @@ service-role read of `product_ad_concepts` returning `200 []`. The twenty-fourth
 deployment running it answers `503 VIDEO_SCHEMA_OUTDATED` for every new video export, and `npm run preflight:deploy`
 fails its two column checks plus its three spend-view checks. The twenty-fifth,
 `20261128090000_create_project_spend_views.sql`, is also **not applied**; until it is,
-`GET /api/projects/:id/spend` answers `503 SPEND_UNAVAILABLE`, while existing paid routes are unaffected. `npm run verify:sql` proves all twenty-five files locally first and now reports 171/171; after applying the
-first two Phase 9 migrations a PostgREST probe returned `200` for `render_snapshots.kind`,
-`render_snapshots.media_id`, and `video_usage`.** The Phase 6 catalog was
+`GET /api/projects/:id/spend` answers `503 SPEND_UNAVAILABLE`, while existing paid routes are unaffected. The
+twenty-sixth, `20261128091000_preserve_image_usage_on_project_delete.sql`, is **not applied** either; until it is,
+deleting a project still deletes its image cost rows. `npm run verify:sql` proves all twenty-six files locally first
+and now reports 173/173; after applying the first two Phase 9 migrations a PostgREST probe returned `200` for
+`render_snapshots.kind`, `render_snapshots.media_id`, and `video_usage`.** The Phase 6 catalog was
 checked directly after applying it: `media_metadata.provenance` and its object constraint exist,
 `media_metadata_ready_stock_import_key` is a partial unique index on the owner, project, provider, asset id, and
 rendition where `status = 'ready'`, and `stock_search_cache` exists with RLS enabled, no `authenticated` grants, and
@@ -1454,6 +1457,7 @@ the provider is not configured the route refuses with `503 IMAGE_PROVIDER_DISABL
 | `/api/projects/:id/image-generations` | POST | Re-checks credentials, creates a `pending` row (prompt, provider, model, settings, estimate, rate version), generates, persists the image as `image`, and returns `201` with the settled record and media. A Leonardo job still pending at the poll deadline returns `202` with its job id. |
 | `/api/projects/:id/image-generations/:generationId/refresh` | POST | Polls the stored Leonardo job id; `202` while pending or while another instance holds the row claim, then stores the image and settles the row. |
 | `/api/projects/:id/image-generations/:generationId/settle` | POST | Settles a pending job as `failed` with `IMAGE_GENERATION_ABANDONED`, releasing the account; settling an already settled job returns its current state. |
+| `/api/image-generations/:generationId/settle` | POST | Owner-scoped settlement for a pending job whose project was deleted; succeeds without a project id and records `IMAGE_PROJECT_DELETED`. |
 | `/api/projects/:id/image-generations` | GET | Most recent 50 generations for the project. |
 | `/api/image-usage` | GET | The caller's image cost ledger for the guard window: attempts, actual/estimated/charged USD, limits, and reset time. |
 
@@ -1494,7 +1498,10 @@ Input is limited to a known `modelKey`, a non-empty prompt within the model's li
 that the model accepts (Cloudflare fixes 1024×1024; Leonardo accepts 32–2048 px in multiples of 8). A failed provider
 call, unreadable image, refused download host, or storage failure marks the row `failed` with a sanitized code; the
 provider key is never returned. Leonardo downloads are restricted to `https://cdn.leonardo.ai` without redirects, and
-the bytes are re-detected as an image before upload. Generated media has no stock provenance: the `image_generations`
+the bytes are re-detected as an image before upload. The image ledger belongs to the account: deleting a project
+clears `project_id` instead of deleting its `image_generations` rows, so image spend history and the rolling guard
+survive; a pending job whose project is gone can be settled through the owner-scoped route. Generated media has no
+stock provenance: the `image_generations`
 row itself is the generation record.
 
 | Route check | Evidence |

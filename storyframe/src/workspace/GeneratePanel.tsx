@@ -226,9 +226,9 @@ export function GeneratePanel({
     }
   }
 
-  /** Poll the blocking job through its own project, whichever project that is. */
+  /** Poll the blocking job through its own project when one still exists. */
   async function refreshBlockingJob(): Promise<void> {
-    if (!blockedBy || pendingAction) return;
+    if (!blockedBy || pendingAction || blockedBy.projectId === null) return;
     setPendingAction(true);
     setPendingNotice(null);
     try {
@@ -466,7 +466,9 @@ export function GeneratePanel({
         <div className="alert" role="alert" aria-label="Pending image job">
           <strong>IMAGE_GENERATION_IN_FLIGHT</strong>
           <p>
-            A generation is still pending in project {blockedBy.projectId.slice(0, 8)}
+            {blockedBy.projectId === null
+              ? "A generation is still pending for a project that was deleted"
+              : `A generation is still pending in project ${blockedBy.projectId.slice(0, 8)}`}
             {blockedBy.jobId ? ` (job ${blockedBy.jobId.slice(0, 8)})` : ""}. It blocks new images for this
             account until it finishes or expires.
           </p>
@@ -474,14 +476,16 @@ export function GeneratePanel({
             Started {new Date(blockedBy.createdAt).toLocaleString()} · {blockedBy.provider} · {blockedBy.modelKey}
           </p>
           <div className="button-row">
-            <button
-              type="button"
-              className="button-secondary button-small"
-              onClick={() => void refreshBlockingJob()}
-              disabled={pendingAction}
-            >
-              {pendingAction ? "Checking..." : "Refresh pending job"}
-            </button>
+            {blockedBy.projectId !== null && (
+              <button
+                type="button"
+                className="button-secondary button-small"
+                onClick={() => void refreshBlockingJob()}
+                disabled={pendingAction}
+              >
+                {pendingAction ? "Checking..." : "Refresh pending job"}
+              </button>
+            )}
             <button
               type="button"
               className="button-secondary button-small"

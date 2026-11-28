@@ -185,7 +185,7 @@ function toRecord(row: Record<string, unknown>): ImageGenerationRecord {
   }
   return {
     id: text(row, "id"),
-    projectId: text(row, "project_id"),
+    projectId: nullableText(row, "project_id"),
     provider,
     modelKey: text(row, "model_key"),
     prompt: text(row, "prompt"),
@@ -250,10 +250,13 @@ export interface ImageGenerationStore {
   create(ownerId: string, generation: ImageGenerationCreate): Promise<ImageGenerationRecord>;
   /** The oldest generation still pending for this owner, across projects. */
   findPending(ownerId: string): Promise<ImageGenerationRecord | null>;
-  /** Settles only a row that is still pending; null means it already settled. */
+  /**
+   * Settles only a row that is still pending; null means it already settled.
+   * A null project scopes by owner and row id, for a deleted project.
+   */
   settlePending(
     ownerId: string,
-    projectId: string,
+    projectId: string | null,
     generationId: string,
     errorCode: string,
   ): Promise<ImageGenerationRecord | null>;
@@ -274,7 +277,12 @@ export interface ImageGenerationStore {
     generationId: string,
     patch: ImageGenerationPatch,
   ): Promise<ImageGenerationRecord | null>;
-  get(ownerId: string, projectId: string, generationId: string): Promise<ImageGenerationRecord | null>;
+  /** Reads one owned row; a null project scope is for a deleted project. */
+  get(
+    ownerId: string,
+    projectId: string | null,
+    generationId: string,
+  ): Promise<ImageGenerationRecord | null>;
   list(ownerId: string, projectId: string, limit: number): Promise<ImageGenerationRecord[]>;
 }
 
@@ -384,14 +392,16 @@ export function createSupabaseImageGenerationStore(
     },
 
     async settlePending(ownerId, projectId, generationId, errorCode) {
+      const query: Record<string, string> = {
+        id: `eq.${generationId}`,
+        owner_id: `eq.${ownerId}`,
+        status: "eq.pending",
+      };
+      // A deleted project leaves a null reference; owner + row id still scope it.
+      if (projectId !== null) query.project_id = `eq.${projectId}`;
       const settled = rows(
         await request(
-          tableUrl({
-            id: `eq.${generationId}`,
-            project_id: `eq.${projectId}`,
-            owner_id: `eq.${ownerId}`,
-            status: "eq.pending",
-          }),
+          tableUrl(query),
           {
             method: "PATCH",
             headers,
@@ -508,18 +518,16 @@ export function createSupabaseImageGenerationStore(
     },
 
     async get(ownerId, projectId, generationId) {
+      const query: Record<string, string> = {
+        select: COLUMNS,
+        id: `eq.${generationId}`,
+        owner_id: `eq.${ownerId}`,
+        limit: "1",
+      };
+      // Null means the project is gone; owner + row id still scope the read.
+      if (projectId !== null) query.project_id = `eq.${projectId}`;
       const found = rows(
-        await request(
-          tableUrl({
-            select: COLUMNS,
-            id: `eq.${generationId}`,
-            project_id: `eq.${projectId}`,
-            owner_id: `eq.${ownerId}`,
-            limit: "1",
-          }),
-          { headers },
-          "the generation read",
-        ),
+        await request(tableUrl(query), { headers }, "the generation read"),
       );
       return found.length === 0 ? null : toRecord(found[0]);
     },
