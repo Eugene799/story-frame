@@ -119,7 +119,41 @@ async function createUser(): Promise<{ id: string; token: string }> {
   return { id, token: session.access_token };
 }
 
+/**
+ * Refuses before spending unless both variant columns exist. This mirrors the
+ * service probe: the columns come from one migration, and only PostgREST 42703
+ * (unknown selected column) means the migration is missing. Any other failure
+ * is an unavailable database, not an outdated schema.
+ */
+async function variantSchemaProblem(): Promise<string | null> {
+  for (const table of ["render_snapshots", "provider_jobs"] as const) {
+    let response: Response;
+    try {
+      response = await fetch(`${base}/rest/v1/${table}?select=variant_index&limit=1`, {
+        headers: serviceHeaders,
+      });
+    } catch {
+      return `the ${table} schema read is unreachable`;
+    }
+    if (response.ok) continue;
+    const detail = (await response.json().catch(() => null)) as { code?: unknown } | null;
+    if (response.status === 400 && detail?.code === "42703") {
+      return `migration 20261127130000_allow_ad_concept_variants.sql is not applied (${table}.variant_index does not exist)`;
+    }
+    return `the ${table} schema read failed (HTTP ${response.status})`;
+  }
+  return null;
+}
+
 async function main(): Promise<number> {
+  // Refuse before spending if the variant-slot migration is not on the hosted
+  // database; a missing column would otherwise fail after the first paid call.
+  const schemaProblem = await variantSchemaProblem();
+  if (schemaProblem) {
+    console.error(`verify:phase11-live cannot run: ${schemaProblem}.`);
+    return 1;
+  }
+
   const server = createStoryframeServer({
     env: { ...process.env, VIDEO_SWEEP_INTERVAL_MS: process.env.VIDEO_SWEEP_INTERVAL_MS ?? "3000" },
     logger: { error: () => undefined },
@@ -199,19 +233,6 @@ async function main(): Promise<number> {
       await sleep(3000);
     }
     return last;
-  }
-
-  // Refuse before spending if the variant-slot migration is not on the hosted
-  // database; a missing column would otherwise fail after the first paid call.
-  const schemaProbe = await fetch(`${base}/rest/v1/render_snapshots?select=variant_index&limit=1`, {
-    headers: serviceHeaders,
-  });
-  if (!schemaProbe.ok) {
-    console.error(
-      "verify:phase11-live requires migration 20261127130000_allow_ad_concept_variants.sql on the target database.",
-    );
-    await new Promise<void>((resolve) => server.close(() => resolve()));
-    return 1;
   }
 
   let user: { id: string; token: string } | null = null;

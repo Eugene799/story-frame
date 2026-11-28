@@ -1218,10 +1218,10 @@ one render existed instead of three variants. The fixes keep the approved docume
 - **Three variants.** `POST /api/ad-concepts/:id/variants` submits the selected concept's three hooks against one applied
   revision. The scenes, narration, logo, price, and ratio are identical; only the hook overlay changes. The database's
   one-live-export index now reserves a variant slot 0–2, so the batch can be live together while a normal export still
-  uses slot 0. Every video submit probes `variant_index` on both `render_snapshots` and `provider_jobs` first; only the
-  missing-column response is `503 VIDEO_SCHEMA_OUTDATED`, while other schema-read failures are a store outage. The
-  variant route also checks the batch's total credit need before the first reservation, so a short budget fails before
-  any of the three renders queue.
+  uses slot 0. Before a new render, the server probes `variant_index` on both `render_snapshots` and `provider_jobs`;
+  only the missing-column response is `503 VIDEO_SCHEMA_OUTDATED`, while other schema-read failures are a store outage.
+  A successful probe is cached and replays skip it. The variant route also checks the batch's total credit need before
+  the first reservation, so a short budget fails before any of the three renders queue.
 - **UI.** The catalog's selected manifest shows price, ratio, logo, and duration, and **Export 3 hook variants** appears
   after the manifest is applied.
 

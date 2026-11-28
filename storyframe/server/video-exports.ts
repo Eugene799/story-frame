@@ -576,7 +576,7 @@ export function createSupabaseVideoExportStore(
         // (including a missing table or a wrong URL) is an outage, not a
         // migration signal, and must not be reported as schema-outdated.
         if (status === 400 && detail?.code === "42703") {
-          return { ready: false as const, missingColumn: `${table}.variant_index` };
+          return { ready: false, missingColumn: `${table}.variant_index` };
         }
         throw new ApiError(
           503,
@@ -584,7 +584,7 @@ export function createSupabaseVideoExportStore(
           `The video export store rejected the ${table} schema read (HTTP ${status}).`,
         );
       }
-      return { ready: true as const };
+      return { ready: true };
     },
 
     async create(ownerId, projectId, write) {
@@ -985,6 +985,20 @@ export function createVideoExportService(deps: VideoExportDeps): VideoExportServ
     projectRevision: number,
     idempotencyKeys: readonly string[],
   ): Promise<void> {
+    let missing = 0;
+    for (const key of idempotencyKeys) {
+      const existing = await deps.store.findByIdempotencyKey(ownerId, key);
+      if (!existing) {
+        missing += 1;
+        continue;
+      }
+      if (existing.projectId !== projectId) {
+        throw new ApiError(404, "VIDEO_EXPORT_NOT_FOUND", EXPORT_NOT_FOUND);
+      }
+    }
+    // A full replay matches submit(): no schema probe, credits, or project read.
+    if (missing === 0) return;
+
     await assertVariantSchemaReady();
     const project = await deps.projects.get(ownerId, projectId);
     if (project.version !== projectRevision) {
@@ -994,31 +1008,19 @@ export function createVideoExportService(deps: VideoExportDeps): VideoExportServ
         "projectRevision must be the project's saved revision. Save the project, then export.",
       );
     }
-    let missing = 0;
-    for (const key of idempotencyKeys) {
-      const existing = await deps.store.findByIdempotencyKey(ownerId, key);
-      if (existing) {
-        if (existing.projectId !== projectId) {
-          throw new ApiError(404, "VIDEO_EXPORT_NOT_FOUND", EXPORT_NOT_FOUND);
-        }
-        continue;
-      }
-      missing += 1;
-    }
-    // A full replay needs no new credits and no fresh render validation.
-    if (missing === 0) return;
+    // A disabled limit is unlimited; there is nothing to compare in usage.
+    if (limits.dailyCreditsLimit <= 0) return;
 
     const timelineSeconds = assertRenderableDocument(project.document, limits.maxSeconds);
     const creditsPerVariant = Math.ceil(timelineSeconds * VIDEO_CREDITS_PER_SECOND);
-    const usage = await usageSummary(ownerId);
-    if (usage.creditsLimit === null) return;
     const required = creditsPerVariant * missing;
-    if (usage.creditsUsed + required <= usage.creditsLimit) return;
-    const remaining = Math.max(0, usage.creditsLimit - usage.creditsUsed);
+    const usage = await usageSummary(ownerId);
+    if (usage.creditsUsed + required <= limits.dailyCreditsLimit) return;
+    const remaining = Math.max(0, limits.dailyCreditsLimit - usage.creditsUsed);
     throw new ApiError(
       429,
       "VIDEO_BUDGET_EXCEEDED",
-      `This batch needs ${required} video credits for ${missing} variant${missing === 1 ? "" : "s"}, but only ${remaining} of ${usage.creditsLimit} remain in the spend window.`,
+      `This batch needs ${required} video credits for ${missing} variant${missing === 1 ? "" : "s"}, but only ${remaining} of ${limits.dailyCreditsLimit} remain in the spend window.`,
     );
   }
 

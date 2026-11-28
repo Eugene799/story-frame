@@ -118,7 +118,7 @@ export interface FakeSupabaseOptions {
   /** Simulate the schema before the planning preflight migration. */
   missingProjectIdColumn?: boolean;
   /** Simulate one missing column from the Phase 11 variant-slot migration. */
-  missingVariantIndex?: boolean | "render_snapshots" | "provider_jobs";
+  missingVariantIndex?: "render_snapshots" | "provider_jobs";
   /** Simulate a non-42703 schema-probe failure, which is an outage. */
   variantSchemaUnavailable?: boolean;
   /** Answer the next project-pending read as empty, to simulate a preflight/insert race. */
@@ -1114,11 +1114,10 @@ export async function startFakeSupabase(
               .get("select")
               ?.split(",")
               .map((column) => column.trim());
-            const missingTable =
-              options.missingVariantIndex === true
-                ? "render_snapshots"
-                : options.missingVariantIndex;
-            if (missingTable && table === missingTable && selected?.includes("variant_index")) {
+            if (
+              options.missingVariantIndex === table &&
+              selected?.includes("variant_index")
+            ) {
               sendJson(response, 400, {
                 code: "42703",
                 message: `column ${table}.variant_index does not exist`,

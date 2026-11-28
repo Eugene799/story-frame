@@ -3,7 +3,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { buildNarrationScript } from "../server/narration";
 import type { ProjectDocumentV2, ProjectScene } from "../shared/project-contract";
 import { sceneFingerprint } from "../shared/scene-fingerprint";
-import { USER_A, USER_B } from "./fake-supabase";
+import { USER_A, USER_B, type FakeSupabaseOptions } from "./fake-supabase";
 import { documentFixture, sceneFixture } from "./project-fixture";
 import { apiRequest, startTestServer, type TestApp } from "./server-helpers";
 
@@ -164,10 +164,7 @@ afterEach(async () => {
 async function startExportApp(
   providerOptions: Partial<FakeProvider> = {},
   env: Record<string, string> = {},
-  supabase: {
-    missingVariantIndex?: boolean | "render_snapshots" | "provider_jobs";
-    variantSchemaUnavailable?: boolean;
-  } = {},
+  supabase: Pick<FakeSupabaseOptions, "missingVariantIndex" | "variantSchemaUnavailable"> = {},
 ): Promise<{ app: TestApp; provider: FakeProvider }> {
   const { provider, fetchImpl } = fakeProvider(providerOptions);
   const app = await startTestServer({
@@ -256,10 +253,10 @@ async function awaitStatus(
 
 describe("video exports", () => {
   it.each([
-    ["render_snapshots", { missingVariantIndex: true }, "VIDEO_SCHEMA_OUTDATED"],
-    ["provider_jobs", { missingVariantIndex: "provider_jobs" }, "VIDEO_SCHEMA_OUTDATED"],
-    ["an unknown schema response", { variantSchemaUnavailable: true }, "VIDEO_STORE_UNAVAILABLE"],
-  ] as const)("refuses an export before spending when %s is not ready", async (_label, supabase, code) => {
+    ["render_snapshots", { missingVariantIndex: "render_snapshots" }, "VIDEO_SCHEMA_OUTDATED", "render_snapshots.variant_index"],
+    ["provider_jobs", { missingVariantIndex: "provider_jobs" }, "VIDEO_SCHEMA_OUTDATED", "provider_jobs.variant_index"],
+    ["an unknown schema response", { variantSchemaUnavailable: true }, "VIDEO_STORE_UNAVAILABLE", null],
+  ] as const)("refuses an export before spending when %s is not ready", async (_label, supabase, code, missingColumn) => {
     const { app, provider } = await startExportApp({}, {}, supabase);
     const project = await createProject(
       app,
@@ -268,8 +265,9 @@ describe("video exports", () => {
 
     const submitted = await exportRequest(app, project.id, project.version);
     expect(submitted.status).toBe(503);
-    const body = (await submitted.json()) as { error: { code: string } };
+    const body = (await submitted.json()) as { error: { code: string; message: string } };
     expect(body.error.code).toBe(code);
+    if (missingColumn !== null) expect(body.error.message).toContain(missingColumn);
     expect(provider.submits).toBe(0);
     expect(app.supabase.renders).toHaveLength(0);
     expect(app.supabase.jobs).toHaveLength(0);
