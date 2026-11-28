@@ -196,6 +196,123 @@ export async function startFakeSupabase(
     campaigns,
     product_ad_concepts: productAdConcepts,
   };
+
+  function ledgerNumber(value: unknown): number | null {
+    if (value === null || value === undefined) return null;
+    const parsed = typeof value === "number" ? value : Number(value);
+    return Number.isFinite(parsed) ? parsed : null;
+  }
+
+  /** Mirrors the rows the two aggregate views consume. */
+  function projectSpendRows(): Record<string, unknown>[] {
+    const rows: Record<string, unknown>[] = [];
+    for (const row of usage) {
+      if (typeof row.project_id !== "string") continue;
+      const tokens = (row.prompt_eval_count ?? 0) + (row.eval_count ?? 0);
+      rows.push({
+        owner_id: row.user_id,
+        project_id: row.project_id,
+        state: row.status === "pending" ? "reserved" : "settled",
+        usd_counted: null,
+        actual_usd: null,
+        unpriced_quantity: tokens,
+        unit: "token",
+      });
+    }
+    for (const row of imageGenerations) {
+      if (typeof row.project_id !== "string") continue;
+      const actual = ledgerNumber(row.actual_usd);
+      const counted = actual ?? ledgerNumber(row.estimated_usd);
+      rows.push({
+        owner_id: row.owner_id,
+        project_id: row.project_id,
+        state: row.status === "pending" ? "reserved" : "settled",
+        usd_counted: counted,
+        actual_usd: actual,
+        unpriced_quantity: counted === null ? 1 : null,
+        unit: "image",
+      });
+    }
+    for (const row of narrationUsage) {
+      if (typeof row.project_id !== "string") continue;
+      const cost = ledgerNumber(row.cost_usd) ?? 0;
+      const pending = row.status === "pending";
+      rows.push({
+        owner_id: row.owner_id,
+        project_id: row.project_id,
+        state: pending ? "reserved" : "settled",
+        usd_counted: cost,
+        actual_usd: pending ? null : cost,
+        unpriced_quantity: null,
+        unit: "character",
+      });
+    }
+    for (const row of videoUsage) {
+      if (typeof row.project_id !== "string") continue;
+      const credits = ledgerNumber(row.credits_counted) ?? 0;
+      rows.push({
+        owner_id: row.owner_id,
+        project_id: row.project_id,
+        state: row.status === "pending" ? "reserved" : "settled",
+        usd_counted: null,
+        actual_usd: null,
+        unpriced_quantity: credits,
+        unit: "credit",
+      });
+    }
+    return rows;
+  }
+
+  function projectSpendTotals(): Record<string, unknown>[] {
+    const grouped = new Map<
+      string,
+      {
+        owner_id: string;
+        project_id: string;
+        committed_usd: number;
+        reserved_usd: number;
+        actual_usd: number;
+        unpriced_events: number;
+      }
+    >();
+    for (const row of projectSpendRows()) {
+      const key = `${String(row.owner_id)}\n${String(row.project_id)}`;
+      const total = grouped.get(key) ?? {
+        owner_id: String(row.owner_id),
+        project_id: String(row.project_id),
+        committed_usd: 0,
+        reserved_usd: 0,
+        actual_usd: 0,
+        unpriced_events: 0,
+      };
+      const counted = ledgerNumber(row.usd_counted) ?? 0;
+      total.committed_usd += counted;
+      if (row.state === "reserved") total.reserved_usd += counted;
+      if (row.state === "settled") total.actual_usd += ledgerNumber(row.actual_usd) ?? 0;
+      if ((ledgerNumber(row.unpriced_quantity) ?? 0) > 0) total.unpriced_events += 1;
+      grouped.set(key, total);
+    }
+    return [...grouped.values()];
+  }
+
+  function projectSpendUnpriced(): Record<string, unknown>[] {
+    const grouped = new Map<string, { owner_id: string; project_id: string; unit: string; unpriced_quantity: number }>();
+    for (const row of projectSpendRows()) {
+      const quantity = ledgerNumber(row.unpriced_quantity) ?? 0;
+      if (quantity <= 0) continue;
+      const key = `${String(row.owner_id)}\n${String(row.project_id)}\n${String(row.unit)}`;
+      const total = grouped.get(key) ?? {
+        owner_id: String(row.owner_id),
+        project_id: String(row.project_id),
+        unit: String(row.unit),
+        unpriced_quantity: 0,
+      };
+      total.unpriced_quantity += quantity;
+      grouped.set(key, total);
+    }
+    return [...grouped.values()];
+  }
+
   let failWritesRemaining = options.failWrites ?? 0;
   const failTableWrite = options.failTableWrite
     ? { ...options.failTableWrite, remaining: options.failTableWrite.count ?? 1 }
@@ -780,6 +897,44 @@ export async function startFakeSupabase(
         }
         response.writeHead(204);
         response.end();
+        return;
+      }
+
+      if (
+        url.pathname === "/rest/v1/project_spend_totals" ||
+        url.pathname === "/rest/v1/project_spend_unpriced"
+      ) {
+        if (
+          request.headers.apikey !== SERVICE_ROLE_KEY ||
+          request.headers.authorization !== `Bearer ${SERVICE_ROLE_KEY}`
+        ) {
+          sendJson(response, 401, { message: "unauthorized" });
+          return;
+        }
+        if (request.method !== "GET") {
+          sendJson(response, 405, { message: "method not allowed" });
+          return;
+        }
+        const data =
+          url.pathname === "/rest/v1/project_spend_totals"
+            ? projectSpendTotals()
+            : projectSpendUnpriced();
+        const owner = url.searchParams.get("owner_id")?.replace(/^eq\./, "");
+        const project = url.searchParams.get("project_id")?.replace(/^eq\./, "");
+        const rows = data.filter(
+          (row) =>
+            (owner === undefined || row.owner_id === owner) &&
+            (project === undefined || row.project_id === project),
+        );
+        const rawLimit = Number(url.searchParams.get("limit") ?? "100");
+        const limit = Number.isFinite(rawLimit) ? Math.max(0, Math.min(200, Math.floor(rawLimit))) : 100;
+        const select = url.searchParams.get("select");
+        const columns = select ? select.split(",").map((column) => column.trim()).filter(Boolean) : null;
+        const page = rows.slice(0, limit).map((row) => {
+          if (!columns || columns.includes("*")) return row;
+          return Object.fromEntries(columns.map((column) => [column, row[column]]));
+        });
+        sendJson(response, 200, page);
         return;
       }
 

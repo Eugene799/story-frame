@@ -37,6 +37,7 @@ const MIGRATIONS = [
   "20261127090000_create_products_and_campaigns.sql",
   "20261127120000_create_product_ad_concepts.sql",
   "20261127130000_allow_ad_concept_variants.sql",
+  "20261128090000_create_project_spend_views.sql",
 ];
 const MIGRATIONS_DIR = join(dirname(fileURLToPath(import.meta.url)), "..", "supabase", "migrations");
 
@@ -51,6 +52,7 @@ const CAMPAIGN_A = "99999999-9999-4999-8999-999999999999";
 const CAMPAIGN_B = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
 const CONCEPT_A = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
 const CONCEPT_B = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
+const PROJECT_SPEND = "dddddddd-dddd-4ddd-8ddd-dddddddddddd";
 
 const DOCUMENT = {
   schemaVersion: 1,
@@ -816,6 +818,64 @@ check("a selected set must name its concept and manifest (23514)",
        (owner_id, product_id, campaign_id, status, snapshot, snapshot_hash, model_id, concepts)
      values ($1, $2, $3, 'selected', '{}'::jsonb, $4, 'gemma', '[{},{},{}]'::jsonb)`,
     [USER_A, PRODUCT_A, CAMPAIGN_A, "d".repeat(64)]))) === "23514");
+
+// 10c. Phase 14 slice 1: the read-only spend views normalize the existing
+// ledgers without adding cost columns or writers.
+await as("service_role", null,
+  `insert into public.projects (id, owner_id, project_type, title, schema_version, document)
+   values ($1, $2, 'story', 'Spend fixture', 1, $3::jsonb)`,
+  [PROJECT_SPEND, USER_B, JSON.stringify(DOCUMENT)]);
+await as("service_role", null,
+  `insert into public.ai_usage
+     (user_id, project_id, model_id, configured_model, latency_ms, status, prompt_eval_count, eval_count)
+   values ($1, $2, 'gemma', 'gemma4:31b', 0, 'success', 100, 50)`,
+  [USER_B, PROJECT_SPEND]);
+await as("service_role", null,
+  `insert into public.image_generations
+     (id, owner_id, project_id, provider, model_key, prompt, settings, status,
+      estimated_usd, actual_usd, rate_version)
+   values (gen_random_uuid(), $1, $2, 'cloudflare', 'cloudflare:flux-1-schnell', 'x', '{}'::jsonb,
+           'succeeded', 0.6, 0.5, 'cloudflare-flux-schnell-2026-11-25')`,
+  [USER_B, PROJECT_SPEND]);
+await as("service_role", null,
+  `insert into public.narration_usage
+     (owner_id, project_id, kind, status, characters, cost_usd, rate_version)
+   values ($1, $2, 'generation', 'succeeded', 100, 0.2, 'deepgram-aura-2-2026-11-25')`,
+  [USER_B, PROJECT_SPEND]);
+await as("service_role", null,
+  `insert into public.video_usage
+     (owner_id, project_id, status, credits_estimate, credits_counted, rate_version)
+   values ($1, $2, 'succeeded', 30, 30, 'json2video-2026-11-25')`,
+  [USER_B, PROJECT_SPEND]);
+await as("service_role", null,
+  `insert into public.lipsync_usage
+     (owner_id, project_id, status, seconds_estimate, seconds_counted, usd_estimate, rate_version)
+   values ($1, $2, 'succeeded', 10, 10, 0.075, 'everypixel-lipsync-2026-11')`,
+  [USER_B, PROJECT_SPEND]);
+const spendTotals = await as<Record<string, unknown>>("service_role", null,
+  `select committed_usd, reserved_usd, actual_usd, unpriced_events
+     from public.project_spend_totals where project_id = $1`,
+  [PROJECT_SPEND]);
+check("project spend totals match the existing ledgers",
+  spendTotals.length === 1 &&
+    Number(spendTotals[0].committed_usd) === 0.775 &&
+    Number(spendTotals[0].reserved_usd) === 0 &&
+    Number(spendTotals[0].actual_usd) === 0.7 &&
+    Number(spendTotals[0].unpriced_events) === 2,
+  JSON.stringify(spendTotals));
+const spendUnpriced = await as<Record<string, unknown>>("service_role", null,
+  `select unit, unpriced_quantity from public.project_spend_unpriced
+    where project_id = $1 order by unit`,
+  [PROJECT_SPEND]);
+check("project spend unpriced quantities are grouped by unit",
+  spendUnpriced.length === 2 &&
+    spendUnpriced[0].unit === "credit" &&
+    Number(spendUnpriced[0].unpriced_quantity) === 30 &&
+    spendUnpriced[1].unit === "token" &&
+    Number(spendUnpriced[1].unpriced_quantity) === 150,
+  JSON.stringify(spendUnpriced));
+check("another account reads no project spend totals",
+  (await count("project_spend_totals", "project_id = $1 and owner_id = $2", [PROJECT_SPEND, USER_A])) === 0);
 
 // 11. Deleting a project cascades revisions and child rows, but preserves the
 // Deepgram ledger so deleting a project cannot reset the spending guard.

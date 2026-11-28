@@ -252,9 +252,9 @@ NODE_ENV=production PORT=8788 HOST=0.0.0.0 \
 APP_ORIGIN=http://127.0.0.1:8788 npm run preflight:deploy -- http://127.0.0.1:8788
 ```
 
-Exit `0` with 15/15 means the probe itself works — the client and its bundle are served, `/api/health` is ready, an
-unknown `/api` path is the JSON `404`, and both video-export schema columns are readable. The two schema checks fail,
-and the command exits `1`, until `20261127130000_allow_ad_concept_variants.sql` is applied. The startup line already
+Exit `0` with 19/19 means the probe itself works — the client and its bundle are served, `/api/health` is ready, an
+unknown `/api` path is the JSON `404`, and both video-export schema columns plus all three spend views are readable.
+The five schema checks fail, and the command exits `1`, until migrations 24 and 25 are applied. The startup line already
 shows the three caps, so the evidence you will rely on in step 4 has been seen once before it matters. This step cannot speak for the host: `dist/` here is built by the
 command above, and every value it checks comes from this shell or this `.env`. Stop the server (`Ctrl-C`, or kill its
 PID) before moving on.
@@ -326,7 +326,8 @@ APP_ORIGIN=https://<service>.onrender.com \
 Exit `0` with every line `PASS`: the eight required values, `APP_ORIGIN` naming the probed origin, the origin serving the
 built client and its referenced bundle, `/api/health` at `200` with `ok:true` and no false `ready` flags, an unknown
 `/api` path returning the JSON `404`, and both `render_snapshots.variant_index` and `provider_jobs.variant_index`
-readable. A missing Phase 11 migration fails the two schema checks here. Readiness failures name the group to fix:
+readable. A missing Phase 11 migration fails the two column checks; a missing Phase 14 slice 1 migration fails the
+three view checks. Readiness failures name the group to fix:
 `auth` → `SUPABASE_URL` or the publishable key, `ledger` → the service-role key, `storage` → one of the four `R2_*`
 values.
 
@@ -382,7 +383,7 @@ that applies the new plan. Add the paid provider keys only once the instance is 
 report `serviceDetails.plan: "starter"`. *Build Pipeline* has its own Starter tier and can read Starter while the
 instance is still `free`. Wait for the deploy the switch triggers to reach `live`; its startup line must show the same
 three caps as `render.yaml` (`video.maxBytes=67108864`, `lipsync.maxInputBytes=16777216`,
-`lipsync.maxOutputBytes=67108864`). Re-run step 4 unchanged: 15/15 `PASS`, exit `0`, then `/api/health` `200` with
+`lipsync.maxOutputBytes=67108864`). Re-run step 4 unchanged: 19/19 `PASS`, exit `0`, then `/api/health` `200` with
 `auth`, `ledger`, and `storage` true. To prove the instance stays awake, note the time of a successful health request,
 leave the service idle for at least 20 minutes, and request `/api/health` again: it should answer without the ~1 minute
 boot, the logs should show no new startup banner, and *Events* should show no spin-down. A pending image or render
@@ -471,6 +472,7 @@ these tables. Apply them in filename order:
 22. `20261127090000_create_products_and_campaigns.sql` (Phase 11: owner-scoped products and campaigns)
 23. `20261127120000_create_product_ad_concepts.sql` (Phase 11: frozen-snapshot ad-concept sets, one-way selection, manifest)
 24. `20261127130000_allow_ad_concept_variants.sql` (Phase 11: variant slots on render and job rows, and their unique indexes)
+25. `20261128090000_create_project_spend_views.sql` (Phase 14 slice 1: read-only project spend views and their indexes)
 
 Run the compatibility check first. It must return no rows:
 
@@ -514,8 +516,10 @@ service-role read of `product_ad_concepts` returning `200 []`. The twenty-fourth
 `20261127130000_allow_ad_concept_variants.sql`, is **not applied**: a PostgREST read of
 `render_snapshots.variant_index` returns `400` with code `42703`. Apply it before deploying this code; until then a
 deployment running it answers `503 VIDEO_SCHEMA_OUTDATED` for every new video export, and `npm run preflight:deploy`
-fails its two schema checks. `npm run verify:sql` proves all twenty-four files locally first and now reports 168/168;
-after applying the first two Phase 9 migrations a PostgREST probe returned `200` for `render_snapshots.kind`,
+fails its two column checks plus its three spend-view checks. The twenty-fifth,
+`20261128090000_create_project_spend_views.sql`, is also **not applied**; until it is,
+`GET /api/projects/:id/spend` answers `503 SPEND_UNAVAILABLE`, while existing paid routes are unaffected. `npm run verify:sql` proves all twenty-five files locally first and now reports 171/171; after applying the
+first two Phase 9 migrations a PostgREST probe returned `200` for `render_snapshots.kind`,
 `render_snapshots.media_id`, and `video_usage`.** The Phase 6 catalog was
 checked directly after applying it: `media_metadata.provenance` and its object constraint exist,
 `media_metadata_ready_stock_import_key` is a partial unique index on the owner, project, provider, asset id, and
@@ -783,6 +787,7 @@ rejected request cannot append a revision.
 | `PUT /api/projects/:id` | Replace `{ title, document }`, sending the `version` last read. Scene asset ids must be UUID-shaped ready media in the same project (`422 MEDIA_ASSET_INVALID` otherwise). |
 | `DELETE /api/projects/:id` | Delete an owned project; its revisions cascade. Refused with `409 PROJECT_MEDIA_IN_USE` while a catalog product still references one of its images. |
 | `GET /api/projects/:id/revisions` | The owner's 20 newest revision summaries (no document payloads). |
+| `GET /api/projects/:id/spend` | Owner-scoped, read-only spend totals for the project from the existing ledgers: committed, reserved, and actual USD plus unpriced quantities by unit. No budget and no provider call. |
 | `POST /api/projects/:id/export` | Export the `{ title, document }` the editor is showing. Returns the document, one unique stock credit per referenced asset (creator, provider, source page, license, scene ids), and a render payload with per-scene credited assets. Attribution is read from stored media rows, never the request. |
 
 Ownership is enforced explicitly on every query: the server filters on the id verified from the session, never on a

@@ -9,9 +9,9 @@ import { fileURLToPath } from "node:url";
  *    shell that holds the deploy values, it checks the Supabase trio, the R2
  *    quartet, and `APP_ORIGIN`, and warns about provider keys (a missing one
  *    disables that feature rather than breaking the instance).
- * 2. Is the database schema ready? A read-only PostgREST select checks each
- *    required column, so a missing migration fails here instead of the first
- *    paid call.
+ * 2. Is the database schema ready? Read-only PostgREST selects check each
+ *    required column and view, so a missing migration fails here instead of
+ *    the first paid call.
  * 3. Does the target origin actually serve the app? It fetches the client shell
  *    and the asset it references, `/api/health` (which answers 503 when auth,
  *    ledger, or storage is unconfigured), and an unknown `/api` path, which must
@@ -139,25 +139,36 @@ const requiredColumns: RequiredColumn[] = [
   },
 ];
 
+// The spend views are intentionally not columns on a table, so they need their
+// own existence check. Each read below asks for at most one row and writes nothing.
+const spendViewsMigration = "20261128090000_create_project_spend_views.sql";
+const requiredViews = ["project_spend", "project_spend_totals", "project_spend_unpriced"];
+
 const supabaseUrl = value("SUPABASE_URL")?.replace(/\/+$/, "") ?? null;
 const serviceRoleKey = value("SUPABASE_SERVICE_ROLE_KEY");
 if (!supabaseUrl || !serviceRoleKey) {
   skip("database schema", "SUPABASE_URL or SUPABASE_SERVICE_ROLE_KEY is not set");
 } else {
-  for (const { table, column, migration } of requiredColumns) {
-    let response: Response | null = null;
+  const schemaUrl = supabaseUrl;
+  const schemaKey = serviceRoleKey;
+  async function readSchema(path: string): Promise<Response | null> {
     try {
-      response = await fetch(`${supabaseUrl}/rest/v1/${table}?select=${column}&limit=1`, {
+      return await fetch(`${schemaUrl}/rest/v1/${path}`, {
         headers: {
-          apikey: serviceRoleKey,
-          Authorization: `Bearer ${serviceRoleKey}`,
+          apikey: schemaKey,
+          Authorization: `Bearer ${schemaKey}`,
           Accept: "application/json",
         },
         signal: AbortSignal.timeout(15_000),
       });
     } catch {
-      // Reported as an unreadable schema below; the deployment is unverified.
+      // Reported as an unreadable schema by the caller.
+      return null;
     }
+  }
+
+  for (const { table, column, migration } of requiredColumns) {
+    const response = await readSchema(`${table}?select=${column}&limit=1`);
     if (response?.ok) {
       check(`${table}.${column} exists`, true);
       continue;
@@ -173,6 +184,25 @@ if (!supabaseUrl || !serviceRoleKey) {
         ? "the schema read failed"
         : response.status === 400 && code === "42703"
           ? `apply ${migration}`
+          : `HTTP ${response.status}${code === null ? "" : ` ${code}`}`,
+    );
+  }
+
+  for (const view of requiredViews) {
+    const response = await readSchema(`${view}?select=owner_id,project_id&limit=1`);
+    if (response?.ok) {
+      check(`${view} view exists`, true);
+      continue;
+    }
+    const body = (await response?.json().catch(() => null)) as { code?: unknown } | null;
+    const code = typeof body?.code === "string" ? body.code : null;
+    check(
+      `${view} view exists`,
+      false,
+      response === null
+        ? "the schema read failed"
+        : response.status === 404
+          ? `apply ${spendViewsMigration}`
           : `HTTP ${response.status}${code === null ? "" : ` ${code}`}`,
     );
   }

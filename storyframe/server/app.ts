@@ -30,6 +30,10 @@ import {
   type UsageLedger,
 } from "./usage-ledger";
 import {
+  createSupabaseProjectSpendStore,
+  type ProjectSpendStore,
+} from "./spend";
+import {
   PROJECT_LIMITS,
   PROJECT_LIST_LIMIT,
   PROJECT_NOT_FOUND_MESSAGE,
@@ -556,6 +560,15 @@ export function createStoryframeServer(options: ServerOptions = {}): Server {
   const projectStore: ProjectStore | null =
     config.supabaseUrl && config.supabaseServiceRoleKey
       ? createSupabaseProjectStore({
+          url: config.supabaseUrl,
+          serviceRoleKey: config.supabaseServiceRoleKey,
+          timeoutMs: config.authTimeoutMs,
+        })
+      : null;
+
+  const spendStore: ProjectSpendStore | null =
+    config.supabaseUrl && config.supabaseServiceRoleKey
+      ? createSupabaseProjectSpendStore({
           url: config.supabaseUrl,
           serviceRoleKey: config.supabaseServiceRoleKey,
           timeoutMs: config.authTimeoutMs,
@@ -1102,6 +1115,17 @@ export function createStoryframeServer(options: ServerOptions = {}): Server {
       );
     }
     return projectStore;
+  }
+
+  function requireSpend(): ProjectSpendStore {
+    if (!spendStore) {
+      throw new HttpError(
+        503,
+        "SPEND_UNAVAILABLE",
+        "The project spend store is not configured on the server. Set SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY.",
+      );
+    }
+    return spendStore;
   }
 
   function requireCatalog(): ProductStore {
@@ -2945,6 +2969,16 @@ export function createStoryframeServer(options: ServerOptions = {}): Server {
     const projectId = segments[0];
     if (!isProjectId(projectId)) {
       throw new HttpError(404, "PROJECT_NOT_FOUND", PROJECT_NOT_FOUND_MESSAGE);
+    }
+
+    if (segments.length === 2 && segments[1] === "spend") {
+      if (method !== "GET") {
+        throw new HttpError(405, "METHOD_NOT_ALLOWED", "Use GET for this endpoint.");
+      }
+      // get() proves ownership before the spend view is queried at all.
+      await store.get(user.id, projectId);
+      sendJson(response, 200, { ok: true, spend: await requireSpend().get(user.id, projectId) });
+      return;
     }
 
     if (segments.length === 2 && segments[1] === "revisions") {
