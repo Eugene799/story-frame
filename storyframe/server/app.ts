@@ -2742,6 +2742,49 @@ export function createStoryframeServer(options: ServerOptions = {}): Server {
           return;
         }
       }
+      if (segments[2] === "long-form") {
+        if (segments.length === 3 && method === "GET") {
+          sendJson(response, 200, { ok: true, plan: await service.longForm(access, projectId) });
+          return;
+        }
+        if (segments.length === 4 && segments[3] === "plan" && method === "POST") {
+          sendJson(response, 201, { ok: true, plan: await service.planLongForm(access, projectId, await json()) });
+          return;
+        }
+        if (segments.length === 4 && segments[3] === "approve" && method === "POST") {
+          sendJson(response, 200, { ok: true, plan: await service.approveLongForm(access, projectId, await json()) });
+          return;
+        }
+        if (segments.length === 4 && segments[3] === "assemble" && method === "POST") {
+          sendJson(response, 200, { ok: true, plan: await service.assembleLongForm(access, projectId, await json()) });
+          return;
+        }
+        if (
+          segments.length === 6 &&
+          segments[3] === "chapters" &&
+          segments[5] === "generate" &&
+          method === "POST"
+        ) {
+          sendJson(response, 200, {
+            ok: true,
+            plan: await service.generateLongFormChapter(access, projectId, segments[4]!, await json()),
+          });
+          return;
+        }
+        if (
+          segments.length === 6 &&
+          segments[3] === "chapters" &&
+          segments[5] === "review" &&
+          method === "POST"
+        ) {
+          sendJson(response, 200, {
+            ok: true,
+            plan: await service.reviewLongFormChapter(access, projectId, segments[4]!, await json()),
+          });
+          return;
+        }
+        throw new HttpError(404, "NOT_FOUND", "Unknown long-form endpoint.");
+      }
       throw new HttpError(404, "NOT_FOUND", "Unknown studio project endpoint.");
     }
 
@@ -4415,6 +4458,18 @@ export function createStoryframeServer(options: ServerOptions = {}): Server {
       // the caller cannot remove because the bucket is briefly unavailable.
       const objectKeys = mediaStore ? await mediaStore.listObjectKeys(ownerId, projectId) : [];
       await store.remove(user.id, projectId);
+      // The database trigger covers hosted Postgres atomically. This keeps the
+      // fake/in-memory store and a partially migrated deployment from leaving an
+      // unreachable owner-scoped plan behind; cleanup is best effort after the
+      // project delete the caller requested.
+      if (studioStore) {
+        try {
+          const plan = await studioStore.findByKey(ownerId, "long_form", `project-${projectId}`);
+          if (plan) await studioStore.remove(ownerId, "long_form", plan.id);
+        } catch {
+          log.error("[studio] LONG_FORM_PROJECT_CLEANUP_FAILED");
+        }
+      }
       if (objectKeys.length > 0 && !mediaObjects) {
         log.error("[media] PROJECT_MEDIA_OBJECTS_SKIPPED");
       }

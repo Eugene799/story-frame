@@ -30,14 +30,20 @@ are not mistaken for completed work.
   provider/model provenance; project-attributable R2 storage and Class A/B
   operation accounting; a customer/promotional/adjustment credit ledger kept
   separate from provider spend), plus the image-ledger retention fix.
-- Not implemented: Phases 15–22 and the optional D1–D6 discovery track.
+- Local fake slices only: Phases 15, 16, 18, 19, 20, 21, and D1–D5. Phase 18 now includes a persisted
+  chapter plan, outline approval, per-chapter idempotent generation, continuity notes, a fake assembly manifest,
+  backup/import, and project-delete cleanup.
+  No real payment, translation, publishing, public-job provider, long-form model, or render provider is connected.
+- Still gates, not fakeable features: Phase 17 (real launch audit), Phase 22 (measured load and isolated restore),
+  and D6 (real evidence/Ollama production audit). They remain unimplemented until real integrations and environments
+  are tested.
 
 ## Merge and deployment gates
 
 These are ordered; the branch can merge as code before every hosted check, but
 it is not safely deployable until the migration gate passes.
 
-1. **Apply hosted migrations 24–34 in filename order.** They are currently
+1. **Apply hosted migrations 24–37 in filename order.** They are currently
    documented as unapplied. Migration 26 changes project deletion from
    cascade-delete to `on delete set null`; until it runs, hosted project
    deletion still erases image cost rows. Migration 27 creates the rate card and
@@ -48,7 +54,8 @@ it is not safely deployable until the migration gate passes.
    revision-pinned clip-proposal table; migration 32 adds clip-export render/job
    kinds and source-range/caption/manifest columns; migration 33 adds durable
    validated edit plans with no browser grants; migration 34 adds the separate
-   credit ledger and its read-only summary view.
+   credit ledger and its read-only summary view; migration 35 adds billing tables,
+   36 adds Studio records, and 37 adds the `long_form` kind.
 2. **Run the deploy preflight and live routes.** At minimum:
    `npm run verify:sql` locally, `npm run preflight:deploy -- <origin>`, and the
    relevant live route checks. The preflight checks the Phase 11 variant columns,
@@ -72,14 +79,16 @@ it is not safely deployable until the migration gate passes.
 | 12 — footage repurposing | 12A ingest + review player landed; player seek PASS against a live R2 presign (actual Footage tab blocked by unapplied migration 29); 12B transcription/corrections landed locally (offline route tests PASS; live Deepgram/R2 transcription harness prepared but not run because migration 30 is unapplied); 12C clip proposals landed locally (exact cue ranges/quotes and context warnings; live Ollama path UNVERIFIED; migration 31 unapplied); 12D–12E clip export/batch landed locally (migration 32 unapplied; no live JSON2Video render) | Apply migrations 29–32 and approve one real source run |
 | 13 — scoped AI editing | Landed locally | Structured allowlisted commands, persisted plans, lock/timing/provider/cost preview, fingerprint recheck, apply, one-revision undo; migration 33 unapplied |
 | 14 — actual cost ledger | Slices 1–4 landed | Rate card, provider/R2 spend, and separate customer/promotional credit states landed locally; payment-credit writes remain Phase 15 |
-| 15 — subscriptions and payments | Not started | Phase 14 metering; owner approval for the payment provider and prices |
-| 16 — backups, teams, brands, formats | Not started | Independent substeps; backup/restore first |
+| 15 — subscriptions and payments | Fake local slice | Fake provider purchase, entitlements, webhooks, cancellation, and render guards; real provider/prices pending |
+| 16 — backups, teams, brands, formats | Fake local slice | Versioned media backup/restore, verified-email invitations, roles, comments, approvals, brands, formats; real-export checks pending |
 | 17 — launch audit | Not started | Real journeys for Modes A, B, and C |
-| 19 — multilingual versions | Not started | Verified translation/voice behavior and timing changes |
-| 20 — publishing and analytics | Not started | One verified publishing integration and authorized metrics |
-| 21 — public API and templates | Not started | Scoped credentials, idempotency, signed webhooks, sanitized templates |
+| 18 — long-form | Fake local slice | Persisted chapter plan, outline approval, per-chapter generation, continuity notes, fake manifest; real multi-chapter export pending |
+| 19 — multilingual versions | Fake local slice | Fake translation/timing variants; verified translation/voice behavior and rendered output pending |
+| 20 — publishing and analytics | Fake local slice | Fake account/draft/confirmation and demo analytics; one verified publishing integration and real metrics pending |
+| 21 — public API and templates | Fake local slice | Scoped hashed keys, idempotent fake jobs, signed payloads, sanitized templates; one real external job pending |
 | 22 — load and disaster recovery | Not started | Measured load and exercised recovery runbooks |
-| D1–D6 — discovery | Optional | Niche profile, trend ingestion, idea generation, refresh, project conversion, controls |
+| D1–D5 — discovery | Fake local slice | Preferences, demo evidence, ideas, refresh, states, project conversion; real evidence/Ollama pending |
+| D6 — production controls/audit | Not started | Real evidence/Ollama, cost/quota/freshness checks, event tracking, mobile/keyboard audit |
 
 Phase 12 must stop at a blocked prerequisite rather than faking a transcript or
 claiming trim precision that JSON2Video has not demonstrated. Phase 15 must not
@@ -105,8 +114,11 @@ Ranked by value per unit of risk, not by phase number.
    gate, not a feature.
 7. **Phase 15: subscriptions and payments.** Large and approval-bound; do it
    only after Phase 14 measures representative workflows.
-8. **Phase 19–22 and D1–D6.** Sequence after the core modes and cost controls;
-   each needs its own live acceptance evidence.
+8. **Replace the Phase 15–21 and D1–D5 fakes with real integrations.** Each
+   slice has a local contract and tests; the remaining work is provider/account
+   approval and live acceptance evidence, not another fake handler.
+9. **Phase 17, 22, and D6 audits.** Run only after real integrations, measured
+   load, and an isolated restore environment exist.
 
 ## Alignment fixes in this pass
 

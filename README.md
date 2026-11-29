@@ -13,8 +13,12 @@ revisions, reviewed clip proposals), Phase 12D–12E (cue-bounded private clip
 exports with captions and bounded batches), Phase 13 (validated allowlisted edit
 plans with lock/cost previews and one-revision undo), and Phase 14 slices 1–4
 (provider/R2 spend plus a separate customer/promotional credit ledger) are
-implemented locally and covered by the offline checks. Migrations through 34 are
-still documented as unapplied to the hosted project, and no live
-Deepgram/JSON2Video/Ollama clip or edit run has been claimed. Phases 15–22 and
-the optional discovery track remain blocked or not started; see the roadmap for
-their exact dependencies.
+implemented locally and covered by the offline checks. Phase 18's fake long-form
+slice (persisted chapter outline, approval, per-chapter generation, continuity
+notes, a fake assembly manifest, backup/import, and project-delete cleanup) is also local. Phases 15, 16, 19, 20, 21,
+and D1–D5 have local fake slices with no real providers connected. Migrations
+through 37 are still documented as unapplied to the hosted project, and no live
+Deepgram/JSON2Video/Ollama, payment, translation, publishing, or long-form run
+has been claimed. Phase 17 (launch audit), Phase 22 (measured load/disaster
+recovery), and D6 (production discovery audit) remain gates that require real
+integrations and environments; see the roadmap for their exact dependencies.

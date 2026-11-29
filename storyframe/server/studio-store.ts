@@ -18,7 +18,8 @@ export type StudioKind =
   | "idea"
   | "evidence"
   | "public_job"
-  | "workspace_member";
+  | "workspace_member"
+  | "long_form";
 
 export interface StudioRow {
   id: string;
@@ -66,6 +67,7 @@ const KINDS: StudioKind[] = [
   "evidence",
   "public_job",
   "workspace_member",
+  "long_form",
 ];
 
 const COLUMNS = "id,owner_id,kind,record_key,data,version,created_at,updated_at";

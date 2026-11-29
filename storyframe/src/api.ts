@@ -27,6 +27,7 @@ import type {
   BillingCheckoutResponse,
   BillingStateResponse,
 } from "../shared/billing-contract";
+import type { LongFormPlan, LongFormPlanInput } from "../shared/longform-contract";
 import type {
   BackupBundle,
   BrandRecipe,
@@ -345,6 +346,90 @@ export async function createLanguageVariant(
       { method: "POST", body: { language } },
     )
   ).variant;
+}
+
+export async function getLongFormPlan(
+  accessToken: string,
+  projectId: string,
+): Promise<LongFormPlan | null> {
+  return (
+    await authorizedJson<{ ok: true; plan: LongFormPlan | null }>(
+      `/api/studio/projects/${projectId}/long-form`,
+      accessToken,
+    )
+  ).plan;
+}
+
+export async function planLongFormProject(
+  accessToken: string,
+  projectId: string,
+  input: LongFormPlanInput,
+): Promise<LongFormPlan> {
+  return (
+    await authorizedJson<{ ok: true; plan: LongFormPlan }>(
+      `/api/studio/projects/${projectId}/long-form/plan`,
+      accessToken,
+      { method: "POST", body: input },
+    )
+  ).plan;
+}
+
+export async function approveLongFormOutline(
+  accessToken: string,
+  projectId: string,
+  planVersion: number,
+): Promise<LongFormPlan> {
+  return (
+    await authorizedJson<{ ok: true; plan: LongFormPlan }>(
+      `/api/studio/projects/${projectId}/long-form/approve`,
+      accessToken,
+      { method: "POST", body: { planVersion } },
+    )
+  ).plan;
+}
+
+export async function generateLongFormChapter(
+  accessToken: string,
+  projectId: string,
+  chapterId: string,
+  planVersion: number,
+): Promise<LongFormPlan> {
+  return (
+    await authorizedJson<{ ok: true; plan: LongFormPlan }>(
+      `/api/studio/projects/${projectId}/long-form/chapters/${encodeURIComponent(chapterId)}/generate`,
+      accessToken,
+      { method: "POST", body: { planVersion } },
+    )
+  ).plan;
+}
+
+export async function reviewLongFormChapter(
+  accessToken: string,
+  projectId: string,
+  chapterId: string,
+  planVersion: number,
+): Promise<LongFormPlan> {
+  return (
+    await authorizedJson<{ ok: true; plan: LongFormPlan }>(
+      `/api/studio/projects/${projectId}/long-form/chapters/${encodeURIComponent(chapterId)}/review`,
+      accessToken,
+      { method: "POST", body: { planVersion } },
+    )
+  ).plan;
+}
+
+export async function assembleLongFormPlan(
+  accessToken: string,
+  projectId: string,
+  planVersion: number,
+): Promise<LongFormPlan> {
+  return (
+    await authorizedJson<{ ok: true; plan: LongFormPlan }>(
+      `/api/studio/projects/${projectId}/long-form/assemble`,
+      accessToken,
+      { method: "POST", body: { planVersion } },
+    )
+  ).plan;
 }
 
 export async function listPublishingAccounts(accessToken: string): Promise<PublishingAccount[]> {

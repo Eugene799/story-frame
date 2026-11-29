@@ -1,0 +1,160 @@
+// @vitest-environment jsdom
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { emptyDocument } from "../shared/project-defaults";
+import type { LongFormChapter, LongFormPlan } from "../shared/longform-contract";
+import type { ProjectRecord } from "../shared/project-contract";
+
+const apiMocks = vi.hoisted(() => ({
+  getLongFormPlan: vi.fn(),
+  planLongFormProject: vi.fn(),
+  approveLongFormOutline: vi.fn(),
+  generateLongFormChapter: vi.fn(),
+  reviewLongFormChapter: vi.fn(),
+  assembleLongFormPlan: vi.fn(),
+}));
+
+vi.mock("../src/api", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../src/api")>();
+  return { ...actual, ...apiMocks };
+});
+
+import { LongFormPanel } from "../src/workspace/LongFormPanel";
+
+const NOW = "2026-11-29T03:00:00.000Z";
+const HASH = "a".repeat(64);
+
+const PROJECT: ProjectRecord = {
+  id: "project-1",
+  projectType: "story",
+  title: "The workshop story",
+  schemaVersion: 2,
+  version: 1,
+  createdAt: NOW,
+  updatedAt: NOW,
+  document: emptyDocument("story"),
+};
+
+const PLANNED_CHAPTER: LongFormChapter = {
+  id: "chapter-1",
+  title: "1. Opening",
+  summary: "Introduce the workshop.",
+  targetDurationSeconds: 240,
+  status: "planned",
+  reviewed: false,
+  script: "",
+  scenes: [],
+  generatedAt: null,
+};
+
+function plan(overrides: Partial<LongFormPlan> = {}): LongFormPlan {
+  return {
+    id: "plan-1",
+    projectId: PROJECT.id,
+    projectVersion: PROJECT.version,
+    outline: "Fake one-chapter outline.",
+    continuityNotes: "Keep the workshop consistent.",
+    chapters: [PLANNED_CHAPTER],
+    outlineApproved: false,
+    status: "draft",
+    totalDurationSeconds: 240,
+    stale: false,
+    version: 1,
+    createdAt: NOW,
+    updatedAt: NOW,
+    assembledAt: null,
+    manifestHash: null,
+    demo: true,
+    ...overrides,
+  };
+}
+
+const DRAFT = plan();
+const APPROVED = plan({ outlineApproved: true, status: "approved", version: 2 });
+const GENERATED = plan({
+  outlineApproved: true,
+  status: "approved",
+  version: 3,
+  chapters: [
+    {
+      ...PLANNED_CHAPTER,
+      status: "scripted",
+      script: "Fake chapter script.",
+      scenes: [
+        {
+          heading: "Opening setup",
+          narration: "A fake opening.",
+          visualDirection: "A fake visual.",
+          onScreenText: "Opening",
+          durationSeconds: 240,
+        },
+      ],
+      generatedAt: NOW,
+    },
+  ],
+});
+const REVIEWED = plan({ ...GENERATED, version: 4, chapters: [{ ...GENERATED.chapters[0]!, reviewed: true }] });
+const ASSEMBLED = plan({
+  ...REVIEWED,
+  status: "assembled",
+  version: 5,
+  assembledAt: NOW,
+  manifestHash: HASH,
+});
+
+describe("LongFormPanel", () => {
+  beforeEach(() => {
+    apiMocks.getLongFormPlan.mockResolvedValue(DRAFT);
+    apiMocks.planLongFormProject.mockResolvedValue(DRAFT);
+    apiMocks.approveLongFormOutline.mockResolvedValue(APPROVED);
+    apiMocks.generateLongFormChapter.mockResolvedValue(GENERATED);
+    apiMocks.reviewLongFormChapter.mockResolvedValue(REVIEWED);
+    apiMocks.assembleLongFormPlan.mockResolvedValue(ASSEMBLED);
+  });
+
+  afterEach(() => {
+    cleanup();
+    vi.clearAllMocks();
+  });
+
+  it("builds, approves, generates, reviews, and assembles a fake plan", async () => {
+    render(<LongFormPanel project={PROJECT} dirty={false} getAccessToken={async () => "token"} />);
+
+    expect(await screen.findByText("1. Opening")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Rebuild fake outline" }));
+
+    await waitFor(() =>
+      expect(apiMocks.planLongFormProject).toHaveBeenCalledWith("token", PROJECT.id, {
+        projectVersion: PROJECT.version,
+        chapterCount: 4,
+        targetDurationSeconds: 240,
+      }),
+    );
+
+    const approve = await screen.findByRole("button", { name: "Approve outline" });
+    fireEvent.click(approve);
+    await waitFor(() => expect(apiMocks.approveLongFormOutline).toHaveBeenCalledWith("token", PROJECT.id, 1));
+
+    const generate = await screen.findByRole("button", { name: "Generate fake chapter" });
+    fireEvent.click(generate);
+    await waitFor(() =>
+      expect(apiMocks.generateLongFormChapter).toHaveBeenCalledWith("token", PROJECT.id, "chapter-1", 2),
+    );
+
+    const review = await screen.findByRole("button", { name: "Mark chapter reviewed" });
+    fireEvent.click(review);
+    await waitFor(() =>
+      expect(apiMocks.reviewLongFormChapter).toHaveBeenCalledWith("token", PROJECT.id, "chapter-1", 3),
+    );
+
+    const assemble = await screen.findByRole("button", { name: "Assemble fake cut" });
+    fireEvent.click(assemble);
+    await waitFor(() =>
+      expect(apiMocks.assembleLongFormPlan).toHaveBeenCalledWith("token", PROJECT.id, 4),
+    );
+
+    expect(await screen.findByText(/Fake assembly complete/)).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Fake cut assembled" })).toBeTruthy();
+    expect(screen.getByText("reviewed")).toBeTruthy();
+  });
+});

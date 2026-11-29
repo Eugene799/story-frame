@@ -49,6 +49,7 @@ const MIGRATIONS = [
   "20261128170000_add_account_credits.sql",
   "20261128180000_create_billing.sql",
   "20261128190000_create_studio_records.sql",
+  "20261128200000_add_long_form_studio_kind.sql",
 ];
 const MIGRATIONS_DIR = join(dirname(fileURLToPath(import.meta.url)), "..", "supabase", "migrations");
 
@@ -1498,6 +1499,12 @@ await as("service_role", null,
           ($1, 'brand', 'brand-1', '{"name":"House"}'::jsonb),
           ($1, 'api_key', repeat('a', 64), '{"label":"external"}'::jsonb)`,
   [USER_A]);
+await as("service_role", null,
+  `insert into public.studio_records (owner_id, kind, record_key, data)
+   values ($1, 'long_form', $2, '{"chapters":[]}'::jsonb)`,
+  [USER_A, `project-${PROJECT_A}`]);
+check("studio_records: long-form plans are accepted",
+  (await count("studio_records", "kind = 'long_form'", [])) === 1);
 check("studio_records: an owner cannot reuse a kind/key pair",
   (await errorCode(() => as("service_role", null,
     `insert into public.studio_records (owner_id, kind, record_key, data)
@@ -1544,6 +1551,8 @@ check("deleting the project removed its revisions",
   (await count("project_revisions", "project_id = $1", [PROJECT_A])) === 0);
 check("deleting the project removed its edit plans",
   (await count("edit_plans", "project_id = $1", [PROJECT_A])) === 0);
+check("deleting the project removed its long-form plan",
+  (await count("studio_records", "kind = 'long_form' and record_key = $1", [`project-${PROJECT_A}`])) === 0);
 check("deleting the project preserved its credit ledger and cleared the project link",
   (await count("account_credit_ledger", "owner_id = $1 and project_id is null", [USER_A])) === 6);
 for (const child of CHILD_ROWS) {

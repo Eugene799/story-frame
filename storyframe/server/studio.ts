@@ -6,6 +6,7 @@ import type {
   ApiKeyCreated,
   ApiKeyView,
   BackupBundle,
+  BackupLongFormPlan,
   BrandRecipe,
   DiscoveryEvidence,
   DiscoveryFormat,
@@ -24,6 +25,21 @@ import type {
   TeamRole,
 } from "../shared/studio-contract";
 import type { ProjectDocumentV2, ProjectRecord, ProjectType } from "../shared/project-contract";
+import type {
+  LongFormChapter,
+  LongFormPlan,
+  LongFormPlanStatus,
+  LongFormSceneDraft,
+} from "../shared/longform-contract";
+import {
+  assembleLongFormPlan,
+  buildLongFormPlan,
+  generateLongFormChapter,
+  parseLongFormPlanInput,
+  reviewLongFormChapter,
+  parseLongFormVersionInput,
+  type LongFormPlanData,
+} from "./longform";
 import type { StudioKind, StudioRow, StudioStore } from "./studio-store";
 import type { ProjectAccessContext, ProjectAccessResolver } from "./project-access";
 import type { IdeaDraft, StudioProviders } from "./fake-studio";
@@ -231,6 +247,22 @@ export interface StudioService {
   planFormat(access: ProjectAccessContext, projectId: string, input: unknown): Promise<FormatPlan>;
   languages(access: ProjectAccessContext, projectId: string): Promise<LanguageVariant[]>;
   createLanguage(access: ProjectAccessContext, projectId: string, input: unknown): Promise<LanguageVariant>;
+  longForm(access: ProjectAccessContext, projectId: string): Promise<LongFormPlan | null>;
+  planLongForm(access: ProjectAccessContext, projectId: string, input: unknown): Promise<LongFormPlan>;
+  approveLongForm(access: ProjectAccessContext, projectId: string, input: unknown): Promise<LongFormPlan>;
+  generateLongFormChapter(
+    access: ProjectAccessContext,
+    projectId: string,
+    chapterId: string,
+    input: unknown,
+  ): Promise<LongFormPlan>;
+  reviewLongFormChapter(
+    access: ProjectAccessContext,
+    projectId: string,
+    chapterId: string,
+    input: unknown,
+  ): Promise<LongFormPlan>;
+  assembleLongForm(access: ProjectAccessContext, projectId: string, input: unknown): Promise<LongFormPlan>;
   publishingAccounts(ownerId: string): Promise<PublishingAccount[]>;
   connectAccount(ownerId: string, input: unknown): Promise<PublishingAccount>;
   publications(ownerId: string): Promise<Publication[]>;
@@ -637,6 +669,8 @@ export function createStudioService(input: {
   async function exportBackup(access: ProjectAccessContext, projectId: string): Promise<BackupBundle> {
     access.require("read");
     const project = await input.projects.get(access.ownerId, projectId);
+    const planRow = await longFormRow(access.ownerId, projectId);
+    const longForm = planRow ? backupLongFormFromPlan(longFormFrom(planRow, project.version)) : null;
     const references: { id: string; source: BackupBundle["media"][number]["source"] }[] = [];
     for (const scene of project.document.scenes) {
       for (const assetId of scene.assetIds) references.push({ id: assetId, source: "scene-asset" });
@@ -680,13 +714,22 @@ export function createStudioService(input: {
     const bundle: BackupBundle = {
       schemaVersion: 1,
       exportedAt: stamp(),
-      checksum: fingerprint(projectPart),
+      // The checksum covers both halves of the restorable state. Backups from
+      // before long-form support have no `longForm` field and keep their
+      // project-only checksum; import accepts that legacy form explicitly.
+      checksum: fingerprint({ project: projectPart, longForm }),
       appVersion: "storyframe-fake-1",
       project: projectPart,
       media,
       mediaBytesIncluded: media.every((entry) => entry.included),
+      longForm,
       warnings: [
         ...warnings,
+        ...(longForm?.status === "assembled"
+          ? [
+              "The long-form plan is included, but its fake assembly manifest is cleared on import because it belongs to the source project.",
+            ]
+          : []),
         "Import creates a new project; it never overwrites an existing one.",
       ],
     };
@@ -695,6 +738,78 @@ export function createStudioService(input: {
       projectId,
     });
     return bundle;
+  }
+
+  function backupLongFormFromPlan(plan: LongFormPlan): BackupLongFormPlan {
+    return {
+      outline: plan.outline,
+      continuityNotes: plan.continuityNotes,
+      chapters: plan.chapters,
+      outlineApproved: plan.outlineApproved,
+      status: plan.status,
+      totalDurationSeconds: plan.totalDurationSeconds,
+      assembledAt: plan.assembledAt,
+      manifestHash: plan.manifestHash,
+    };
+  }
+
+  function parseBackupLongForm(value: unknown): BackupLongFormPlan | null {
+    if (value === undefined || value === null) return null;
+    if (!isRecord(value)) {
+      throw new ApiError(400, "INVALID_BACKUP", "The backup long-form plan must be a JSON object.");
+    }
+    try {
+      const chapters = Array.isArray(value.chapters) ? value.chapters.map(longFormChapterFrom) : [];
+      if (chapters.length === 0) {
+        throw new ApiError(400, "INVALID_BACKUP", "The backup long-form plan has no chapters.");
+      }
+      const status: LongFormPlanStatus = oneOf(value.status, "longForm.status", [
+        "draft",
+        "approved",
+        "assembled",
+      ] as const);
+      return {
+        outline: text(value.outline, "longForm.outline", 2000),
+        continuityNotes: optionalText(value.continuityNotes, "longForm.continuityNotes", 2000),
+        chapters,
+        outlineApproved: value.outlineApproved === true || status !== "draft",
+        status,
+        totalDurationSeconds: integer(value.totalDurationSeconds, "longForm.totalDurationSeconds", 1, 86400),
+        assembledAt: typeof value.assembledAt === "string" ? value.assembledAt : null,
+        manifestHash: typeof value.manifestHash === "string" ? value.manifestHash : null,
+      };
+    } catch (error) {
+      if (error instanceof ApiError) {
+        throw new ApiError(400, "INVALID_BACKUP", `Long-form backup is invalid: ${error.message}`);
+      }
+      throw error;
+    }
+  }
+
+  async function restoreBackupLongForm(
+    ownerId: string,
+    projectId: string,
+    projectVersion: number,
+    plan: BackupLongFormPlan | null,
+  ): Promise<void> {
+    if (!plan) return;
+    // The source project's fake assembly belongs to its own project id/version.
+    // Restore the reviewed chapter content and approvals, but require assembly
+    // to be run again against the new project.
+    const assembled = plan.status === "assembled";
+    const data: LongFormPlanData = {
+      projectId,
+      projectVersion,
+      outline: plan.outline,
+      continuityNotes: plan.continuityNotes,
+      chapters: plan.chapters,
+      outlineApproved: plan.outlineApproved,
+      status: assembled ? "approved" : plan.status,
+      totalDurationSeconds: plan.totalDurationSeconds,
+      assembledAt: null,
+      manifestHash: null,
+    };
+    await input.store.create(ownerId, "long_form", longFormKey(projectId), data as unknown as Record<string, unknown>);
   }
 
   function decodeBackupMedia(value: unknown): {
@@ -728,8 +843,11 @@ export function createStudioService(input: {
       throw new ApiError(400, "INVALID_BACKUP", "A schemaVersion 1 backup bundle is required.");
     }
     const projectPart = body.project;
-    if (fingerprint(projectPart) !== body.checksum) {
-      throw new ApiError(400, "BACKUP_CHECKSUM_MISMATCH", "The backup checksum does not match its project payload.");
+    const checksumPayload = { project: projectPart, longForm: body.longForm ?? null };
+    const checksumMatches = fingerprint(checksumPayload) === body.checksum;
+    const legacyChecksumMatches = body.longForm === undefined && fingerprint(projectPart) === body.checksum;
+    if (!checksumMatches && !legacyChecksumMatches) {
+      throw new ApiError(400, "BACKUP_CHECKSUM_MISMATCH", "The backup checksum does not match its project or long-form payload.");
     }
     const projectType = oneOf(projectPart.projectType, "projectType", ["story", "product-ad", "repurpose"] as const);
     const document = projectPart.document;
@@ -737,6 +855,7 @@ export function createStudioService(input: {
       throw new ApiError(400, "INVALID_BACKUP", "The backup document is not schema version 2.");
     }
     const title = text(projectPart.title, "backup.title", 120);
+    const longForm = parseBackupLongForm(body.longForm);
     const mediaEntries = Array.isArray(body.media) ? body.media : [];
     const decoded = mediaEntries
       .filter(isRecord)
@@ -746,11 +865,18 @@ export function createStudioService(input: {
       throw new ApiError(503, "BACKUP_MEDIA_UNAVAILABLE", "This deployment cannot restore backup media bytes.");
     }
     if (decoded.length === 0) {
-      return input.projects.create(ownerId, {
+      const created = await input.projects.create(ownerId, {
         projectType,
         title,
         document: document as unknown as ProjectDocumentV2,
       });
+      try {
+        await restoreBackupLongForm(ownerId, created.id, created.version, longForm);
+        return created;
+      } catch (error) {
+        await input.projects.remove(ownerId, created.id).catch(() => undefined);
+        throw error;
+      }
     }
 
     // A new project is created first so restored media rows have a home. The
@@ -776,11 +902,13 @@ export function createStudioService(input: {
         const logo = replacements.get(remapped.productAd.logoMediaId);
         remapped.productAd.logoMediaId = logo ?? null;
       }
-      return await input.projects.update(ownerId, created.id, {
+      const restored = await input.projects.update(ownerId, created.id, {
         title,
         document: remapped,
         version: created.version,
       });
+      await restoreBackupLongForm(ownerId, restored.id, restored.version, longForm);
+      return restored;
     } catch (error) {
       await input.projects.remove(ownerId, created.id).catch(() => undefined);
       throw error;
@@ -1143,6 +1271,236 @@ export function createStudioService(input: {
       warnings,
       createdAt: row.createdAt,
     };
+  }
+
+  const longFormKind = "long_form" as const;
+  const longFormKey = (projectId: string): string => `project-${projectId}`;
+
+  function longFormSceneFrom(value: unknown): LongFormSceneDraft {
+    if (!isRecord(value)) {
+      throw new ApiError(503, "LONG_FORM_STORE_CORRUPT", "A stored long-form scene is malformed.");
+    }
+    return {
+      heading: text(value.heading, "scene.heading", 200),
+      narration: optionalText(value.narration, "scene.narration", 4000),
+      visualDirection: optionalText(value.visualDirection, "scene.visualDirection", 1000),
+      onScreenText: optionalText(value.onScreenText, "scene.onScreenText", 300),
+      durationSeconds: integer(value.durationSeconds, "scene.durationSeconds", 0, 600),
+    };
+  }
+
+  function longFormChapterFrom(value: unknown): LongFormChapter {
+    if (!isRecord(value)) {
+      throw new ApiError(503, "LONG_FORM_STORE_CORRUPT", "A stored long-form chapter is malformed.");
+    }
+    return {
+      id: text(value.id, "chapter.id", 80),
+      title: text(value.title, "chapter.title", 120),
+      summary: text(value.summary, "chapter.summary", 500),
+      targetDurationSeconds: integer(value.targetDurationSeconds, "chapter.targetDurationSeconds", 1, 600),
+      status: oneOf(value.status, "chapter.status", ["planned", "scripted"] as const),
+      reviewed: value.reviewed === true,
+      script: optionalText(value.script, "chapter.script", 8000),
+      scenes: Array.isArray(value.scenes)
+        ? value.scenes.slice(0, 20).map(longFormSceneFrom)
+        : [],
+      generatedAt: typeof value.generatedAt === "string" ? value.generatedAt : null,
+    };
+  }
+
+  function longFormFrom(row: StudioRow, projectVersion: number): LongFormPlan {
+    const data = row.data;
+    const storedProjectVersion = integer(data.projectVersion, "projectVersion", 1, Number.MAX_SAFE_INTEGER);
+    const status: LongFormPlanStatus = oneOf(data.status, "status", ["draft", "approved", "assembled"] as const);
+    return {
+      id: row.id,
+      projectId: text(data.projectId, "projectId", 80),
+      projectVersion: storedProjectVersion,
+      outline: text(data.outline, "outline", 2000),
+      continuityNotes: optionalText(data.continuityNotes, "continuityNotes", 2000),
+      chapters: Array.isArray(data.chapters) ? data.chapters.map(longFormChapterFrom) : [],
+      outlineApproved: data.outlineApproved === true,
+      status,
+      totalDurationSeconds: integer(data.totalDurationSeconds, "totalDurationSeconds", 1, 86400),
+      stale: storedProjectVersion !== projectVersion,
+      version: row.version,
+      createdAt: row.createdAt,
+      updatedAt: row.updatedAt,
+      assembledAt: typeof data.assembledAt === "string" ? data.assembledAt : null,
+      manifestHash: typeof data.manifestHash === "string" ? data.manifestHash : null,
+      demo: true,
+    };
+  }
+
+  async function longFormRow(ownerId: string, projectId: string): Promise<StudioRow | null> {
+    return input.store.findByKey(ownerId, longFormKind, longFormKey(projectId));
+  }
+
+  function requireCurrentLongForm(row: StudioRow, projectVersion: number): void {
+    if (row.data.projectVersion !== projectVersion) {
+      throw new ApiError(
+        409,
+        "LONG_FORM_STALE",
+        "The project changed after this long-form plan was built. Build a new plan before continuing.",
+      );
+    }
+  }
+
+  function requireLongFormVersion(row: StudioRow, planVersion: number): void {
+    if (row.version !== planVersion) {
+      throw new ApiError(
+        409,
+        "LONG_FORM_CONFLICT",
+        "The long-form plan changed. Reload it before continuing.",
+      );
+    }
+  }
+
+  async function writeLongForm(
+    ownerId: string,
+    projectId: string,
+    data: LongFormPlanData,
+    existing: StudioRow | null,
+  ): Promise<StudioRow> {
+    const stored = data as unknown as Record<string, unknown>;
+    if (existing) {
+      return input.store.update(ownerId, longFormKind, existing.id, stored, existing.version);
+    }
+    return input.store.create(ownerId, longFormKind, longFormKey(projectId), stored);
+  }
+
+  async function longForm(access: ProjectAccessContext, projectId: string): Promise<LongFormPlan | null> {
+    access.require("read");
+    const project = await input.projects.get(access.ownerId, projectId);
+    const row = await longFormRow(access.ownerId, projectId);
+    return row ? longFormFrom(row, project.version) : null;
+  }
+
+  async function planLongForm(
+    access: ProjectAccessContext,
+    projectId: string,
+    body: unknown,
+  ): Promise<LongFormPlan> {
+    access.require("edit");
+    const project = await input.projects.get(access.ownerId, projectId);
+    const parsed = parseLongFormPlanInput(body);
+    if (parsed.projectVersion !== project.version) {
+      throw new ApiError(
+        409,
+        "LONG_FORM_STALE",
+        "Save or reload the project before building a long-form plan from the current version.",
+      );
+    }
+    const existing = await longFormRow(access.ownerId, projectId);
+    const data = buildLongFormPlan(project, parsed, now());
+    const row = await writeLongForm(access.ownerId, projectId, data, existing);
+    return longFormFrom(row, project.version);
+  }
+
+  async function approveLongForm(
+    access: ProjectAccessContext,
+    projectId: string,
+    body: unknown,
+  ): Promise<LongFormPlan> {
+    access.require("edit");
+    const project = await input.projects.get(access.ownerId, projectId);
+    const row = await longFormRow(access.ownerId, projectId);
+    if (!row) throw new ApiError(404, "LONG_FORM_NOT_FOUND", "No long-form plan exists for this project.");
+    requireCurrentLongForm(row, project.version);
+    const planVersion = parseLongFormVersionInput(body);
+    requireLongFormVersion(row, planVersion);
+    if (row.data.outlineApproved === true) return longFormFrom(row, project.version);
+    if (row.data.status === "assembled") return longFormFrom(row, project.version);
+    const updated = await input.store.update(
+      access.ownerId,
+      longFormKind,
+      row.id,
+      { ...row.data, outlineApproved: true, status: "approved" },
+      row.version,
+    );
+    return longFormFrom(updated, project.version);
+  }
+
+  async function generateLongFormChapterPlan(
+    access: ProjectAccessContext,
+    projectId: string,
+    chapterId: string,
+    body: unknown,
+  ): Promise<LongFormPlan> {
+    access.require("edit");
+    const project = await input.projects.get(access.ownerId, projectId);
+    const row = await longFormRow(access.ownerId, projectId);
+    if (!row) throw new ApiError(404, "LONG_FORM_NOT_FOUND", "No long-form plan exists for this project.");
+    requireCurrentLongForm(row, project.version);
+    const planVersion = parseLongFormVersionInput(body);
+    requireLongFormVersion(row, planVersion);
+    const plan = longFormFrom(row, project.version);
+    const chapters = generateLongFormChapter(plan, chapterId, now());
+    if (chapters === plan.chapters) return plan;
+    const updated = await input.store.update(
+      access.ownerId,
+      longFormKind,
+      row.id,
+      { ...row.data, chapters },
+      row.version,
+    );
+    return longFormFrom(updated, project.version);
+  }
+
+  async function reviewLongFormChapterPlan(
+    access: ProjectAccessContext,
+    projectId: string,
+    chapterId: string,
+    body: unknown,
+  ): Promise<LongFormPlan> {
+    access.require("edit");
+    const project = await input.projects.get(access.ownerId, projectId);
+    const row = await longFormRow(access.ownerId, projectId);
+    if (!row) throw new ApiError(404, "LONG_FORM_NOT_FOUND", "No long-form plan exists for this project.");
+    requireCurrentLongForm(row, project.version);
+    const planVersion = parseLongFormVersionInput(body);
+    requireLongFormVersion(row, planVersion);
+    const plan = longFormFrom(row, project.version);
+    const chapters = reviewLongFormChapter(plan, chapterId);
+    if (chapters === plan.chapters) return plan;
+    const updated = await input.store.update(
+      access.ownerId,
+      longFormKind,
+      row.id,
+      { ...row.data, chapters },
+      row.version,
+    );
+    return longFormFrom(updated, project.version);
+  }
+
+  async function assembleLongFormPlanForProject(
+    access: ProjectAccessContext,
+    projectId: string,
+    body: unknown,
+  ): Promise<LongFormPlan> {
+    access.require("edit");
+    const project = await input.projects.get(access.ownerId, projectId);
+    const row = await longFormRow(access.ownerId, projectId);
+    if (!row) throw new ApiError(404, "LONG_FORM_NOT_FOUND", "No long-form plan exists for this project.");
+    requireCurrentLongForm(row, project.version);
+    const planVersion = parseLongFormVersionInput(body);
+    requireLongFormVersion(row, planVersion);
+    const plan = longFormFrom(row, project.version);
+    if (plan.status === "assembled") return plan;
+    const assembled = assembleLongFormPlan(plan, now());
+    const updated = await input.store.update(
+      access.ownerId,
+      longFormKind,
+      row.id,
+      {
+        ...row.data,
+        status: "assembled",
+        assembledAt: assembled.assembledAt,
+        manifestHash: assembled.manifestHash,
+      },
+      row.version,
+    );
+    return longFormFrom(updated, project.version);
   }
 
   async function languages(access: ProjectAccessContext, projectId: string): Promise<LanguageVariant[]> {
@@ -1546,6 +1904,12 @@ export function createStudioService(input: {
     planFormat,
     languages,
     createLanguage,
+    longForm,
+    planLongForm,
+    approveLongForm,
+    generateLongFormChapter: generateLongFormChapterPlan,
+    reviewLongFormChapter: reviewLongFormChapterPlan,
+    assembleLongForm: assembleLongFormPlanForProject,
 
     publishingAccounts: async (ownerId) => (await list(ownerId, "publish_account")).map(accountFrom),
     connectAccount,

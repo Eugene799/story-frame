@@ -1,4 +1,4 @@
-# StoryFrame — Phase 12D/12E and Phase 13 local; Phase 14 slices 1–4 landed
+# StoryFrame — Phase 12D/12E and Phase 13 local; Phase 14 slices 1–4 landed; Phase 18 fake long-form added
 
 This repository state keeps the Phase 2 pieces — a **server-verified Supabase session boundary**, a **durable,
 idempotent usage ledger**, and the **project data model** with owner-scoped access — and the Phase 3 **private media
@@ -29,8 +29,11 @@ transcript revision, and deterministic context warnings flag cuts that start or 
 sit beside silence. Phase 12D/12E turn reviewed ranges into private MP4 exports with burned-in captions, bounded
 single or three-clip batches, and durable sweep/credit accounting. Phase 13 adds validated, allowlisted scoped edit
 plans with lock conflicts, provider/cost previews, a fingerprint recheck, and one-revision undo. Phase 14
-slice 4 adds a separate customer/promotional credit ledger and credit summary view, never folded into provider spend. See [the roadmap and
-merge gates](../ROADMAP.md) for the remaining phases.
+slice 4 adds a separate customer/promotional credit ledger and credit summary view, never folded into provider spend. Phase 18 adds a
+persisted, versioned fake long-form slice: a 3–5 minute chapter outline, explicit outline and chapter review, per-chapter local
+script/scene drafts that are idempotent once ready, continuity notes, a deterministic assembly manifest with no model or render call,
+backup/import of the plan, and project-delete cleanup. See
+[the roadmap and merge gates](../ROADMAP.md) for the remaining phases.
 
 The account screens use real Supabase email/password sign-in, sign-up, and password recovery, and the signed-in
 workspace handles projects, media, planning, and exports. The Phase 1–2 connection-test screen remains a development
@@ -539,6 +542,7 @@ these tables. Apply them in filename order:
 34. `20261128170000_add_account_credits.sql` (Phase 14: customer/promotional/adjustment credit ledger and a project credit summary view, separate from provider spend)
 35. `20261128180000_create_billing.sql` (Phase 15: server-owned subscriptions, fake/provider checkout sessions, and unique webhook event ids)
 36. `20261128190000_create_studio_records.sql` (Phases 16–D1: server-owned records for backups, teams and workspace memberships, brands, formats, languages, publishing, API keys, templates, and discovery)
+37. `20261128200000_add_long_form_studio_kind.sql` (Phase 18: `long_form` chapter plans in the server-owned record table, plus project-delete cleanup)
 
 Run the compatibility check first. It must return no rows:
 
@@ -602,7 +606,7 @@ fail. Media upload and playback keep working because their R2 ledger writes are 
 answer `503 TRANSCRIPT_STORE_UNAVAILABLE`, while 12A footage ingest and playback remain unaffected. The thirty-first,
 `20261128140000_add_footage_clip_proposals.sql`, is also **not applied**; until it is, proposal reads/generation answer
 `503 CLIP_PROPOSAL_STORE_UNAVAILABLE`, while transcript routes remain unaffected. `npm run verify:sql` proves all
-thirty-six files locally first and now reports 248/248; the 12B prerequisite checks cover the migration boundary, additive channel column, nullable legacy state, zero/over-limit rejection, immutable revisions, replay/key-reuse behavior, and the pending-attempt guard. The 12C checks cover the revision-pinned row, exact range, warning-array, authenticated-read denial, and append-only grants. The 12D/12E checks cover the new kinds, one-pending-per-proposal rule, 90-second range cap, required manifest, and service-only grants. The Phase 13 checks cover base-version/fingerprint validation, cascade cleanup, browser denial, and the atomic apply function: one revision, applied status at the returned version, stale-project rollback, double-apply refusal, expiry, and missing-plan/browser denials. The credit checks cover the separate customer/promotional/provider-unit totals, reconciliation counts, idempotency, zero rejection, browser denial, and project-delete preservation. The Phase 15 checks cover one subscription per owner, unique provider ids and checkout idempotency keys, unique provider event ids, and browser denial for all three billing tables. The thirty-fifth migration, `20261128180000_create_billing.sql`, is **not applied**; until it is, billing routes answer `503 BILLING_STORE_UNAVAILABLE` while existing project and render routes keep their legacy guards. The studio checks cover owner/kind/key uniqueness, the kind allowlist, global API-key and invitation digest uniqueness, and browser denial; the thirty-sixth migration, `20261128190000_create_studio_records.sql`, is **not applied**, so the Studio, discovery, backup, publishing, and public API routes answer `503 STUDIO_STORE_UNAVAILABLE`. After applying the first two Phase 9 migrations a PostgREST probe returned `200` for
+thirty-seven files locally first and now reports 250/250; the 12B prerequisite checks cover the migration boundary, additive channel column, nullable legacy state, zero/over-limit rejection, immutable revisions, replay/key-reuse behavior, and the pending-attempt guard. The 12C checks cover the revision-pinned row, exact range, warning-array, authenticated-read denial, and append-only grants. The 12D/12E checks cover the new kinds, one-pending-per-proposal rule, 90-second range cap, required manifest, and service-only grants. The Phase 13 checks cover base-version/fingerprint validation, cascade cleanup, browser denial, and the atomic apply function: one revision, applied status at the returned version, stale-project rollback, double-apply refusal, expiry, and missing-plan/browser denials. The credit checks cover the separate customer/promotional/provider-unit totals, reconciliation counts, idempotency, zero rejection, browser denial, and project-delete preservation. The Phase 15 checks cover one subscription per owner, unique provider ids and checkout idempotency keys, unique provider event ids, and browser denial for all three billing tables. The thirty-fifth migration, `20261128180000_create_billing.sql`, is **not applied**; until it is, billing routes answer `503 BILLING_STORE_UNAVAILABLE` while existing project and render routes keep their legacy guards. The studio checks cover owner/kind/key uniqueness, the kind allowlist (including `long_form`), global API-key and invitation digest uniqueness, and browser denial; the thirty-sixth migration, `20261128190000_create_studio_records.sql`, is **not applied**, so the Studio, discovery, backup, publishing, public API, and long-form routes answer `503 STUDIO_STORE_UNAVAILABLE`. The thirty-seventh migration, `20261128200000_add_long_form_studio_kind.sql`, is also **local/unapplied** and must follow migration 36. After applying the first two Phase 9 migrations a PostgREST probe returned `200` for
 `render_snapshots.kind`, `render_snapshots.media_id`, and `video_usage`.** The Phase 6 catalog was
 checked directly after applying it: `media_metadata.provenance` and its object constraint exist,
 `media_metadata_ready_stock_import_key` is a partial unique index on the owner, project, provider, asset id, and
@@ -1280,7 +1284,7 @@ exports/batches are refused when the allowance would be crossed. There are no
 automatic overage charges. Migration 35 is **local/unapplied**; real provider
 approval, live prices, and the final included allowances are still pending.
 
-### Fake Studio expansion (Phases 16, 19–21, D1–D5)
+### Fake Studio expansion (Phases 16, 18–21, D1–D5)
 
 `studio_records` is one owner-scoped, server-only record table for the remaining
 fake slices. All external adapters are local and named `fake`:
@@ -1291,8 +1295,10 @@ fake slices. All external adapters are local and named `fake`:
   when all references were readable. Import validates the project checksum and
   each media hash/size, restores the bytes as new ready media under the new
   project, remaps scene asset ids and the product logo, and never overwrites an
-  existing project. The JSON envelope is bounded at 32 MiB; the normal per-media
-  limits still apply on restore.
+  existing project. The checksum covers the project and its long-form plan when
+  present; backups created before long-form support keep their project-only
+  checksum compatibility. The JSON envelope is bounded at 32 MiB; the normal
+  per-media limits still apply on restore.
 - **16B teams/review:** expiring invitations, roles, revocation, project comments,
   and approvals bound to the exact document fingerprint. `POST /api/studio/team/accept`
   requires the signed-in user's verified email to match the invitation, rejects
@@ -1320,6 +1326,15 @@ fake slices. All external adapters are local and named `fake`:
 - **16D formats:** vertical/square/horizontal plans with intentional center-crop
   metadata, per-format text limits, and product-visibility warnings; never a
   stretch.
+- **18 long-form:** `GET/POST /api/studio/projects/:id/long-form...` persists one plan per project in
+  `studio_records` kind `long_form`. A plan is pinned to the project version, outlines 3–8 chapters totaling
+  180–300 seconds, requires explicit outline approval, generates each chapter locally, returns an already-scripted
+  chapter unchanged, requires explicit chapter review, and assembles only when every chapter is scripted and
+  reviewed. The deterministic SHA-256 manifest records chapter/scene drafts and continuity notes; no AI, narration, render, or resume provider is called. A project edit
+  makes the plan stale and fences approval/generation until it is rebuilt. Project backups include the plan and restore it
+  under the new project (clearing any source-project assembly manifest), while deleting a project removes its plan via
+  both the app store path and a database trigger. The Project Editor's **Long-form** tab exposes the whole fake flow and
+  states that no video is produced.
 - **19 languages:** fake translation variants preserve the original, carry a
   glossary, report word-based timing, and warn when translated timing is longer
   than the original scene. No real translation or voice provider is called.
@@ -1342,9 +1357,11 @@ fake slices. All external adapters are local and named `fake`:
   story project with provenance retained in the idea record. Every card is
   labeled demo; no live trend source, metric, or claim is fabricated.
 
-Migration 36 is **local/unapplied**. Phase 17 (launch audit) and Phase 22 (measured
-load/disaster recovery) remain gates that need real journeys and an isolated
-restore environment; they are not product features and are not claimed here.
+Migrations 36 and 37 are **local/unapplied** and must be applied in order. Phase 17
+(launch audit), Phase 22 (measured load/disaster recovery), and D6 (production
+discovery audit) remain gates that need real journeys, real providers, measured
+load, and an isolated restore environment; they are not product features and are
+not claimed here.
 
 ### Deletion, references, and retention
 

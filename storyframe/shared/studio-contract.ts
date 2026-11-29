@@ -1,9 +1,11 @@
 /**
- * Phases 16, 19–21 and D1–D5 public contracts.
+ * Phases 16, 18–21 and D1–D5 public contracts.
  *
  * Everything here is fake-backed for local testing. Demo content is labeled;
  * no provider is called and no publication is sent to a real account.
  */
+
+import type { LongFormChapter, LongFormPlanStatus } from "./longform-contract";
 
 export type DiscoveryFormat = "short" | "long";
 export type IdeaState = "new" | "saved" | "dismissed" | "used";
@@ -98,9 +100,21 @@ export interface BackupMediaReference {
   included: boolean;
 }
 
+export interface BackupLongFormPlan {
+  outline: string;
+  continuityNotes: string;
+  chapters: LongFormChapter[];
+  outlineApproved: boolean;
+  status: LongFormPlanStatus;
+  totalDurationSeconds: number;
+  assembledAt: string | null;
+  manifestHash: string | null;
+}
+
 export interface BackupBundle {
   schemaVersion: 1;
   exportedAt: string;
+  /** Covers the project and long-form plan; legacy backups without a plan use the project-only form. */
   checksum: string;
   appVersion: string;
   project: {
@@ -111,6 +125,8 @@ export interface BackupBundle {
   };
   media: BackupMediaReference[];
   mediaBytesIncluded: boolean;
+  /** Phase 18 plan content. Absent in backups created before long-form support. */
+  longForm?: BackupLongFormPlan | null;
   warnings: string[];
 }
 

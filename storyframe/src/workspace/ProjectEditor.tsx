@@ -5,6 +5,7 @@ import { BriefPanel } from "./BriefPanel";
 import { EditPlanPanel } from "./EditPlanPanel";
 import { FootagePanel } from "./FootagePanel";
 import { GeneratePanel } from "./GeneratePanel";
+import { LongFormPanel } from "./LongFormPanel";
 import { MediaPanel } from "./MediaPanel";
 import { NarrationPanel } from "./NarrationPanel";
 import { PlanningPanel } from "./PlanningPanel";
@@ -25,6 +26,7 @@ type EditorTab =
   | "generate"
   | "media"
   | "footage"
+  | "longform"
   | "preview"
   | "settings";
 
@@ -39,6 +41,7 @@ const TABS: { id: EditorTab; label: string }[] = [
   { id: "generate", label: "Generate" },
   { id: "media", label: "Media" },
   { id: "footage", label: "Footage" },
+  { id: "longform", label: "Long-form" },
   { id: "preview", label: "Preview" },
   { id: "settings", label: "Settings" },
 ];
@@ -347,6 +350,14 @@ export function ProjectEditor({
         {tab === "footage" && (
           <FootagePanel
             projectId={saved.id}
+            getAccessToken={getAccessToken}
+            onBusyChange={setMediaBusy}
+          />
+        )}
+        {tab === "longform" && (
+          <LongFormPanel
+            project={saved}
+            dirty={dirty}
             getAccessToken={getAccessToken}
             onBusyChange={setMediaBusy}
           />
