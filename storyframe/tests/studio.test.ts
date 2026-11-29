@@ -17,7 +17,7 @@ import type {
   PublishingAccount,
   TeamMember,
 } from "../shared/studio-contract";
-import { USER_A, USER_B } from "./fake-supabase";
+import { USER_A, USER_B, USER_UNVERIFIED } from "./fake-supabase";
 import { apiRequest, startTestServer, type TestApp } from "./server-helpers";
 
 const MEMBER_EMAIL = USER_B.email;
@@ -639,6 +639,31 @@ describe("studio fake expansion", () => {
     } finally {
       USER_B.email = MEMBER_EMAIL;
     }
+  });
+
+  it("refuses an invitation acceptance when the email is unverified", async () => {
+    const invite = await apiRequest(app.url, "/api/studio/team/invitations", {
+      method: "POST",
+      body: JSON.stringify({ email: MEMBER_EMAIL, role: "editor" }),
+    });
+    expect(invite.status).toBe(201);
+    const invitation = ((await invite.json()) as { member: TeamMember & { inviteToken: string } }).member;
+
+    const accepted = await apiRequest(
+      app.url,
+      "/api/studio/team/accept",
+      { method: "POST", body: JSON.stringify({ token: invitation.inviteToken }) },
+      USER_UNVERIFIED.token,
+    );
+    expect(accepted.status).toBe(403);
+    expect(((await accepted.json()) as { error: { code: string } }).error.code).toBe(
+      "INVITATION_IDENTITY_MISMATCH",
+    );
+    expect(
+      app.supabase.studioRecords.some(
+        (record) => record.kind === "team_member" || record.kind === "workspace_member",
+      ),
+    ).toBe(false);
   });
 
   it("revives a member whose verified email changed through a fresh invitation", async () => {
