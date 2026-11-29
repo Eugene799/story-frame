@@ -1,0 +1,374 @@
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { PGlite } from "@electric-sql/pglite";
+import { describe, expect, it } from "vitest";
+import { listMigrations, MIGRATIONS_DIR } from "../scripts/migrations";
+
+const STUDIO_MIGRATION = "20261128190000_create_studio_records.sql";
+const LONG_FORM_MIGRATION = "20261128200000_add_long_form_studio_kind.sql";
+
+const USER_A = "11111111-1111-4111-8111-111111111111";
+const USER_B = "22222222-2222-4222-8222-222222222222";
+const PROJECT_A = "44444444-4444-4444-8444-444444444444";
+const PROJECT_B = "55555555-5555-4555-8555-555555555555";
+
+const DOCUMENT = {
+  schemaVersion: 1,
+  summary: "A project that predates the studio record table.",
+  scenes: [{ id: "scene-1", heading: "INT. ROOM - DAY", body: "An existing scene." }],
+};
+
+type Row = Record<string, unknown>;
+
+async function as<T extends Row>(
+  db: PGlite,
+  role: string,
+  sub: string | null,
+  sql: string,
+  params: unknown[] = [],
+): Promise<T[]> {
+  await db.exec(`set role ${role}`);
+  try {
+    await db.query("select set_config('request.jwt.claim.sub', $1, false)", [sub ?? ""]);
+    return (await db.query<T>(sql, params)).rows;
+  } finally {
+    await db.exec("reset role");
+  }
+}
+
+async function count(
+  db: PGlite,
+  table: string,
+  where: string,
+  params: unknown[] = [],
+): Promise<number> {
+  const rows = await as<{ n: number }>(
+    db,
+    "service_role",
+    null,
+    `select count(*)::int as n from public.${table} where ${where}`,
+    params,
+  );
+  return rows[0].n;
+}
+
+async function errorCode(action: () => Promise<unknown>): Promise<string> {
+  try {
+    await action();
+    return "NO_ERROR";
+  } catch (error) {
+    return String((error as { code?: string }).code ?? (error as Error).message);
+  }
+}
+
+async function tableExists(db: PGlite, name: string): Promise<boolean> {
+  const rows = await db.query<{ exists: boolean }>(
+    "select to_regclass($1::text) is not null as exists",
+    [name],
+  );
+  return rows.rows[0].exists;
+}
+
+describe("migration discovery", () => {
+  it("finds every SQL file instead of relying on a hand-maintained list", () => {
+    const directory = mkdtempSync(join(tmpdir(), "storyframe-migrations-"));
+    try {
+      writeFileSync(join(directory, "20260101000000_create_first.sql"), "select 1;");
+      expect(listMigrations(directory)).toEqual(["20260101000000_create_first.sql"]);
+
+      // A file added after the first scan must be discovered too.
+      writeFileSync(join(directory, "20260102000000_add_second.sql"), "select 2;");
+      expect(listMigrations(directory)).toEqual([
+        "20260101000000_create_first.sql",
+        "20260102000000_add_second.sql",
+      ]);
+    } finally {
+      rmSync(directory, { recursive: true, force: true });
+    }
+  });
+
+  it("rejects an empty directory, malformed names, and duplicate timestamps", () => {
+    const directory = mkdtempSync(join(tmpdir(), "storyframe-migrations-"));
+    try {
+      expect(() => listMigrations(directory)).toThrow(/No migrations found/);
+
+      writeFileSync(join(directory, "20260101000000_first.sql"), "select 1;");
+      writeFileSync(join(directory, "20260101000000_second.sql"), "select 2;");
+      expect(() => listMigrations(directory)).toThrow(/Duplicate migration timestamp/);
+
+      rmSync(join(directory, "20260101000000_second.sql"));
+      writeFileSync(join(directory, "not-a-migration.sql"), "select 3;");
+      expect(() => listMigrations(directory)).toThrow(/timestamp convention/);
+    } finally {
+      rmSync(directory, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("studio migration upgrade path", () => {
+  it(
+    "applies migrations 36 and 37 over rows seeded at migration 35",
+    async () => {
+      const migrations = listMigrations();
+      const studioAt = migrations.indexOf(STUDIO_MIGRATION);
+      // The boundary is part of the check: a skipped file must fail the test
+      // rather than silently moving this upgrade to a different schema.
+      expect(studioAt).toBe(35);
+      expect(migrations[studioAt + 1]).toBe(LONG_FORM_MIGRATION);
+      const upgradeMigrations = migrations.slice(studioAt);
+
+      const db = new PGlite();
+      try {
+        await db.exec(`
+          create role anon nologin;
+          create role authenticated nologin;
+          create role service_role nologin bypassrls;
+          create schema auth;
+          create table auth.users (id uuid primary key);
+          create function auth.uid() returns uuid language sql stable
+            as $$ select nullif(current_setting('request.jwt.claim.sub', true), '')::uuid $$;
+          grant usage on schema auth to anon, authenticated, service_role;
+          insert into auth.users (id) values ('${USER_A}'), ('${USER_B}');
+        `);
+
+        for (const name of migrations.slice(0, studioAt)) {
+          await db.exec(readFileSync(join(MIGRATIONS_DIR, name), "utf8"));
+        }
+        expect(await tableExists(db, "public.studio_records")).toBe(false);
+
+        // Representative rows that exist before the studio tables: a project
+        // with its trigger-written revision and scene, a profile, an AI usage
+        // row, a credit row, and all three billing tables.
+        await as(
+          db,
+          "service_role",
+          null,
+          `insert into public.projects (id, owner_id, project_type, title, schema_version, document)
+           values ($1, $2, 'story', 'Upgrade fixture', 1, $3::jsonb),
+                  ($4, $5, 'story', 'Other fixture', 1, $3::jsonb)`,
+          [PROJECT_A, USER_A, JSON.stringify(DOCUMENT), PROJECT_B, USER_B],
+        );
+        await as(
+          db,
+          "service_role",
+          null,
+          `insert into public.profiles (owner_id, display_name, workspace_name)
+           values ($1, 'Upgrade A', 'A workspace')`,
+          [USER_A],
+        );
+        await as(
+          db,
+          "service_role",
+          null,
+          `insert into public.scenes (project_id, owner_id, scene_key, position, heading)
+           values ($1, $2, 'scene-1', 0, 'INT. ROOM - DAY')`,
+          [PROJECT_A, USER_A],
+        );
+        await as(
+          db,
+          "service_role",
+          null,
+          `insert into public.ai_usage
+             (user_id, project_id, model_id, configured_model, latency_ms, status)
+           values ($1, $2, 'gemma', 'gemma4:31b', 0, 'success')`,
+          [USER_A, PROJECT_A],
+        );
+        await as(
+          db,
+          "service_role",
+          null,
+          `insert into public.account_credit_ledger
+             (owner_id, project_id, kind, status, unit, amount, reference, idempotency_key)
+           values ($1, $2, 'customer', 'settled', 'usd', 12.5, 'upgrade-credit', 'upgrade-credit-1')`,
+          [USER_A, PROJECT_A],
+        );
+        await as(
+          db,
+          "service_role",
+          null,
+          `insert into public.billing_subscriptions
+             (owner_id, plan_id, term, status, seats, current_period_start, current_period_end,
+              provider, provider_customer_id, provider_subscription_id)
+           values ($1, 'creator', 'month', 'active', 1, '2026-12-01T00:00:00Z', '2027-01-01T00:00:00Z',
+                   'fake', 'cus_upgrade', 'sub_upgrade')`,
+          [USER_A],
+        );
+        await as(
+          db,
+          "service_role",
+          null,
+          `insert into public.billing_checkout_sessions
+             (owner_id, plan_id, term, seats, amount_usd, status, provider,
+              provider_session_id, idempotency_key, expires_at)
+           values ($1, 'creator', 'month', 1, 12.00, 'pending', 'fake',
+                   'cs_upgrade', 'checkout-upgrade', '2026-12-01T00:15:00Z')`,
+          [USER_A],
+        );
+        await as(
+          db,
+          "service_role",
+          null,
+          `insert into public.billing_events (provider_event_id, event_type, payload)
+           values ('evt_upgrade', 'invoice.paid', '{"amount":12.00}'::jsonb)`,
+        );
+
+        // Migration 36: the record table exists, but its original allowlist
+        // does not yet include long-form plans.
+        const studioMigration = upgradeMigrations.shift()!;
+        await db.exec(readFileSync(join(MIGRATIONS_DIR, studioMigration), "utf8"));
+        expect(studioMigration).toBe(STUDIO_MIGRATION);
+        expect(await tableExists(db, "public.studio_records")).toBe(true);
+        expect(
+          await errorCode(() =>
+            as(
+              db,
+              "service_role",
+              null,
+              `insert into public.studio_records (owner_id, kind, record_key, data)
+               values ($1, 'long_form', $2, '{}'::jsonb)`,
+              [USER_A, `project-${PROJECT_A}`],
+            ),
+          ),
+        ).toBe("23514");
+
+        // Existing studio rows must survive migration 37's constraint swap.
+        await as(
+          db,
+          "service_role",
+          null,
+          `insert into public.studio_records (owner_id, kind, record_key, data)
+           values ($1, 'backup', $2, $3::jsonb),
+                  ($1, 'invitation', 'invite-upgrade', $4::jsonb),
+                  ($5, 'workspace_member', 'member-upgrade', $6::jsonb)`,
+          [
+            USER_A,
+            `${PROJECT_A}-backup`,
+            JSON.stringify({ projectId: PROJECT_A }),
+            JSON.stringify({ status: "invited" }),
+            USER_B,
+            JSON.stringify({ memberId: "member-upgrade" }),
+          ],
+        );
+
+        // Migration 37: long-form plans are allowed, seeded rows are intact,
+        // and the project-delete trigger cleans up only the matching plan.
+        await db.exec(readFileSync(join(MIGRATIONS_DIR, upgradeMigrations.shift()!), "utf8"));
+        expect(upgradeMigrations).toEqual([]);
+        expect(await count(db, "studio_records", "true")).toBe(3);
+
+        await as(
+          db,
+          "service_role",
+          null,
+          `insert into public.studio_records (owner_id, kind, record_key, data)
+           values ($1, 'long_form', $2, $3::jsonb),
+                  ($4, 'long_form', $5, $3::jsonb)`,
+          [
+            USER_A,
+            `project-${PROJECT_A}`,
+            JSON.stringify({ chapters: [{ title: "Opening" }] }),
+            USER_B,
+            `project-${PROJECT_B}`,
+          ],
+        );
+        expect(
+          await errorCode(() =>
+            as(
+              db,
+              "service_role",
+              null,
+              `insert into public.studio_records (owner_id, kind, record_key, data)
+               values ($1, 'unknown_kind', 'nope', '{}'::jsonb)`,
+              [USER_A],
+            ),
+          ),
+        ).toBe("23514");
+        expect(
+          await count(
+            db,
+            "studio_records",
+            "kind in ('backup', 'invitation', 'workspace_member')",
+          ),
+        ).toBe(3);
+        expect(
+          await errorCode(() =>
+            as(db, "authenticated", USER_A, "select count(*) from public.studio_records"),
+          ),
+        ).toBe("42501");
+        expect(
+          (
+            await as<{ allowed: boolean }>(
+              db,
+              "service_role",
+              null,
+              `select has_function_privilege(
+                 'authenticated', 'public.delete_project_long_form_plan()', 'execute'
+               ) as allowed`,
+            )
+          )[0].allowed,
+        ).toBe(false);
+
+        // The pre-existing revision trigger still works after the upgrade.
+        const bumped = await as<{ version: number }>(
+          db,
+          "service_role",
+          null,
+          `update public.projects set title = $2, version = version + 1
+           where id = $1 and owner_id = $3 and version = 1 returning version`,
+          [PROJECT_B, "Other fixture revised", USER_B],
+        );
+        expect(bumped[0]?.version).toBe(2);
+        expect(await count(db, "project_revisions", "project_id = $1", [PROJECT_B])).toBe(2);
+
+        const deleted = await as<{ id: string }>(
+          db,
+          "service_role",
+          null,
+          "delete from public.projects where id = $1 and owner_id = $2 returning id",
+          [PROJECT_A, USER_A],
+        );
+        expect(deleted).toHaveLength(1);
+        expect(
+          await count(
+            db,
+            "studio_records",
+            "kind = 'long_form' and record_key = $1",
+            [`project-${PROJECT_A}`],
+          ),
+        ).toBe(0);
+        expect(
+          await count(
+            db,
+            "studio_records",
+            "kind = 'long_form' and record_key = $1",
+            [`project-${PROJECT_B}`],
+          ),
+        ).toBe(1);
+        // The long-form trigger is deliberately narrower than the app-level
+        // legacy-backup cleanup, so a pre-existing backup row stays put.
+        expect(
+          await count(db, "studio_records", "kind = 'backup' and record_key = $1", [
+            `${PROJECT_A}-backup`,
+          ]),
+        ).toBe(1);
+        expect(await count(db, "scenes", "project_id = $1", [PROJECT_A])).toBe(0);
+        expect(await count(db, "project_revisions", "project_id = $1", [PROJECT_A])).toBe(0);
+        expect(
+          await as<{ project_id: string | null }>(
+            db,
+            "service_role",
+            null,
+            `select project_id from public.account_credit_ledger
+             where idempotency_key = 'upgrade-credit-1'`,
+          ),
+        ).toEqual([{ project_id: null }]);
+        expect(await count(db, "billing_subscriptions", "provider_subscription_id = 'sub_upgrade'")).toBe(1);
+        expect(await count(db, "profiles", "owner_id = $1", [USER_A])).toBe(1);
+      } finally {
+        await db.close();
+      }
+    },
+    120_000,
+  );
+});

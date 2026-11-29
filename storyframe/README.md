@@ -1,4 +1,4 @@
-# StoryFrame — Phase 12D/12E and Phase 13 local; Phase 14 slices 1–4 landed; Phase 18 fake long-form added
+# StoryFrame — Phase 12D/12E and Phase 13 local; Phase 14 slices 1–4 landed; Phase 18 real long-form added
 
 This repository state keeps the Phase 2 pieces — a **server-verified Supabase session boundary**, a **durable,
 idempotent usage ledger**, and the **project data model** with owner-scoped access — and the Phase 3 **private media
@@ -30,9 +30,12 @@ sit beside silence. Phase 12D/12E turn reviewed ranges into private MP4 exports 
 single or three-clip batches, and durable sweep/credit accounting. Phase 13 adds validated, allowlisted scoped edit
 plans with lock conflicts, provider/cost previews, a fingerprint recheck, and one-revision undo. Phase 14
 slice 4 adds a separate customer/promotional credit ledger and credit summary view, never folded into provider spend. Phase 18 adds a
-persisted, versioned fake long-form slice: a 3–5 minute chapter outline, explicit outline and chapter review, per-chapter local
-script/scene drafts that are idempotent once ready, continuity notes, a deterministic assembly manifest with no model or render call,
-backup/import of the plan, and project-delete cleanup. See
+persisted, versioned long-form slice: a 3–5 minute chapter outline and per-chapter scripts generated through the configured
+`script` planning route, explicit outline and chapter review, continuity notes, Deepgram narration, and a real render submitted
+through the existing video-export service so the normal sweep settles it and charges video usage. Every planning call is metered
+in `ai_usage`, narration in `narration_usage`, and the render in `video_usage`. Assembly remains a deterministic manifest over
+the reviewed chapters. `LONG_FORM_PROVIDER=fake` keeps the deterministic offline path for tests, and the plan is covered by
+backup/import and project-delete cleanup. See
 [the roadmap and merge gates](../ROADMAP.md) for the remaining phases.
 
 The account screens use real Supabase email/password sign-in, sign-up, and password recovery, and the signed-in
@@ -503,8 +506,11 @@ row claim keeps that pass off the row, so the export ends with one media row, on
 ## Applying the migrations
 
 `npm run verify:sql` proves the migration files against a real PostgreSQL engine before they touch a
-hosted project. They are written for a project whose `public` schema does not already contain
-these tables. Apply them in filename order:
+hosted project. It discovers every `.sql` file in `supabase/migrations` instead of a hand-maintained
+list, and rejects an empty directory, a malformed filename, or a duplicate timestamp. `tests/migrations.test.ts`
+also applies migrations through 35, seeds representative project, usage, credit, and billing rows, then
+applies 36 and 37 and checks that the new schema and the existing data both survive. They are written for
+a project whose `public` schema does not already contain these tables. Apply them in filename order:
 
 1. `20261124090000_create_ai_usage.sql`
 2. `20261124100000_add_ai_usage_idempotency.sql`
@@ -677,6 +683,7 @@ needs the Supabase dashboard; the service-role key cannot edit URL configuration
 | Name | Purpose |
 | --- | --- |
 | `OLLAMA_API_KEY` | Ollama Cloud bearer key. Read only in the Node process. |
+| `LONG_FORM_PROVIDER` | `real` (default) uses the configured `script` planning route plus Deepgram narration and JSON2Video render; `fake` keeps deterministic chapter content and performs no provider call, for tests and offline development. |
 | `OLLAMA_BASE_URL` | Must be `https://ollama.com`; other values are refused. |
 | `SUPABASE_URL` | Supabase project URL used for Auth and the ledger. |
 | `SUPABASE_PUBLISHABLE_KEY` | Publishable key sent as `apikey` to Auth. `SUPABASE_ANON_KEY` is accepted as a fallback. |
@@ -686,7 +693,10 @@ needs the Supabase dashboard; the service-role key cannot edit URL configuration
 | `AI_ROUTE_ANGLES`, `AI_ROUTE_SCRIPT`, `AI_ROUTE_STORYBOARD`, `AI_ROUTE_AD_CONCEPT`, `AI_ROUTE_TRANSCRIPT_ANALYSIS` | Planning route override, naming a family key from the allowlist (`gemma`, `deepseek`, `glm`, `gpt-oss`, `minimax`). The default for every route is `gemma`; a value that is unknown, disabled, or lacks the capability disables that route instead of falling back. |
 | `AI_TIMEOUT_MS`, `AI_MAX_PROMPT_CHARS`, `AI_MAX_BODY_BYTES`, `AI_MAX_OUTPUT_TOKENS`, `AI_MAX_REQUESTS_PER_MINUTE` | Optional bounds. `AI_MAX_BODY_BYTES` caps the JSON request body for `/api/ai/test` (default 4096; range 256–65536). |
 | `AI_ABANDON_AFTER_MS` | Age at which a pending reservation may be settled as abandoned instead of retried (default 90000, floored at the provider timeout plus three auth timeouts). Planning uses a wider floor of two provider timeouts plus three auth timeouts, covering its initial call and one repair. |
-| `APP_ORIGIN` | Optional additional origin restriction for API calls. |
+| `APP_ORIGIN` | Optional additional origin restriction for API calls. Required by `BILLING_PROVIDER=stripe` for checkout return URLs. |
+| `BILLING_PROVIDER` | Explicit billing adapter: `fake` or `stripe`; unset disables billing, and an unknown value fails startup. |
+| `BILLING_WEBHOOK_SECRET` | Local fake-provider webhook signing secret. Required only for `BILLING_PROVIDER=fake`. |
+| `STRIPE_SECRET_KEY`, `STRIPE_WEBHOOK_SECRET` | Server-only Stripe Checkout and webhook credentials. Required only for `BILLING_PROVIDER=stripe`; never sent to the browser. |
 | `HOST`, `PORT` | Server bind address and port. `HOST` defaults to `127.0.0.1`; `PORT` falls back to `8787` when unset. |
 | `R2_ENDPOINT` | R2 S3 endpoint (`https://<account-id>.r2.cloudflarestorage.com`). `CLOUDFLARE_S3_ENDPOINT_URL` is accepted as a fallback. |
 | `R2_BUCKET_NAME` | Private media bucket. `CLOUDFLARE_R2_BUCKET_NAME` is accepted as a fallback. |
@@ -1260,29 +1270,61 @@ credit history; a user delete removes it. Provider units are never converted to
 dollars without a verified rate. Payment-provider grants and spend-against-credit
 remain Phase 15 work and are not faked here. Migration 34 is **local/unapplied**.
 
-### Subscriptions and fake billing (Phase 15)
+### Subscriptions and billing (Phase 15)
 
 Plans are server-side configuration: Creator, Pro, and Studio carry the provisional
 prices and allowances listed in `server/billing-plans.ts`, and the whole catalog can
 be replaced with `BILLING_PLANS_JSON` (invalid configuration fails startup rather
-than guessing an entitlement). The local provider is explicitly named **fake**,
-never charges a card, and is enabled only by `BILLING_FAKE_PROVIDER=true` plus a
-random `BILLING_WEBHOOK_SECRET`. `GET /api/billing/plans` and
+than guessing an entitlement). `BILLING_PROVIDER` selects exactly one provider and
+fails closed: unset disables billing, an unknown value fails startup, and a selected
+provider with missing credentials fails startup. `fake` is local, never charges,
+and requires `BILLING_WEBHOOK_SECRET`; `stripe` uses Checkout Sessions and requires
+`STRIPE_SECRET_KEY`, `STRIPE_WEBHOOK_SECRET`, and `APP_ORIGIN`. There is no implicit
+fallback from `stripe` to the fake adapter. `GET /api/billing/plans` and
 `GET /api/billing/subscription` return the public plan/subscription projection;
 `POST /api/billing/checkout` requires an `Idempotency-Key` and returns the exact
-amount before work starts.
+amount before work starts. A second checkout is refused with
+`409 BILLING_SUBSCRIPTION_ACTIVE` while a subscription is still in effect. If one
+completes anyway, the stored provider subscription id is kept and the duplicate is
+canceled at the provider instead of replacing it.
 
-A test purchase is completed through the server-side fake provider path or a
-signed `checkout.session.completed` webhook; the browser's success response never
-grants entitlements. `billing_events.provider_event_id` is unique and the service
-checks the processed marker before applying an event, so provider retries are
-idempotent. `invoice.payment_failed` moves the subscription to `past_due` and
-render/export guards answer `402`; cancellation marks the period end without
-immediate revocation; `customer.subscription.deleted` ends the entitlement. Render
+The Stripe adapter creates a subscription-mode Checkout Session server-side with
+the exact amount, plan/owner metadata, and the checkout id as Stripe's idempotency
+key. A replayed checkout id resolves the existing hosted URL from Stripe instead of
+minting a second session. Stripe webhooks must carry `stripe-signature`; the
+adapter verifies the HMAC over the timestamp and exact raw body and rejects events
+outside a five-minute window. `checkout.session.completed` maps the session,
+subscription, and customer ids; `invoice.payment_failed` reads the subscription
+from either `invoice.subscription` or the 2025-03-31.basil
+`invoice.parent.subscription_details.subscription` location;
+`customer.subscription.updated` syncs the provider status, scheduled
+cancellation, and billing-period dates; `customer.subscription.deleted` maps the
+provider subscription id. The browser's success page never grants entitlements.
+
+When `BILLING_PROVIDER=fake`, a test purchase uses the server-side fake path
+with `x-storyframe-signature`. `billing_events.provider_event_id` is unique and the
+service checks the processed marker before applying an event, so provider retries
+are idempotent. `invoice.payment_failed` moves the subscription to `past_due` and
+render/export guards answer `402`; `customer.subscription.updated` moves the
+period start on renewal (resetting metered credits) and mirrors portal-side
+cancellation or recovery, while a late update never restores a subscription that
+`customer.subscription.deleted` already ended; cancellation of an active
+subscription marks the period end without immediate revocation, while a past-due
+subscription is canceled immediately so the account can start a fresh checkout. Render
 credits are counted from `video_usage` since the subscription period start and
 exports/batches are refused when the allowance would be crossed. There are no
-automatic overage charges. Migration 35 is **local/unapplied**; real provider
-approval, live prices, and the final included allowances are still pending.
+automatic overage charges. Long-form production is gated to Pro and Studio: a
+Creator subscription is refused at plan creation, chapter generation, and
+assembly with `403 BILLING_PLAN_UPGRADE_REQUIRED`, even when an annual Creator
+period still has render credits. Existing Creator plans stay readable, but no
+new long-form work can be added. The catalog remains editable through
+`BILLING_PLANS_JSON`. Tests inject local provider fetch stubs, so no live
+checkout or charge is made. `POST /api/billing/subscription/cancel` first calls Stripe — posting
+`cancel_at_period_end=true` for an active subscription, or `DELETE` for a past-due
+one — and updates local state only after Stripe confirms it; a refused call leaves
+the subscription unchanged and returns the provider error. Migration 35 is **local/unapplied**; live Stripe
+prices, live renewal verification, and the final included allowances are still
+pending.
 
 ### Fake Studio expansion (Phases 16, 18–21, D1–D5)
 
@@ -1292,13 +1334,18 @@ fake slices. All external adapters are local and named `fake`:
 - **16A backups:** `GET /api/studio/projects/:id/backup` exports a schema-1 bundle
   with the project document, every referenced scene/logo media file's bytes as
   base64 plus its content type, size, and SHA-256, and `mediaBytesIncluded` true
-  when all references were readable. Import validates the bundle checksum and
-  each media hash/size, restores the bytes as new ready media under the new
-  project, remaps scene asset ids and the product logo, and never overwrites an
-  existing project. New checksums cover the project and its long-form plan;
-  pre-Phase 18 backups have no `longForm` field and keep their original
-  project-only checksum, so earlier exports remain importable. The JSON envelope
-  is bounded at 32 MiB; the normal per-media limits still apply on restore.
+  when every reference fit. Import validates the bundle checksum and each media
+  hash/size, restores the bytes as new ready media under the new project, remaps
+  scene asset ids and the product logo, and never overwrites an existing project.
+  New checksums cover the project and its long-form plan; pre-Phase 18 backups
+  have no `longForm` field and keep their original project-only checksum, so
+  earlier exports remain importable. Export does not persist a second copy in
+  `studio_records`; media that is unreadable or would push the JSON envelope over
+  32 MiB is marked `included:false` with a warning, so the bundle stays
+  importable. Import restores the project without those assets and returns
+  warnings, and deleting a project also removes any legacy backup rows. The JSON
+  envelope is bounded at 32 MiB; the normal per-media limits still apply on
+  restore.
 - **16B teams/review:** expiring invitations, roles, revocation, project comments,
   and approvals bound to the exact document fingerprint. `POST /api/studio/team/accept`
   requires the signed-in user's verified email to match the invitation, rejects

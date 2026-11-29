@@ -1,10 +1,12 @@
-/** Phase 18 fake long-form production: chapter plans, scripts, and assembly. */
+/** Phase 18 long-form production: chapter plans, scripts, narration, and assembly. */
 
 export const LONG_FORM_CHAPTER_STATUSES = ["planned", "scripted"] as const;
 export type LongFormChapterStatus = (typeof LONG_FORM_CHAPTER_STATUSES)[number];
 
 export const LONG_FORM_PLAN_STATUSES = ["draft", "approved", "assembled"] as const;
 export type LongFormPlanStatus = (typeof LONG_FORM_PLAN_STATUSES)[number];
+
+export type LongFormRenderStatus = "pending" | "running" | "ready" | "failed";
 
 /** One scene draft inside a chapter. No media ids are invented here. */
 export interface LongFormSceneDraft {
@@ -28,6 +30,26 @@ export interface LongFormChapter {
   generatedAt: string | null;
 }
 
+/** Real audio produced from the reviewed chapter scripts. */
+export interface LongFormNarration {
+  mediaId: string;
+  contentType: string;
+  durationSeconds: number;
+  characters: number;
+  costUsd: number;
+  voiceModel: string;
+  rateVersion: string;
+}
+
+/** The durable render row the long-form assembly submitted. */
+export interface LongFormRender {
+  exportId: string;
+  status: LongFormRenderStatus;
+  mediaId: string | null;
+  failureCode: string | null;
+  failureMessage: string | null;
+}
+
 export interface LongFormPlan {
   id: string;
   projectId: string;
@@ -47,7 +69,10 @@ export interface LongFormPlan {
   updatedAt: string;
   assembledAt: string | null;
   manifestHash: string | null;
-  demo: true;
+  /** True for the deterministic provider used by tests. */
+  demo: boolean;
+  narration: LongFormNarration | null;
+  render: LongFormRender | null;
 }
 
 export interface LongFormPlanResponse {
@@ -63,4 +88,9 @@ export interface LongFormPlanInput {
 
 export interface LongFormPlanVersionInput {
   planVersion: number;
+}
+
+export interface LongFormAssembleInput extends LongFormPlanVersionInput {
+  /** Optional Deepgram voice for the real narration path. */
+  voiceModel?: string;
 }

@@ -21,7 +21,8 @@ export const DEFAULT_BILLING_PLANS: readonly BillingPlan[] = [
   {
     id: "creator",
     name: "Creator",
-    description: "One-maker plan for short stories, explainers, and reviewed clips.",
+    description:
+      "One-maker plan for short-form stories, explainers, and reviewed clips. Long-form needs Pro or Studio.",
     prices: { month: 29, year: 290 },
     allowances: {
       seats: 1,
@@ -29,6 +30,8 @@ export const DEFAULT_BILLING_PLANS: readonly BillingPlan[] = [
       brandKits: 1,
       aiTokensPerMonth: 250_000,
       sourceMinutesPerMonth: 60,
+      // Long-form assembly is plan-gated to Pro/Studio, so this allowance is
+      // never expected to cover the 180-second minimum.
       renderCreditsPerMonth: 120,
       concurrency: 1,
       batchSize: 3,
@@ -38,7 +41,8 @@ export const DEFAULT_BILLING_PLANS: readonly BillingPlan[] = [
   {
     id: "pro",
     name: "Pro",
-    description: "For a small team producing product ads and a regular publishing cadence.",
+    description:
+      "For a small team producing product ads, a regular publishing cadence, and long-form video.",
     prices: { month: 79, year: 790 },
     allowances: {
       seats: 3,
@@ -55,7 +59,8 @@ export const DEFAULT_BILLING_PLANS: readonly BillingPlan[] = [
   {
     id: "studio",
     name: "Studio",
-    description: "Shared production capacity for an agency or a larger content team.",
+    description:
+      "Shared production capacity for an agency or a larger content team, including long-form video.",
     prices: { month: 199, year: 1990 },
     allowances: {
       seats: 10,
@@ -179,6 +184,15 @@ export function loadBillingPlans(env: NodeJS.ProcessEnv = process.env): BillingP
 
 export function findBillingPlan(plans: readonly BillingPlan[], id: string): BillingPlan | null {
   return plans.find((plan) => plan.id === id) ?? null;
+}
+
+/**
+ * Render credits included in one paid period. A yearly subscription pays for
+ * twelve monthly allowances up front, so metering it against a single month's
+ * credits would exhaust the plan's capacity after the first month.
+ */
+export function renderCreditsPerPeriod(plan: BillingPlan, term: BillingTerm): number {
+  return plan.allowances.renderCreditsPerMonth * (term === "year" ? 12 : 1);
 }
 
 export function termIsValid(term: string): term is BillingTerm {

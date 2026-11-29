@@ -45,9 +45,25 @@ import {
   type BillingService,
 } from "./billing";
 import { loadBillingPlans } from "./billing-plans";
-import { createFakeBillingProvider } from "./fake-billing";
+import { resolveBillingProvider } from "./billing-selection";
 import type { BillingStateResponse } from "../shared/billing-contract";
+import { BACKUP_BUNDLE_MAX_BYTES } from "../shared/studio-contract";
 import { createStudioService, type BackupMediaAdapter, type StudioService } from "./studio";
+import {
+  assertLongFormReady,
+  createFakeLongFormProduction,
+  type LongFormProduction,
+} from "./longform";
+import {
+  createRealLongFormProduction,
+  type LongFormNarrationRequest,
+  type LongFormRenderRequest,
+} from "./longform-real";
+import type {
+  LongFormNarration,
+  LongFormRender,
+  LongFormSceneDraft,
+} from "../shared/longform-contract";
 import {
   createProjectAccessStore,
   ownerProjectAccess,
@@ -106,6 +122,7 @@ import { AD_CONCEPT_LIMITS, type ProductAdVariantExport } from "../shared/ad-con
 import { VIDEO_CREDITS_PER_SECOND, type VideoUsageSummary } from "../shared/video-contract";
 import { ApiError } from "./api-error";
 import type { MediaKind, MediaRecord } from "../shared/media-contract";
+import type { ProjectDocumentV2, ProjectRecord } from "../shared/project-contract";
 import type { ProductRecord } from "../shared/product-contract";
 import { buildProjectExport } from "../shared/project-export";
 import type {
@@ -238,6 +255,7 @@ import {
   NARRATION_VOICES,
   buildNarrationScript,
   createSupabaseNarrationStore,
+  narrationFingerprint,
   findNarrationVoice,
   measureAudioDuration,
   parseAudioAttachInput,
@@ -251,6 +269,7 @@ import {
   createSupabaseVideoExportStore,
   createVideoExportService,
   type VideoExportService,
+  type VideoExportStore,
 } from "./video-exports";
 import { createLipsyncService, createSupabaseLipsyncStore, type LipsyncService } from "./lipsync";
 import { loadEverypixelSettings } from "./everypixel";
@@ -332,7 +351,7 @@ const USAGE_PAGE_SIZE = 20;
 const PLANNING_BODY_BYTES = 8 * 1024;
 // Backups carry base64 media bytes in the JSON bundle. The per-media and
 // per-object limits still apply on restore; this only bounds the envelope.
-const STUDIO_BACKUP_BODY_BYTES = 32 * 1024 * 1024;
+// Export uses the same bound and excludes media that would exceed it.
 const IDEMPOTENCY_KEY_PATTERN = /^[A-Za-z0-9._:-]{8,128}$/;
 /** Passed to an advance that holds no stored claim, so it has no deadline to hit. */
 const NO_ROW_DEADLINE = new AbortController().signal;
@@ -353,6 +372,8 @@ export interface ServerOptions {
   sttFetchImpl?: typeof fetch;
   now?: () => number;
   logger?: { error(message: string): void };
+  /** Test seam for the backup envelope; defaults to the shared limit. */
+  backupBundleMaxBytes?: number;
   /** DNS resolver for stock import checks; tests inject a deterministic one. */
   hostLookup?: HostLookup;
 }
@@ -801,8 +822,13 @@ export function createStoryframeServer(options: ServerOptions = {}): Server {
 
   const billingPlans = loadBillingPlans(options.env ?? process.env);
   const billingEnv = options.env ?? process.env;
-  const billingFakeProvider = billingEnv.BILLING_FAKE_PROVIDER?.trim() === "true";
-  const billingWebhookSecret = billingEnv.BILLING_WEBHOOK_SECRET?.trim() || null;
+  // Explicit selection fails closed: unset disables billing, and an unknown
+  // value or a selected provider missing its credentials fails startup.
+  const billingProvider = resolveBillingProvider(billingEnv, {
+    timeoutMs: config.providerTimeoutMs,
+    fetchImpl,
+    now,
+  });
   const billingStore =
     config.supabaseUrl && config.supabaseServiceRoleKey
       ? createSupabaseBillingStore({
@@ -812,15 +838,12 @@ export function createStoryframeServer(options: ServerOptions = {}): Server {
         })
       : null;
   const billing: BillingService | null =
-    billingStore && billingFakeProvider && billingWebhookSecret
+    billingStore && billingProvider
       ? createBillingService({
           store: billingStore,
           plans: billingPlans,
-          provider: createFakeBillingProvider({
-            webhookSecret: billingWebhookSecret,
-            checkoutBaseUrl: billingEnv.APP_ORIGIN?.trim() || "http://localhost:8787",
-          }),
-          webhookSecret: billingWebhookSecret,
+          provider: billingProvider.provider,
+          webhookSecret: billingProvider.webhookSecret,
           now,
           logger: log,
         })
@@ -942,7 +965,7 @@ export function createStoryframeServer(options: ServerOptions = {}): Server {
 
   const studioBackupMedia: BackupMediaAdapter | undefined = mediaStore && mediaObjects
     ? {
-        read: async (ownerId, projectId, mediaId) => {
+        read: async (ownerId, projectId, mediaId, maxBytes) => {
           const stored = await mediaStore.get(ownerId, projectId, mediaId);
           if (!stored || stored.media.status !== "ready") return null;
           const bytes = await mediaObjects.get(stored.objectKey);
@@ -952,7 +975,8 @@ export function createStoryframeServer(options: ServerOptions = {}): Server {
             contentType: stored.media.contentType,
             byteSize: bytes.length,
             sha256: createHash("sha256").update(bytes).digest("hex"),
-            dataBase64: bytes.toString("base64"),
+            // Never base64-encode an object the envelope cannot carry.
+            dataBase64: maxBytes !== undefined && bytes.length > maxBytes ? null : bytes.toString("base64"),
           };
         },
         write: async (ownerId, projectId, media) => {
@@ -997,17 +1021,6 @@ export function createStoryframeServer(options: ServerOptions = {}): Server {
         },
       }
     : undefined;
-  const studio: StudioService | null =
-    studioStore && projectStore && projectAccess
-      ? createStudioService({
-          store: studioStore,
-          projects: projectAccess,
-          ownerProjects: projectStore,
-          providers: createFakeStudioProviders(),
-          backupMedia: studioBackupMedia,
-          now,
-        })
-      : null;
   const clipExports: ClipExportService | null =
     clipExportStore && mediaStore && projectAccess && mediaObjects
       ? createClipExportService({
@@ -1083,6 +1096,443 @@ export function createStoryframeServer(options: ServerOptions = {}): Server {
           logger: log,
           r2Usage: r2UsageStore ?? undefined,
           claimRow: rowClaimer("video-row", "VIDEO_ROW"),
+        })
+      : null;
+
+  // Phase 18 long-form production. Narration is metered by the same
+  // narration_usage ledger as short-form; the render is submitted through a
+  // second VideoExportService bound to the real export store so the existing
+  // sweep settles it and charges video_usage exactly once.
+  function longFormNarrationChunks(text: string): string[] {
+    const max = 1900;
+    const normalized = text.trim();
+    if (normalized.length <= max) return normalized ? [normalized] : [];
+    const chunks: string[] = [];
+    let current = "";
+    const flush = () => {
+      if (current.trim()) chunks.push(current.trim());
+      current = "";
+    };
+    for (const raw of normalized.split(/(?<=[.!?])\s+|\n{2,}/)) {
+      let part = raw;
+      while (part.length > max) {
+        if (current) flush();
+        chunks.push(part.slice(0, max));
+        part = part.slice(max);
+      }
+      if (!part) continue;
+      const next = current ? `${current} ${part}` : part;
+      if (next.length > max) {
+        flush();
+        current = part;
+      } else {
+        current = next;
+      }
+    }
+    flush();
+    return chunks;
+  }
+
+  async function produceLongFormNarration(
+    request: LongFormNarrationRequest,
+  ): Promise<LongFormNarration> {
+    if (!narrationSettings.apiKey) {
+      throw new HttpError(
+        503,
+        "LONG_FORM_NARRATION_UNAVAILABLE",
+        "DEEPGRAM_API_KEY is not configured on the server, so long-form narration was not synthesized.",
+      );
+    }
+    const voice = findNarrationVoice(request.voiceModel);
+    if (!voice) {
+      throw new HttpError(400, "INVALID_VOICE", "voiceModel must be one of the listed Deepgram Aura-2 voices.");
+    }
+    const chunks = longFormNarrationChunks(request.text);
+    if (chunks.length === 0) {
+      throw new HttpError(422, "LONG_FORM_EMPTY_SCRIPT", "The reviewed chapters have no narration to synthesize.");
+    }
+    // Reserve the whole piece before the first provider call. Reserving per
+    // chunk can spend most of the budget and then refuse the tail, discarding
+    // audio the account has already paid for.
+    const characters = chunks.reduce((sum, chunk) => sum + Array.from(chunk).length, 0);
+    const release = acquireNarrationSlot(request.ownerId);
+    let usageId: string | null = null;
+    let settled = false;
+    const buffers: Buffer[] = [];
+    let contentType = "audio/mpeg";
+    let costUsd = 0;
+    let rateVersion = DEEPGRAM_RATE_VERSION;
+    try {
+      usageId = await beginNarrationUsage(
+        request.ownerId,
+        request.projectId,
+        "generation",
+        characters,
+      );
+      for (const chunk of chunks) {
+        const speech = await synthesizeSpeech({
+          settings: narrationSettings,
+          voiceModel: voice.model,
+          text: chunk,
+          timeoutMs: config.providerTimeoutMs,
+          maxBytes: 16 * 1024 * 1024,
+          fetchImpl,
+        });
+        buffers.push(speech.bytes);
+        contentType = speech.contentType;
+        costUsd += speech.costUsd;
+        rateVersion = speech.rateVersion;
+      }
+      await settleNarrationUsage(request.ownerId, usageId, "succeeded");
+      settled = true;
+
+      const bytes = Buffer.concat(buffers);
+      const durationSeconds = await measureAudioDuration(bytes, contentType);
+      if (durationSeconds === null) {
+        throw new HttpError(
+          422,
+          "LONG_FORM_NARRATION_UNMEASURABLE",
+          "The narration audio could not be measured, so it was not saved.",
+        );
+      }
+      const media = await persistGeneratedAudio(request.ownerId, request.projectId, bytes, contentType);
+      await requireMediaStore().addReference(request.ownerId, request.projectId, media.id, {
+        refKind: "other",
+        refId: request.planId,
+      });
+      return {
+        mediaId: media.id,
+        contentType,
+        durationSeconds,
+        characters,
+        costUsd: Number(costUsd.toFixed(6)),
+        voiceModel: voice.model,
+        rateVersion,
+      };
+    } catch (error) {
+      // The provider may already have billed some chunks; a failed attempt
+      // still counts against the rolling narration budget.
+      if (usageId && !settled) await settleNarrationUsage(request.ownerId, usageId, "failed");
+      throw error;
+    } finally {
+      release();
+    }
+  }
+
+  function longFormRenderDocument(
+    project: ProjectRecord,
+    chapters: LongFormRenderRequest["chapters"],
+    totalDurationSeconds: number,
+  ): ProjectDocumentV2 {
+    const scenes = chapters.flatMap((chapter) =>
+      chapter.scenes.map((scene, index) => {
+        const id = `${chapter.id}-scene-${index + 1}`;
+        return {
+          id,
+          heading: `${chapter.title}: ${scene.heading}`.slice(0, 200),
+          body: scene.narration,
+          visualDirection: scene.visualDirection,
+          assetIds: [],
+          onScreenText: scene.onScreenText,
+          durationSeconds: scene.durationSeconds,
+          approved: true,
+          approvedFingerprint: createHash("sha256").update(`${id}\n${scene.narration}`).digest("hex"),
+          locks: {
+            narration: false,
+            visualDirection: false,
+            onScreenText: false,
+            duration: false,
+          },
+        };
+      }),
+    );
+    return {
+      ...project.document,
+      summary: "",
+      scenes,
+      brief: { ...project.document.brief, targetDurationSeconds: totalDurationSeconds },
+    };
+  }
+
+  /**
+   * The render service reads one project and one narration track through the
+   * normal export path, without writing either. Both are bound to the request
+   * so concurrent long-form jobs cannot see each other's document or audio.
+   */
+  function longFormRenderService(
+    store: VideoExportStore,
+    project: ProjectRecord,
+    track: NarrationTrack,
+  ): VideoExportService {
+    if (!mediaStore || !mediaObjects) {
+      throw new HttpError(
+        503,
+        "LONG_FORM_RENDER_UNAVAILABLE",
+        "The media store is not configured, so the long-form render was not submitted.",
+      );
+    }
+
+    const unavailable = async (): Promise<never> => {
+      throw new HttpError(
+        503,
+        "LONG_FORM_RENDER_UNAVAILABLE",
+        "This long-form render adapter only reads the synthetic project it is given.",
+      );
+    };
+    const projects: ProjectStore = {
+      list: unavailable,
+      get: async (_ownerId, projectId) => {
+        if (projectId !== project.id) {
+          throw new HttpError(404, "PROJECT_NOT_FOUND", PROJECT_NOT_FOUND_MESSAGE);
+        }
+        return project;
+      },
+      create: unavailable,
+      update: unavailable,
+      listRevisions: unavailable,
+      getRevision: unavailable,
+      remove: unavailable,
+    };
+    const narration: NarrationStore = {
+      active: async () => ({ narration: track, music: null }),
+      create: unavailable,
+      updateActive: async () => null,
+      removeActive: async () => null,
+    };
+
+    return createVideoExportService({
+      store,
+      media: mediaStore,
+      narration,
+      projects,
+      objects: mediaObjects,
+      settings: loadJson2VideoSettings(options.env ?? process.env),
+      limits: config.video,
+      mediaLimits: config.media,
+      fetchImpl,
+      now,
+      logger: log,
+      r2Usage: r2UsageStore ?? undefined,
+      claimRow: rowClaimer("long-form-video-row", "LONG_FORM_VIDEO_ROW"),
+    });
+  }
+
+  async function submitLongFormRender(request: LongFormRenderRequest): Promise<{ exportId: string }> {
+    const project = await requireProjects().get(request.ownerId, request.projectId);
+    if (project.version !== request.projectVersion) {
+      throw new HttpError(
+        409,
+        "PROJECT_VERSION_CONFLICT",
+        "The project changed while the long-form plan was being assembled. Refresh and retry.",
+      );
+    }
+    const document = longFormRenderDocument(
+      project,
+      request.chapters,
+      request.totalDurationSeconds,
+    );
+    const stamp = new Date(now()).toISOString();
+    const voice = findNarrationVoice(request.narration.voiceModel);
+    const syntheticProject: ProjectRecord = {
+      id: project.id,
+      projectType: project.projectType,
+      title: `${project.title} (long-form)`,
+      schemaVersion: 2,
+      version: project.version,
+      createdAt: project.createdAt,
+      updatedAt: stamp,
+      document,
+    };
+    const track: NarrationTrack = {
+      id: `long-form-${request.planId}`,
+      kind: "narration",
+      source: "deepgram",
+      status: "active",
+      mediaId: request.narration.mediaId,
+      voiceModel: request.narration.voiceModel,
+      voiceName: voice?.name ?? null,
+      scriptFingerprint: narrationFingerprint(document),
+      scriptCharacters: Array.from(
+        request.chapters.flatMap((chapter) => chapter.scenes.map((scene) => scene.narration.trim())).join("\n\n"),
+      ).length,
+      durationSeconds: request.narration.durationSeconds,
+      volume: 1,
+      muted: false,
+      costUsd: request.narration.costUsd,
+      costRateVersion: request.narration.rateVersion,
+      createdAt: stamp,
+    };
+    const store = videoExportStore;
+    if (!store) {
+      throw new HttpError(
+        503,
+        "LONG_FORM_RENDER_UNAVAILABLE",
+        "The video export store is not configured, so the long-form render was not submitted.",
+      );
+    }
+    // One paid render per plan content. The key changes when a plan is rebuilt
+    // with different chapters or narration, but stays stable when the submit
+    // succeeded and only the checkpoint did not, so a retry replays instead of
+    // paying for a second render. A failed export stays retryable under a
+    // fresh key.
+    const planKey = `long-form-${request.planId}-${createHash("sha256")
+      .update(
+        JSON.stringify({
+          projectVersion: request.projectVersion,
+          chapters: request.chapters,
+          narrationMediaId: request.narration.mediaId,
+        }),
+      )
+      .digest("hex")
+      .slice(0, 40)}`;
+    const previous = await store.findByIdempotencyKey(request.ownerId, planKey);
+    const idempotencyKey = previous?.status === "failed" ? `${planKey}-${randomUUID()}` : planKey;
+    const result = await longFormRenderService(store, syntheticProject, track).submit(
+      request.ownerId,
+      request.projectId,
+      { projectRevision: request.projectVersion },
+      idempotencyKey,
+      { allowLive: true },
+    );
+    return { exportId: result.record.id };
+  }
+
+  async function longFormRenderStatus(
+    ownerId: string,
+    projectId: string,
+    exportId: string,
+  ): Promise<LongFormRender | null> {
+    if (!videoExportStore) {
+      throw new HttpError(503, "LONG_FORM_RENDER_UNAVAILABLE", "The video export store is not configured.");
+    }
+    let record;
+    try {
+      record = await videoExportStore.get(ownerId, projectId, exportId);
+    } catch (error) {
+      if (error instanceof HttpError && error.status === 404) return null;
+      throw error;
+    }
+    const status: LongFormRender["status"] =
+      record.status === "ready"
+        ? "ready"
+        : record.status === "failed"
+          ? "failed"
+          : record.providerStatus === "running"
+            ? "running"
+            : "pending";
+    return {
+      exportId,
+      status,
+      mediaId: record.mediaId,
+      failureCode: record.failureCode,
+      failureMessage: record.failureMessage,
+    };
+  }
+
+  const unavailableLongForm: LongFormProduction = {
+    async plan() {
+      throw new HttpError(
+        503,
+        "LONG_FORM_USAGE_UNAVAILABLE",
+        "The usage ledger is not configured, so the long-form provider was not called.",
+      );
+    },
+    async chapter() {
+      throw new HttpError(
+        503,
+        "LONG_FORM_USAGE_UNAVAILABLE",
+        "The usage ledger is not configured, so the long-form provider was not called.",
+      );
+    },
+    async assemble() {
+      throw new HttpError(
+        503,
+        "LONG_FORM_USAGE_UNAVAILABLE",
+        "The usage ledger is not configured, so long-form assembly was not started.",
+      );
+    },
+    async renderStatus() {
+      return null;
+    },
+  };
+
+  const longFormProduction: LongFormProduction =
+    config.longForm.provider === "fake"
+      ? createFakeLongFormProduction(now)
+      : ledger
+        ? createRealLongFormProduction({
+            planning: {
+              routes: config.planning.routes,
+              apiKey: config.apiKey,
+              timeoutMs: config.providerTimeoutMs,
+              fetchImpl,
+              ledger,
+              recordModelOutcome,
+            },
+            narrate: produceLongFormNarration,
+            submitRender: submitLongFormRender,
+            renderStatus: longFormRenderStatus,
+            now,
+            logger: log,
+          })
+        : unavailableLongForm;
+
+  // The whole assembly is owner-exclusive: narration and the render submit
+  // both spend, and two concurrent assemblies could each pass the allowance
+  // check before either render is recorded.
+  const longFormAssemblyInFlight = new Set<string>();
+
+  // A long-form assembly is a render. Check readiness first, then the owner's
+  // allowance before the first paid narration call rather than after the work
+  // is already produced.
+  const longFormProductionWithAllowance: LongFormProduction = {
+    ...longFormProduction,
+    assemble: async (ownerId, project, data, planId, voiceModel, checkpoint) => {
+      // Readiness is a pure check: an unready plan must report that error even
+      // when the owner is busy or out of credits.
+      assertLongFormReady(data);
+      if (longFormAssemblyInFlight.has(ownerId)) {
+        throw new HttpError(
+          409,
+          "LONG_FORM_ASSEMBLY_IN_FLIGHT",
+          "Another long-form assembly is already running for this account. Wait for it to finish and retry.",
+        );
+      }
+      longFormAssemblyInFlight.add(ownerId);
+      try {
+        // A retry that already checkpointed its render has nothing new to
+        // spend; re-checking would block completion of work already paid for.
+        if (!data.renderExportId) {
+          // Long-form production is a Pro/Studio entitlement. Check it before
+          // the credit allowance so a Creator with annual credits is refused
+          // by plan, not by quota.
+          await billing?.assertLongFormAllowed(ownerId);
+          await billing?.assertRenderAllowance(
+            ownerId,
+            Math.ceil(data.totalDurationSeconds * VIDEO_CREDITS_PER_SECOND),
+          );
+        }
+        return await longFormProduction.assemble(ownerId, project, data, planId, voiceModel, checkpoint);
+      } finally {
+        longFormAssemblyInFlight.delete(ownerId);
+      }
+    },
+  };
+
+  const studio: StudioService | null =
+    studioStore && projectStore && projectAccess
+      ? createStudioService({
+          store: studioStore,
+          projects: projectAccess,
+          ownerProjects: projectStore,
+          providers: createFakeStudioProviders(),
+          longFormProduction: longFormProductionWithAllowance,
+          assertLongFormAllowed: async (ownerId) => {
+            await billing?.assertLongFormAllowed(ownerId);
+          },
+          backupMedia: studioBackupMedia,
+          backupMaxBytes: options.backupBundleMaxBytes,
+          now,
         })
       : null;
 
@@ -1609,7 +2059,7 @@ export function createStoryframeServer(options: ServerOptions = {}): Server {
       throw new HttpError(
         503,
         "BILLING_DISABLED",
-        "Billing is not configured. Set BILLING_FAKE_PROVIDER=true and BILLING_WEBHOOK_SECRET for the local fake provider.",
+        "Billing is not configured. Set BILLING_PROVIDER=stripe (with STRIPE_SECRET_KEY and STRIPE_WEBHOOK_SECRET) or BILLING_PROVIDER=fake (with BILLING_WEBHOOK_SECRET).",
       );
     }
     return billing;
@@ -2687,10 +3137,11 @@ export function createStoryframeServer(options: ServerOptions = {}): Server {
     }
 
     if (segments[0] === "backups" && segments[1] === "import" && method === "POST") {
-      sendJson(response, 201, {
-        ok: true,
-        project: await service.importBackup(user.id, await readJsonBody(request, STUDIO_BACKUP_BODY_BYTES)),
-      });
+      const result = await service.importBackup(
+        user.id,
+        await readJsonBody(request, BACKUP_BUNDLE_MAX_BYTES),
+      );
+      sendJson(response, 201, { ok: true, project: result.project, warnings: result.warnings });
       return;
     }
 
@@ -2962,6 +3413,9 @@ export function createStoryframeServer(options: ServerOptions = {}): Server {
     const method = request.method ?? "GET";
 
     if (path.startsWith("/api/billing/fake-checkout/")) {
+      if (service.providerName !== "fake") {
+        throw new HttpError(404, "NOT_FOUND", "Unknown billing endpoint.");
+      }
       const suffix = path.slice("/api/billing/fake-checkout/".length);
       const checkoutId = suffix.replace(/\/complete$/, "");
       if (!/^[0-9a-f-]{36}$/i.test(checkoutId)) {
@@ -2998,7 +3452,7 @@ export function createStoryframeServer(options: ServerOptions = {}): Server {
         throw new HttpError(405, "METHOD_NOT_ALLOWED", "Use POST for billing webhooks.");
       }
       const rawBody = await readRawBody(request, PROJECT_LIMITS.bodyBytes);
-      const signature = request.headers["x-storyframe-signature"];
+      const signature = request.headers[service.webhookSignatureHeader];
       const result = await service.handleWebhook(
         rawBody,
         typeof signature === "string" ? signature : null,
@@ -4468,6 +4922,18 @@ export function createStoryframeServer(options: ServerOptions = {}): Server {
           if (plan) await studioStore.remove(ownerId, "long_form", plan.id);
         } catch {
           log.error("[studio] LONG_FORM_PROJECT_CLEANUP_FAILED");
+        }
+        try {
+          // Exports used to write a full copy of the bundle here. Remove any
+          // legacy rows so a deleted project's media does not stay in Studio.
+          const backups = await studioStore.list(ownerId, "backup");
+          for (const backup of backups) {
+            if (backup.recordKey.startsWith(`${projectId}-`) || backup.data.projectId === projectId) {
+              await studioStore.remove(ownerId, "backup", backup.id);
+            }
+          }
+        } catch {
+          log.error("[studio] LEGACY_BACKUP_PROJECT_CLEANUP_FAILED");
         }
       }
       if (objectKeys.length > 0 && !mediaObjects) {

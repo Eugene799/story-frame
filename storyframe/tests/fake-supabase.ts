@@ -149,6 +149,8 @@ export interface FakeTableWriteFailure {
   table: string;
   method: "POST" | "PATCH" | "DELETE";
   count?: number;
+  /** Skip this many matching writes before failing, for a later-step failure. */
+  skip?: number;
   /** Narrow a delete/update to one record kind, e.g. workspace_member. */
   kind?: string;
 }
@@ -618,8 +620,12 @@ export async function startFakeSupabase(
   }
 
   let failWritesRemaining = options.failWrites ?? 0;
-  let failTableWrite: (FakeTableWriteFailure & { remaining: number }) | null = options.failTableWrite
-    ? { ...options.failTableWrite, remaining: options.failTableWrite.count ?? 1 }
+  let failTableWrite: (FakeTableWriteFailure & { remaining: number; skip: number }) | null = options.failTableWrite
+    ? {
+        ...options.failTableWrite,
+        remaining: options.failTableWrite.count ?? 1,
+        skip: options.failTableWrite.skip ?? 0,
+      }
     : null;
 
   /** Mirrors the projects_record_revision trigger: one revision per accepted write. */
@@ -1599,9 +1605,13 @@ export async function startFakeSupabase(
               url.searchParams.get("kind") === `eq.${failTableWrite.kind}`) &&
             failTableWrite.remaining > 0
           ) {
-            failTableWrite.remaining -= 1;
-            sendJson(response, 500, { message: "simulated table write failure" });
-            return;
+            if (failTableWrite.skip > 0) {
+              failTableWrite.skip -= 1;
+            } else {
+              failTableWrite.remaining -= 1;
+              sendJson(response, 500, { message: "simulated table write failure" });
+              return;
+            }
           }
 
           if (table === "stock_search_cache" && options.failure === "stockCache") {
@@ -1988,6 +1998,14 @@ export async function startFakeSupabase(
                 const right = String(b.id);
                 return left < right ? -1 : left > right ? 1 : 0;
               });
+            } else if (order === "created_at.asc,id.asc") {
+              rows = rows.slice().sort((a, b) => {
+                const byCreated = String(a.created_at).localeCompare(String(b.created_at));
+                if (byCreated !== 0) return byCreated;
+                const left = String(a.id);
+                const right = String(b.id);
+                return left < right ? -1 : left > right ? 1 : 0;
+              });
             }
             const rawLimit = Number(url.searchParams.get("limit") ?? "100");
             const limit = Number.isFinite(rawLimit) ? Math.max(0, Math.min(200, Math.floor(rawLimit))) : 100;
@@ -2057,7 +2075,7 @@ export async function startFakeSupabase(
     jobLeases,
     jobLeaseClaims,
     failNextTableWrite: (failure) => {
-      failTableWrite = { ...failure, remaining: failure.count ?? 1 };
+      failTableWrite = { ...failure, remaining: failure.count ?? 1, skip: failure.skip ?? 0 };
     },
     close: () =>
       new Promise<void>((resolve, reject) => {

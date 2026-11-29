@@ -154,4 +154,46 @@ describe("BillingPanel fake checkout", () => {
     expect(await screen.findByText("Pro", { selector: "strong" })).toBeTruthy();
     expect(screen.getByText(/Test purchase confirmed/)).toBeTruthy();
   });
+
+  it("lets a past-due account cancel the failed subscription instead of hiding the only way forward", async () => {
+    apiMocks.getBillingState.mockResolvedValue(
+      state({
+        fakeProvider: false,
+        subscription: {
+          planId: "pro",
+          planName: "Pro",
+          term: "month",
+          status: "past_due",
+          seats: 1,
+          currentPeriodStart: NOW,
+          currentPeriodEnd: "2026-12-28T12:00:00.000Z",
+          cancelAtPeriodEnd: true,
+          provider: "stripe",
+        },
+      }),
+    );
+    apiMocks.cancelBillingSubscription.mockResolvedValue({
+      ok: true,
+      subscription: {
+        planId: "pro",
+        planName: "Pro",
+        term: "month",
+        status: "canceled",
+        seats: 1,
+        currentPeriodStart: NOW,
+        currentPeriodEnd: NOW,
+        cancelAtPeriodEnd: false,
+        provider: "stripe",
+      },
+    });
+
+    render(<BillingPanel getAccessToken={async () => "token"} />);
+
+    expect(await screen.findByText("Payment failed")).toBeTruthy();
+    fireEvent.click(await screen.findByRole("button", { name: "Cancel subscription" }));
+    await waitFor(() => expect(apiMocks.cancelBillingSubscription).toHaveBeenCalledWith("token"));
+    expect(
+      await screen.findByText("Subscription canceled. You can start a new checkout now."),
+    ).toBeTruthy();
+  });
 });

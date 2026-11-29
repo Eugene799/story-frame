@@ -295,13 +295,21 @@ export async function exportProjectBackup(accessToken: string, projectId: string
   ).bundle;
 }
 
-export async function importProjectBackup(accessToken: string, bundle: BackupBundle): Promise<ProjectRecord> {
-  return (
-    await authorizedJson<{ ok: true; project: ProjectRecord }>("/api/studio/backups/import", accessToken, {
-      method: "POST",
-      body: bundle,
-    })
-  ).project;
+export interface ImportedProjectBackup {
+  project: ProjectRecord;
+  warnings: string[];
+}
+
+export async function importProjectBackup(
+  accessToken: string,
+  bundle: BackupBundle,
+): Promise<ImportedProjectBackup> {
+  const response = await authorizedJson<{ ok: true; project: ProjectRecord; warnings?: string[] }>(
+    "/api/studio/backups/import",
+    accessToken,
+    { method: "POST", body: bundle },
+  );
+  return { project: response.project, warnings: response.warnings ?? [] };
 }
 
 export async function listBrandRecipes(accessToken: string): Promise<BrandRecipe[]> {

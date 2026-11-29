@@ -88,6 +88,12 @@ export interface BrandRecipe {
   createdAt: string;
 }
 
+/**
+ * Maximum JSON envelope accepted by import. Exports stay below this bound by
+ * excluding media they cannot carry instead of producing an unimportable file.
+ */
+export const BACKUP_BUNDLE_MAX_BYTES = 32 * 1024 * 1024;
+
 export interface BackupMediaReference {
   id: string;
   source: "scene-asset" | "product-logo";
@@ -95,7 +101,7 @@ export interface BackupMediaReference {
   contentType: string;
   byteSize: number;
   sha256: string;
-  /** Base64 bytes; present only when the object was readable. */
+  /** Null when the object was unreadable or too large for the bundle budget. */
   dataBase64: string | null;
   included: boolean;
 }
@@ -109,6 +115,8 @@ export interface BackupLongFormPlan {
   totalDurationSeconds: number;
   assembledAt: string | null;
   manifestHash: string | null;
+  /** Absent in backups created before the real provider slice. */
+  demo?: boolean;
 }
 
 export interface BackupBundle {

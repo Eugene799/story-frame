@@ -11,8 +11,9 @@ import type {
   BillingTerm,
 } from "../shared/billing-contract";
 import { ApiError } from "./api-error";
-import { findBillingPlan } from "./billing-plans";
-import { signFakeWebhook, type BillingProvider, type BillingWebhookEvent } from "./fake-billing";
+import type { BillingProvider, BillingWebhookEvent } from "./billing-provider";
+import { findBillingPlan, renderCreditsPerPeriod } from "./billing-plans";
+import { signFakeWebhook } from "./fake-billing";
 
 interface BillingSubscriptionRow {
   ownerId: string;
@@ -87,6 +88,8 @@ export function parseBillingCheckoutRequest(input: unknown): BillingCheckoutRequ
 }
 
 export interface BillingService {
+  readonly providerName: string;
+  readonly webhookSignatureHeader: string;
   plans(): BillingPlan[];
   state(ownerId: string): Promise<BillingStateResponse>;
   createCheckout(
@@ -97,6 +100,7 @@ export interface BillingService {
   handleWebhook(rawBody: string, signature: string | null): Promise<{ processed: boolean; duplicate: boolean }>;
   completeFakeCheckout(ownerId: string, checkoutId: string): Promise<BillingStateResponse>;
   cancel(ownerId: string): Promise<BillingSubscription>;
+  assertLongFormAllowed(ownerId: string): Promise<void>;
   assertRenderAllowance(ownerId: string, requestedCredits: number): Promise<void>;
   assertBatchSize(ownerId: string, requestedItems: number): Promise<void>;
 }
@@ -464,24 +468,36 @@ export function createSupabaseBillingStore(input: {
     },
 
     async renderCreditsSince(ownerId, sinceIso) {
-      const found = rows(
-        await request(
-          table("video_usage", {
-            select: "credits_counted",
-            owner_id: `eq.${ownerId}`,
-            created_at: `gte.${sinceIso}`,
-            limit: "2000",
-          }),
-          { headers: readHeaders },
-          "the render usage read",
-        ),
-      );
+      // Supabase caps a single PostgREST response at its configured max rows,
+      // so a fixed limit silently stops counting once an account exceeds it.
+      // Page through the whole period until an empty page. Advancing by the
+      // rows actually returned keeps every row counted even when the server's
+      // row cap is lower than the requested page size.
+      const pageSize = 200;
       let total = 0;
-      for (const row of found) {
-        const value = Number(row.credits_counted ?? 0);
-        if (Number.isFinite(value)) total += value;
+      let offset = 0;
+      for (;;) {
+        const found = rows(
+          await request(
+            table("video_usage", {
+              select: "credits_counted",
+              owner_id: `eq.${ownerId}`,
+              created_at: `gte.${sinceIso}`,
+              order: "created_at.asc,id.asc",
+              limit: String(pageSize),
+              offset: String(offset),
+            }),
+            { headers: readHeaders },
+            "the render usage read",
+          ),
+        );
+        if (found.length === 0) return total;
+        for (const row of found) {
+          const value = Number(row.credits_counted ?? 0);
+          if (Number.isFinite(value)) total += value;
+        }
+        offset += found.length;
       }
-      return total;
     },
   };
 }
@@ -529,6 +545,21 @@ function stringData(event: BillingWebhookEvent, key: string): string {
   return value;
 }
 
+function optionalStringData(event: BillingWebhookEvent, key: string): string | null {
+  const value = event.data[key];
+  return typeof value === "string" && value.length > 0 ? value : null;
+}
+
+function optionalBooleanData(event: BillingWebhookEvent, key: string): boolean | null {
+  const value = event.data[key];
+  return typeof value === "boolean" ? value : null;
+}
+
+function billingStatusData(event: BillingWebhookEvent): BillingStatus | null {
+  const value = event.data.subscriptionStatus;
+  return value === "active" || value === "past_due" || value === "canceled" ? value : null;
+}
+
 export function createBillingService(input: {
   store: BillingStore;
   plans: BillingPlan[];
@@ -561,7 +592,7 @@ export function createBillingService(input: {
         periodStart: row.currentPeriodStart,
         periodEnd: row.currentPeriodEnd,
         renderCreditsUsed: used,
-        renderCreditsLimit: plan.allowances.renderCreditsPerMonth,
+        renderCreditsLimit: renderCreditsPerPeriod(plan, row.term),
       },
       fakeProvider: input.provider.name === "fake",
     };
@@ -577,7 +608,11 @@ export function createBillingService(input: {
       const plan = planFor(replay.planId);
       return {
         ok: true,
-        checkout: publicCheckout(replay, plan, input.provider.checkoutUrl(replay.id)),
+        checkout: publicCheckout(
+          replay,
+          plan,
+          await input.provider.checkoutUrl({ id: replay.id, providerSessionId: replay.providerSessionId }),
+        ),
         replayed: true,
       };
     }
@@ -589,13 +624,31 @@ export function createBillingService(input: {
         `${plan.name} includes between 1 and ${plan.allowances.seats} seats.`,
       );
     }
+    // One live subscription per account: a second checkout would create a
+    // second provider subscription, and its completion would replace the
+    // stored provider id. The first subscription would then keep billing with
+    // no way to cancel it from this app.
+    const current = await input.store.getSubscription(ownerId);
+    if (current && current.status !== "canceled") {
+      throw new ApiError(
+        409,
+        "BILLING_SUBSCRIPTION_ACTIVE",
+        "This account already has a subscription in effect. Cancel it before starting a new checkout.",
+      );
+    }
     const at = now();
     const expiresAt = new Date(at + 30 * 60 * 1000).toISOString();
     const id = randomUUID();
     const provider = await input.provider.createCheckout({
       checkoutId: id,
+      ownerId,
+      planId: plan.id,
+      planName: plan.name,
+      term: request.term,
+      seats: request.seats,
       amountUsd: plan.prices[request.term],
       expiresAt,
+      idempotencyKey,
     });
     const row: BillingCheckoutRow = {
       id,
@@ -646,26 +699,56 @@ export function createBillingService(input: {
         log.error("[billing] BILLING_CHECKOUT_NOT_PENDING");
       } else {
         const plan = planFor(checkout.planId);
-        await input.store.completeCheckout(checkout.ownerId, checkout.id, new Date(at).toISOString());
-        const start = at;
-        const end = nextPeriod(start, checkout.term);
+        const providerCustomerId = optionalStringData(event, "providerCustomerId");
+        const providerSubscriptionId = optionalStringData(event, "providerSubscriptionId");
+        const fake = input.provider.name === "fake";
+        if (!fake && !providerSubscriptionId) {
+          throw new ApiError(
+            400,
+            "INVALID_BILLING_EVENT",
+            "The payment provider did not include the subscription id for this checkout.",
+          );
+        }
         const existing = await input.store.getSubscription(checkout.ownerId);
-        await input.store.upsertSubscription({
-          ownerId: checkout.ownerId,
-          planId: plan.id,
-          term: checkout.term,
-          status: "active",
-          seats: checkout.seats,
-          currentPeriodStart: new Date(start).toISOString(),
-          currentPeriodEnd: new Date(end).toISOString(),
-          cancelAtPeriodEnd: false,
-          provider: checkout.provider,
-          providerCustomerId: existing?.providerCustomerId ?? `fake_customer_${checkout.ownerId}`,
-          providerSubscriptionId:
-            existing?.providerSubscriptionId ?? `fake_sub_${checkout.ownerId}_${checkout.id}`,
-          createdAt: existing?.createdAt ?? new Date(at).toISOString(),
-          updatedAt: new Date(at).toISOString(),
-        });
+        // A second checkout can complete for an account with a live
+        // subscription (for example two checkout tabs opened before the first
+        // completed). Replacing the stored provider id would orphan the first
+        // subscription, so keep it and stop the duplicate from renewing. Cancel
+        // before completing the checkout so a provider failure retries safely.
+        const duplicateProviderSubscriptionId =
+          existing !== null &&
+          existing.status !== "canceled" &&
+          existing.providerSubscriptionId !== null &&
+          providerSubscriptionId !== null &&
+          existing.providerSubscriptionId !== providerSubscriptionId
+            ? providerSubscriptionId
+            : null;
+        if (duplicateProviderSubscriptionId) {
+          log.error(`[billing] BILLING_DUPLICATE_SUBSCRIPTION checkout=${checkout.id}`);
+          await input.provider.cancelSubscription(duplicateProviderSubscriptionId);
+        }
+        await input.store.completeCheckout(checkout.ownerId, checkout.id, new Date(at).toISOString());
+        if (!duplicateProviderSubscriptionId) {
+          const start = at;
+          const end = nextPeriod(start, checkout.term);
+          await input.store.upsertSubscription({
+            ownerId: checkout.ownerId,
+            planId: plan.id,
+            term: checkout.term,
+            status: "active",
+            seats: checkout.seats,
+            currentPeriodStart: new Date(start).toISOString(),
+            currentPeriodEnd: new Date(end).toISOString(),
+            cancelAtPeriodEnd: false,
+            provider: checkout.provider,
+            providerCustomerId:
+              providerCustomerId ?? existing?.providerCustomerId ?? (fake ? `fake_customer_${checkout.ownerId}` : null),
+            providerSubscriptionId:
+              providerSubscriptionId ?? (fake ? `fake_sub_${checkout.ownerId}_${checkout.id}` : null),
+            createdAt: existing?.createdAt ?? new Date(at).toISOString(),
+            updatedAt: new Date(at).toISOString(),
+          });
+        }
       }
     } else if (event.type === "invoice.payment_failed") {
       const providerSubscriptionId = stringData(event, "providerSubscriptionId");
@@ -674,6 +757,29 @@ export function createBillingService(input: {
         throw new ApiError(404, "BILLING_SUBSCRIPTION_NOT_FOUND", "The billing provider named an unknown subscription.");
       }
       await input.store.upsertSubscription({ ...existing, status: "past_due", updatedAt: new Date(at).toISOString() });
+    } else if (event.type === "customer.subscription.updated") {
+      const providerSubscriptionId = stringData(event, "providerSubscriptionId");
+      const existing = await input.store.findSubscriptionByProviderId(providerSubscriptionId);
+      if (!existing) {
+        throw new ApiError(404, "BILLING_SUBSCRIPTION_NOT_FOUND", "The billing provider named an unknown subscription.");
+      }
+      // `customer.subscription.deleted` is final, so a late update for the same
+      // subscription must not restore an entitlement that already ended. Every
+      // other update syncs the provider's status, scheduled cancellation, and
+      // billing period (renewals move the period start, which resets metering).
+      if (existing.status !== "canceled") {
+        await input.store.upsertSubscription({
+          ...existing,
+          status: billingStatusData(event) ?? existing.status,
+          cancelAtPeriodEnd:
+            optionalBooleanData(event, "cancelAtPeriodEnd") ?? existing.cancelAtPeriodEnd,
+          currentPeriodStart:
+            optionalStringData(event, "currentPeriodStart") ?? existing.currentPeriodStart,
+          currentPeriodEnd:
+            optionalStringData(event, "currentPeriodEnd") ?? existing.currentPeriodEnd,
+          updatedAt: new Date(at).toISOString(),
+        });
+      }
     } else if (event.type === "customer.subscription.deleted") {
       const providerSubscriptionId = stringData(event, "providerSubscriptionId");
       const existing = await input.store.findSubscriptionByProviderId(providerSubscriptionId);
@@ -718,7 +824,36 @@ export function createBillingService(input: {
     if (existing.status === "canceled") {
       return publicSubscription(existing, planFor(existing.planId));
     }
-    const updated = { ...existing, cancelAtPeriodEnd: true, updatedAt: new Date(now()).toISOString() };
+    if (existing.provider !== input.provider.name) {
+      throw new ApiError(
+        409,
+        "BILLING_PROVIDER_MISMATCH",
+        "This subscription belongs to a different payment provider and cannot be canceled here.",
+      );
+    }
+    if (!existing.providerSubscriptionId) {
+      throw new ApiError(
+        409,
+        "BILLING_SUBSCRIPTION_NOT_LINKED",
+        "This subscription has no payment-provider id, so it cannot be canceled automatically.",
+      );
+    }
+    // A past-due subscription is not renewing and the checkout guard refuses to
+    // replace it, so scheduling a period-end cancellation would leave the
+    // account blocked until a period it cannot pay for. End it now instead.
+    const immediate = existing.status === "past_due";
+    // Stop the real renewal first. If the provider refuses, local state must
+    // still say active so the account never looks canceled when it is not.
+    const provider = await input.provider.cancelSubscription(existing.providerSubscriptionId, {
+      immediate,
+    });
+    const updated: BillingSubscriptionRow = {
+      ...existing,
+      status: immediate ? "canceled" : existing.status,
+      cancelAtPeriodEnd: !immediate,
+      currentPeriodEnd: provider.currentPeriodEnd ?? existing.currentPeriodEnd,
+      updatedAt: new Date(now()).toISOString(),
+    };
     await input.store.upsertSubscription(updated);
     return publicSubscription(updated, planFor(updated.planId));
   }
@@ -736,16 +871,29 @@ export function createBillingService(input: {
     return { row, plan };
   }
 
+  async function assertLongFormAllowed(ownerId: string): Promise<void> {
+    const active = await activeSubscription(ownerId);
+    if (!active) return; // No subscription keeps the existing open behavior.
+    if (active.row.planId === "creator") {
+      throw new ApiError(
+        403,
+        "BILLING_PLAN_UPGRADE_REQUIRED",
+        "Long-form production requires the Pro or Studio plan. Upgrade this Creator account to assemble long-form video.",
+      );
+    }
+  }
+
   async function assertRenderAllowance(ownerId: string, requestedCredits: number): Promise<void> {
     const active = await activeSubscription(ownerId);
     if (!active) return; // No subscription keeps the legacy per-route guards.
     if (!Number.isFinite(requestedCredits) || requestedCredits <= 0) return;
+    const limit = renderCreditsPerPeriod(active.plan, active.row.term);
     const used = await input.store.renderCreditsSince(ownerId, active.row.currentPeriodStart);
-    if (used + requestedCredits > active.plan.allowances.renderCreditsPerMonth) {
+    if (used + requestedCredits > limit) {
       throw new ApiError(
         429,
         "BILLING_RENDER_QUOTA_EXCEEDED",
-        `This ${active.plan.name} plan has ${Math.max(0, active.plan.allowances.renderCreditsPerMonth - used)} render credits left this period; this work needs ${requestedCredits}.`,
+        `This ${active.plan.name} plan has ${Math.max(0, limit - used)} render credits left this period; this work needs ${requestedCredits}.`,
       );
     }
   }
@@ -763,16 +911,19 @@ export function createBillingService(input: {
   }
 
   return {
+    providerName: input.provider.name,
+    webhookSignatureHeader: input.provider.webhookSignatureHeader,
     plans: () => input.plans,
     state,
     createCheckout,
     handleWebhook,
     completeFakeCheckout,
     cancel,
+    assertLongFormAllowed,
     assertRenderAllowance,
     assertBatchSize,
   };
 }
 
-export type { BillingProvider, BillingWebhookEvent };
+export type { BillingProvider, BillingWebhookEvent } from "./billing-provider";
 export { signFakeWebhook } from "./fake-billing";

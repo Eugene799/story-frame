@@ -45,6 +45,19 @@ export interface StudioStore {
     data: Record<string, unknown>,
     version: number,
   ): Promise<StudioRow>;
+  /**
+   * Persists an internal checkpoint (for example a paid long-form artifact)
+   * without advancing the optimistic version the caller is holding. The
+   * checkpoint is still conditional on the supplied version, so a concurrent
+   * user edit wins instead of being overwritten.
+   */
+  patch(
+    ownerId: string,
+    kind: StudioKind,
+    id: string,
+    data: Record<string, unknown>,
+    version: number,
+  ): Promise<StudioRow>;
   remove(ownerId: string, kind: StudioKind, id: string): Promise<void>;
 }
 
@@ -248,6 +261,31 @@ export function createSupabaseStudioStore(input: {
       );
       if (!updated[0]) {
         throw new ApiError(409, "STUDIO_RECORD_STALE", "The studio record changed before this update.");
+      }
+      return updated[0];
+    },
+
+    async patch(ownerId, kind, id, data, version) {
+      const updated = rows(
+        await request(
+          table({
+            owner_id: `eq.${ownerId}`,
+            kind: `eq.${kind}`,
+            id: `eq.${id}`,
+            version: `eq.${version}`,
+          }),
+          {
+            method: "PATCH",
+            headers: writeHeaders,
+            // Deliberately no version column: this is an internal checkpoint,
+            // not a user edit. The final update consumes the version.
+            body: JSON.stringify({ data, updated_at: new Date().toISOString() }),
+          },
+          "the studio checkpoint",
+        ),
+      );
+      if (!updated[0]) {
+        throw new ApiError(409, "STUDIO_RECORD_STALE", "The studio record changed before this checkpoint.");
       }
       return updated[0];
     },

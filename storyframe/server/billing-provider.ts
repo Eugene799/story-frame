@@ -1,0 +1,63 @@
+import type { BillingPlanId, BillingTerm } from "../shared/billing-contract";
+
+/**
+ * The payment-provider seam. Implementations are selected explicitly at
+ * startup; the billing service and entitlement checks never import a concrete
+ * provider. Provider payloads are normalized into `BillingWebhookEvent` here so
+ * Stripe, the local fake, or a future provider cannot change subscription
+ * semantics.
+ */
+
+export interface BillingProviderSession {
+  providerSessionId: string;
+  checkoutUrl: string;
+  expiresAt: string;
+}
+
+export interface BillingCheckoutInput {
+  checkoutId: string;
+  ownerId: string;
+  planId: BillingPlanId;
+  planName: string;
+  term: BillingTerm;
+  seats: number;
+  amountUsd: number;
+  expiresAt: string;
+  idempotencyKey: string;
+}
+
+export interface BillingProviderCheckoutRef {
+  id: string;
+  providerSessionId: string;
+}
+
+export interface BillingSubscriptionCancelResult {
+  /** The provider's authoritative period end, when it returns one. */
+  currentPeriodEnd: string | null;
+}
+
+export interface BillingWebhookEvent {
+  id: string;
+  type: string;
+  createdAt: string;
+  data: Record<string, unknown>;
+}
+
+export interface BillingProvider {
+  readonly name: string;
+  readonly webhookSignatureHeader: string;
+  createCheckout(input: BillingCheckoutInput): Promise<BillingProviderSession>;
+  /** Resolves the hosted checkout URL for a replay, including a provider read. */
+  checkoutUrl(checkout: BillingProviderCheckoutRef): Promise<string>;
+  /**
+   * Stops the provider subscription: at the end of the paid period by default,
+   * or immediately when `immediate` is set. Resolves only after the provider
+   * confirms it; the caller records local cancellation after this succeeds so
+   * the UI never claims a cancellation that did not happen.
+   */
+  cancelSubscription(
+    providerSubscriptionId: string,
+    options?: { immediate?: boolean },
+  ): Promise<BillingSubscriptionCancelResult>;
+  verifyWebhook(rawBody: string, signature: string | null): BillingWebhookEvent;
+}

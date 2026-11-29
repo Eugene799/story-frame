@@ -76,6 +76,22 @@ export interface BuiltScript extends NarrationScriptState {
 }
 
 /** The exact text and fingerprint a generation request would use. */
+/**
+ * The stable narration identity of a scene set. Long-form scripts are chunked
+ * across multiple Deepgram requests, so this fingerprint intentionally has no
+ * single-request character cap; `buildNarrationScript` applies the cap for the
+ * short-form generate route.
+ */
+export function narrationFingerprint(document: ProjectDocumentV2): string {
+  return createHash("sha256")
+    .update(
+      document.scenes
+        .map((scene) => `${scene.id}\n${scene.body}\n${scene.approvedFingerprint ?? ""}`)
+        .join("\n---\n"),
+    )
+    .digest("hex");
+}
+
 export function buildNarrationScript(document: ProjectDocumentV2): BuiltScript {
   const scenes = document.scenes;
   if (scenes.length === 0) {
@@ -106,13 +122,7 @@ export function buildNarrationScript(document: ProjectDocumentV2): BuiltScript {
     );
   }
 
-  const fingerprint = createHash("sha256")
-    .update(
-      scenes
-        .map((scene) => `${scene.id}\n${scene.body}\n${scene.approvedFingerprint ?? ""}`)
-        .join("\n---\n"),
-    )
-    .digest("hex");
+  const fingerprint = narrationFingerprint(document);
   const targetSeconds = Number(
     scenes.reduce((total, scene) => total + (Number.isFinite(scene.durationSeconds) ? scene.durationSeconds : 0), 0).toFixed(3),
   );

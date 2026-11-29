@@ -1,6 +1,7 @@
 import { createHash, createHmac, randomBytes, randomUUID } from "node:crypto";
 import { ApiError } from "./api-error";
 import { defaultBriefFor, emptyDocument } from "../shared/project-defaults";
+import { BACKUP_BUNDLE_MAX_BYTES } from "../shared/studio-contract";
 import type {
   AnalyticsObservation,
   ApiKeyCreated,
@@ -27,18 +28,19 @@ import type {
 import type { ProjectDocumentV2, ProjectRecord, ProjectType } from "../shared/project-contract";
 import type {
   LongFormChapter,
+  LongFormNarration,
   LongFormPlan,
   LongFormPlanStatus,
+  LongFormRender,
   LongFormSceneDraft,
 } from "../shared/longform-contract";
 import {
-  assembleLongFormPlan,
-  buildLongFormPlan,
-  generateLongFormChapter,
+  parseLongFormAssembleInput,
   parseLongFormPlanInput,
   reviewLongFormChapter,
   parseLongFormVersionInput,
   type LongFormPlanData,
+  type LongFormProduction,
 } from "./longform";
 import type { StudioKind, StudioRow, StudioStore } from "./studio-store";
 import type { ProjectAccessContext, ProjectAccessResolver } from "./project-access";
@@ -100,6 +102,10 @@ function fingerprint(value: unknown): string {
 /** Binds the restorable project state to one checksum for new exports. */
 function backupChecksum(project: unknown, longForm: unknown): string {
   return fingerprint({ project, longForm: longForm ?? null });
+}
+
+function formatBackupLimit(bytes: number): string {
+  return bytes >= 1024 * 1024 ? `${Math.round(bytes / (1024 * 1024))} MiB` : `${Math.round(bytes / 1024)} KiB`;
 }
 
 function canonical(value: unknown): string {
@@ -198,12 +204,14 @@ export interface BackupMediaAdapter {
     ownerId: string,
     projectId: string,
     mediaId: string,
+    maxBytes?: number,
   ): Promise<{
     kind: "image" | "video" | "audio";
     contentType: string;
     byteSize: number;
     sha256: string;
-    dataBase64: string;
+    /** Null when the object is larger than maxBytes; it is never encoded. */
+    dataBase64: string | null;
   } | null>;
   write(
     ownerId: string,
@@ -216,6 +224,11 @@ export interface BackupMediaAdapter {
       dataBase64: string;
     },
   ): Promise<string>;
+}
+
+export interface BackupImportResult {
+  project: ProjectRecord;
+  warnings: string[];
 }
 
 export type InvitationActor = {
@@ -237,7 +250,7 @@ export interface StudioService {
   createBrand(ownerId: string, input: unknown): Promise<BrandRecipe>;
   deleteBrand(ownerId: string, id: string): Promise<void>;
   exportBackup(access: ProjectAccessContext, projectId: string): Promise<BackupBundle>;
-  importBackup(ownerId: string, input: unknown): Promise<ProjectRecord>;
+  importBackup(ownerId: string, input: unknown): Promise<BackupImportResult>;
   team(ownerId: string): Promise<TeamMember[]>;
   invite(ownerId: string, input: unknown): Promise<TeamMember & { inviteToken: string }>;
   acceptInvitation(
@@ -317,10 +330,16 @@ export function createStudioService(input: {
     get(ownerId: string, projectId: string): Promise<ProjectRecord>;
   };
   providers: StudioProviders;
+  longFormProduction: LongFormProduction;
+  /** Plan-tier gate for creating or generating long-form content. */
+  assertLongFormAllowed?: (ownerId: string) => Promise<void>;
   backupMedia?: BackupMediaAdapter;
+  /** Bounds the whole JSON envelope; import refuses anything larger. */
+  backupMaxBytes?: number;
   now?: () => number;
 }): StudioService {
   const now = input.now ?? (() => Date.now());
+  const backupMaxBytes = input.backupMaxBytes ?? BACKUP_BUNDLE_MAX_BYTES;
   const stamp = (): string => new Date(now()).toISOString();
 
   async function list(ownerId: string, kind: StudioKind): Promise<StudioRow[]> {
@@ -686,9 +705,14 @@ export function createStudioService(input: {
     const uniqueReferences = [...new Map(references.map((item) => [item.id, item])).values()];
     const media: BackupBundle["media"] = [];
     const warnings: string[] = [];
+    const readable = new Map<string, string>();
+    // Leave room for base64 expansion and JSON punctuation. The adapter returns
+    // metadata without bytes above this cap, so a large video is never encoded
+    // only to be discarded by the envelope check below.
+    const maxMediaBytes = Math.max(1, Math.floor((backupMaxBytes * 3) / 4) - 8 * 1024);
     for (const reference of uniqueReferences) {
       const bytes = input.backupMedia
-        ? await input.backupMedia.read(access.ownerId, projectId, reference.id).catch(() => null)
+        ? await input.backupMedia.read(access.ownerId, projectId, reference.id, maxMediaBytes).catch(() => null)
         : null;
       if (!bytes) {
         media.push({
@@ -705,10 +729,18 @@ export function createStudioService(input: {
       }
       media.push({
         ...reference,
-        ...bytes,
-        dataBase64: bytes.dataBase64,
-        included: true,
+        kind: bytes.kind,
+        contentType: bytes.contentType,
+        byteSize: bytes.byteSize,
+        sha256: bytes.sha256,
+        dataBase64: null,
+        included: false,
       });
+      if (bytes.dataBase64 === null) {
+        warnings.push(`Media ${reference.id} is too large for the backup bundle limit; its bytes are not included.`);
+      } else {
+        readable.set(reference.id, bytes.dataBase64);
+      }
     }
     const projectPart = {
       title: project.title,
@@ -716,29 +748,81 @@ export function createStudioService(input: {
       schemaVersion: project.schemaVersion,
       document: project.document as unknown as Record<string, unknown>,
     };
-    const bundle: BackupBundle = {
+    const metadataBundle: BackupBundle = {
       schemaVersion: 1,
       exportedAt: stamp(),
       checksum: backupChecksum(projectPart, longForm),
       appVersion: "storyframe-fake-1",
       project: projectPart,
       media,
-      mediaBytesIncluded: media.every((entry) => entry.included),
+      mediaBytesIncluded: false,
       longForm,
-      warnings: [
-        ...warnings,
-        ...(longForm?.status === "assembled"
-          ? [
-              "The long-form plan is included, but its fake assembly manifest is cleared on import because it belongs to the source project.",
-            ]
-          : []),
-        "Import creates a new project; it never overwrites an existing one.",
-      ],
+      warnings: [...warnings],
     };
-    await input.store.create(access.ownerId, "backup", `${projectId}-${Date.now()}`, {
-      ...bundle,
-      projectId,
-    });
+    const baselineBytes = Buffer.byteLength(JSON.stringify(metadataBundle));
+    if (baselineBytes > backupMaxBytes) {
+      throw new ApiError(
+        413,
+        "BACKUP_TOO_LARGE",
+        `This project's metadata exceeds the ${formatBackupLimit(backupMaxBytes)} backup bundle limit.`,
+      );
+    }
+    let includedBytes = 0;
+    for (const entry of media) {
+      const dataBase64 = readable.get(entry.id);
+      if (dataBase64 === undefined) continue;
+      // The margin covers warning text and punctuation added below; the final
+      // serialized check is authoritative.
+      if (baselineBytes + includedBytes + dataBase64.length + 512 <= backupMaxBytes) {
+        entry.dataBase64 = dataBase64;
+        entry.included = true;
+        includedBytes += dataBase64.length;
+      } else {
+        warnings.push(`Media ${entry.id} is too large for the backup bundle limit; its bytes are not included.`);
+      }
+    }
+    let bundle: BackupBundle;
+    for (;;) {
+      const excluded = media.filter((entry) => !entry.included).length;
+      bundle = {
+        schemaVersion: 1,
+        exportedAt: metadataBundle.exportedAt,
+        checksum: metadataBundle.checksum,
+        appVersion: metadataBundle.appVersion,
+        project: projectPart,
+        media,
+        mediaBytesIncluded: excluded === 0,
+        longForm,
+        warnings: [
+          ...warnings,
+          ...(longForm?.status === "assembled"
+            ? [
+                "The long-form plan is included, but its fake assembly manifest is cleared on import because it belongs to the source project.",
+              ]
+            : []),
+          ...(excluded > 0
+            ? [
+                `This backup excludes ${excluded} media file${excluded === 1 ? "" : "s"}; importing it restores the project without those assets.`,
+              ]
+            : []),
+          "Import creates a new project; it never overwrites an existing one.",
+        ],
+      };
+      if (Buffer.byteLength(JSON.stringify(bundle)) <= backupMaxBytes) break;
+      const largest = media
+        .filter((entry) => entry.included)
+        .sort((a, b) => (b.dataBase64?.length ?? 0) - (a.dataBase64?.length ?? 0))[0];
+      if (!largest) {
+        throw new ApiError(
+          413,
+          "BACKUP_TOO_LARGE",
+          `This backup exceeds the ${formatBackupLimit(backupMaxBytes)} backup bundle limit.`,
+        );
+      }
+      largest.included = false;
+      largest.dataBase64 = null;
+      warnings.push(`Media ${largest.id} is too large for the backup bundle limit; its bytes are not included.`);
+    }
     return bundle;
   }
 
@@ -752,6 +836,7 @@ export function createStudioService(input: {
       totalDurationSeconds: plan.totalDurationSeconds,
       assembledAt: plan.assembledAt,
       manifestHash: plan.manifestHash,
+      demo: plan.demo,
     };
   }
 
@@ -779,6 +864,8 @@ export function createStudioService(input: {
         totalDurationSeconds: integer(value.totalDurationSeconds, "longForm.totalDurationSeconds", 1, 86400),
         assembledAt: typeof value.assembledAt === "string" ? value.assembledAt : null,
         manifestHash: typeof value.manifestHash === "string" ? value.manifestHash : null,
+        // Pre-real-slice backups contain only deterministic content.
+        demo: value.demo === undefined ? true : value.demo === true,
       };
     } catch (error) {
       if (error instanceof ApiError) {
@@ -810,6 +897,9 @@ export function createStudioService(input: {
       totalDurationSeconds: plan.totalDurationSeconds,
       assembledAt: null,
       manifestHash: null,
+      demo: plan.demo ?? true,
+      narration: null,
+      renderExportId: null,
     };
     await input.store.create(ownerId, "long_form", longFormKey(projectId), data as unknown as Record<string, unknown>);
   }
@@ -840,7 +930,48 @@ export function createStudioService(input: {
     return { kind, contentType, byteSize, sha256, dataBase64 };
   }
 
-  async function importBackup(ownerId: string, body: unknown): Promise<ProjectRecord> {
+  function remapBackupDocument(
+    document: ProjectDocumentV2,
+    replacements: Map<string, string>,
+  ): { document: ProjectDocumentV2; droppedSceneAssets: number; droppedLogo: boolean } {
+    const remapped = JSON.parse(JSON.stringify(document)) as ProjectDocumentV2;
+    let droppedSceneAssets = 0;
+    for (const scene of remapped.scenes) {
+      const before = scene.assetIds.length;
+      scene.assetIds = scene.assetIds
+        .map((id) => replacements.get(id))
+        .filter((id): id is string => typeof id === "string");
+      droppedSceneAssets += before - scene.assetIds.length;
+    }
+    let droppedLogo = false;
+    if (remapped.productAd?.logoMediaId) {
+      const logo = replacements.get(remapped.productAd.logoMediaId);
+      if (logo) {
+        remapped.productAd.logoMediaId = logo;
+      } else {
+        remapped.productAd.logoMediaId = null;
+        droppedLogo = true;
+      }
+    }
+    return { document: remapped, droppedSceneAssets, droppedLogo };
+  }
+
+  function addRestoreWarnings(
+    warnings: string[],
+    droppedSceneAssets: number,
+    droppedLogo: boolean,
+  ): void {
+    if (droppedSceneAssets > 0) {
+      warnings.push(
+        `${droppedSceneAssets} scene asset reference${droppedSceneAssets === 1 ? "" : "s"} could not be restored because the media bytes were not in the backup.`,
+      );
+    }
+    if (droppedLogo) {
+      warnings.push("The product logo could not be restored because its media bytes were not in the backup.");
+    }
+  }
+
+  async function importBackup(ownerId: string, body: unknown): Promise<BackupImportResult> {
     if (!isRecord(body) || body.schemaVersion !== 1 || !isRecord(body.project)) {
       throw new ApiError(400, "INVALID_BACKUP", "A schemaVersion 1 backup bundle is required.");
     }
@@ -868,15 +999,23 @@ export function createStudioService(input: {
     if (decoded.some((entry) => entry.bytes !== null) && !input.backupMedia) {
       throw new ApiError(503, "BACKUP_MEDIA_UNAVAILABLE", "This deployment cannot restore backup media bytes.");
     }
+    const warnings = decoded
+      .filter((entry) => entry.bytes === null)
+      .map((entry) => `Media ${entry.id} was not included in the backup; references to it were not restored.`);
     if (decoded.length === 0) {
+      const { document: restoredDocument, droppedSceneAssets, droppedLogo } = remapBackupDocument(
+        document as unknown as ProjectDocumentV2,
+        new Map(),
+      );
       const created = await input.projects.create(ownerId, {
         projectType,
         title,
-        document: document as unknown as ProjectDocumentV2,
+        document: restoredDocument,
       });
       try {
         await restoreBackupLongForm(ownerId, created.id, created.version, longForm);
-        return created;
+        addRestoreWarnings(warnings, droppedSceneAssets, droppedLogo);
+        return { project: created, warnings };
       } catch (error) {
         await input.projects.remove(ownerId, created.id).catch(() => undefined);
         throw error;
@@ -886,9 +1025,7 @@ export function createStudioService(input: {
     // A new project is created first so restored media rows have a home. The
     // document is saved without foreign media ids, then remapped after each
     // object is uploaded; a failed restore removes the half-created project.
-    const stripped = JSON.parse(JSON.stringify(document)) as ProjectDocumentV2;
-    for (const scene of stripped.scenes) scene.assetIds = [];
-    if (stripped.productAd) stripped.productAd.logoMediaId = null;
+    const stripped = remapBackupDocument(document as unknown as ProjectDocumentV2, new Map()).document;
     const created = await input.projects.create(ownerId, { projectType, title, document: stripped });
     const replacements = new Map<string, string>();
     try {
@@ -896,23 +1033,18 @@ export function createStudioService(input: {
         if (!entry.bytes) continue;
         replacements.set(entry.id, await input.backupMedia!.write(ownerId, created.id, entry.bytes));
       }
-      const remapped = JSON.parse(JSON.stringify(document)) as ProjectDocumentV2;
-      for (const scene of remapped.scenes) {
-        scene.assetIds = scene.assetIds
-          .map((id) => replacements.get(id))
-          .filter((id): id is string => typeof id === "string");
-      }
-      if (remapped.productAd?.logoMediaId) {
-        const logo = replacements.get(remapped.productAd.logoMediaId);
-        remapped.productAd.logoMediaId = logo ?? null;
-      }
+      const { document: remapped, droppedSceneAssets, droppedLogo } = remapBackupDocument(
+        document as unknown as ProjectDocumentV2,
+        replacements,
+      );
       const restored = await input.projects.update(ownerId, created.id, {
         title,
         document: remapped,
         version: created.version,
       });
       await restoreBackupLongForm(ownerId, restored.id, restored.version, longForm);
-      return restored;
+      addRestoreWarnings(warnings, droppedSceneAssets, droppedLogo);
+      return { project: restored, warnings };
     } catch (error) {
       await input.projects.remove(ownerId, created.id).catch(() => undefined);
       throw error;
@@ -1312,10 +1444,37 @@ export function createStudioService(input: {
     };
   }
 
+  function longFormNumber(value: unknown, field: string, min: number, max: number): number {
+    if (typeof value !== "number" || !Number.isFinite(value) || value < min || value > max) {
+      throw new ApiError(503, "LONG_FORM_STORE_CORRUPT", `A stored long-form field is malformed (${field}).`);
+    }
+    return value;
+  }
+
+  function longFormNarrationFrom(value: unknown): LongFormNarration | null {
+    if (value === null || value === undefined) return null;
+    if (!isRecord(value)) {
+      throw new ApiError(503, "LONG_FORM_STORE_CORRUPT", "A stored long-form narration is malformed.");
+    }
+    return {
+      mediaId: text(value.mediaId, "narration.mediaId", 80),
+      contentType: text(value.contentType, "narration.contentType", 120),
+      durationSeconds: longFormNumber(value.durationSeconds, "narration.durationSeconds", 0, 86400),
+      characters: integer(value.characters, "narration.characters", 0, 10_000_000),
+      costUsd: longFormNumber(value.costUsd, "narration.costUsd", 0, 10_000),
+      voiceModel: text(value.voiceModel, "narration.voiceModel", 80),
+      rateVersion: text(value.rateVersion, "narration.rateVersion", 120),
+    };
+  }
+
   function longFormFrom(row: StudioRow, projectVersion: number): LongFormPlan {
     const data = row.data;
     const storedProjectVersion = integer(data.projectVersion, "projectVersion", 1, Number.MAX_SAFE_INTEGER);
     const status: LongFormPlanStatus = oneOf(data.status, "status", ["draft", "approved", "assembled"] as const);
+    const renderExportId = typeof data.renderExportId === "string" ? data.renderExportId : null;
+    const render: LongFormRender | null = renderExportId
+      ? { exportId: renderExportId, status: "pending", mediaId: null, failureCode: null, failureMessage: null }
+      : null;
     return {
       id: row.id,
       projectId: text(data.projectId, "projectId", 80),
@@ -1332,7 +1491,28 @@ export function createStudioService(input: {
       updatedAt: row.updatedAt,
       assembledAt: typeof data.assembledAt === "string" ? data.assembledAt : null,
       manifestHash: typeof data.manifestHash === "string" ? data.manifestHash : null,
-      demo: true,
+      // Rows written before the real slice existed were deterministic fakes.
+      demo: data.demo !== false,
+      narration: longFormNarrationFrom(data.narration),
+      render,
+    };
+  }
+
+  function longFormDataFrom(plan: LongFormPlan): LongFormPlanData {
+    return {
+      projectId: plan.projectId,
+      projectVersion: plan.projectVersion,
+      outline: plan.outline,
+      continuityNotes: plan.continuityNotes,
+      chapters: plan.chapters,
+      outlineApproved: plan.outlineApproved,
+      status: plan.status,
+      totalDurationSeconds: plan.totalDurationSeconds,
+      assembledAt: plan.assembledAt,
+      manifestHash: plan.manifestHash,
+      demo: plan.demo,
+      narration: plan.narration,
+      renderExportId: plan.render?.exportId ?? null,
     };
   }
 
@@ -1377,7 +1557,15 @@ export function createStudioService(input: {
     access.require("read");
     const project = await input.projects.get(access.ownerId, projectId);
     const row = await longFormRow(access.ownerId, projectId);
-    return row ? longFormFrom(row, project.version) : null;
+    if (!row) return null;
+    const plan = longFormFrom(row, project.version);
+    if (!plan.render) return plan;
+    const render = await input.longFormProduction.renderStatus(
+      access.ownerId,
+      projectId,
+      plan.render.exportId,
+    );
+    return render ? { ...plan, render } : plan;
   }
 
   async function planLongForm(
@@ -1395,8 +1583,9 @@ export function createStudioService(input: {
         "Save or reload the project before building a long-form plan from the current version.",
       );
     }
+    await input.assertLongFormAllowed?.(access.ownerId);
     const existing = await longFormRow(access.ownerId, projectId);
-    const data = buildLongFormPlan(project, parsed, now());
+    const data = await input.longFormProduction.plan(access.ownerId, project, parsed);
     const row = await writeLongForm(access.ownerId, projectId, data, existing);
     return longFormFrom(row, project.version);
   }
@@ -1439,7 +1628,13 @@ export function createStudioService(input: {
     const planVersion = parseLongFormVersionInput(body);
     requireLongFormVersion(row, planVersion);
     const plan = longFormFrom(row, project.version);
-    const chapters = generateLongFormChapter(plan, chapterId, now());
+    await input.assertLongFormAllowed?.(access.ownerId);
+    const chapters = await input.longFormProduction.chapter(
+      access.ownerId,
+      project,
+      longFormDataFrom(plan),
+      chapterId,
+    );
     if (chapters === plan.chapters) return plan;
     const updated = await input.store.update(
       access.ownerId,
@@ -1465,7 +1660,7 @@ export function createStudioService(input: {
     const planVersion = parseLongFormVersionInput(body);
     requireLongFormVersion(row, planVersion);
     const plan = longFormFrom(row, project.version);
-    const chapters = reviewLongFormChapter(plan, chapterId);
+    const chapters = reviewLongFormChapter(longFormDataFrom(plan), chapterId);
     if (chapters === plan.chapters) return plan;
     const updated = await input.store.update(
       access.ownerId,
@@ -1487,24 +1682,71 @@ export function createStudioService(input: {
     const row = await longFormRow(access.ownerId, projectId);
     if (!row) throw new ApiError(404, "LONG_FORM_NOT_FOUND", "No long-form plan exists for this project.");
     requireCurrentLongForm(row, project.version);
-    const planVersion = parseLongFormVersionInput(body);
-    requireLongFormVersion(row, planVersion);
+    const parsed = parseLongFormAssembleInput(body);
+    requireLongFormVersion(row, parsed.planVersion);
     const plan = longFormFrom(row, project.version);
-    if (plan.status === "assembled") return plan;
-    const assembled = assembleLongFormPlan(plan, now());
+    if (plan.status === "assembled") {
+      if (!plan.render) return plan;
+      const render = await input.longFormProduction.renderStatus(
+        access.ownerId,
+        projectId,
+        plan.render.exportId,
+      );
+      return render ? { ...plan, render } : plan;
+    }
+    // Checkpoint each paid artifact in the plan row as soon as it exists. The
+    // patches preserve the caller's plan version, so the same retry can finish
+    // after a failed submit or final write without paying twice.
+    const data = longFormDataFrom(plan);
+    let working = row;
+    const checkpoint = async (patch: Record<string, unknown>): Promise<void> => {
+      working = await input.store.patch(
+        access.ownerId,
+        longFormKind,
+        row.id,
+        { ...working.data, ...patch },
+        working.version,
+      );
+    };
+    const assembled = await input.longFormProduction.assemble(
+      access.ownerId,
+      project,
+      data,
+      row.id,
+      parsed.voiceModel,
+      {
+        narration: (narration) => checkpoint({ narration }),
+        render: (renderExportId) => checkpoint({ renderExportId }),
+      },
+    );
+    // A plan may have been created by the fake provider and assembled after
+    // the server switched to real providers. Keep whatever the provider did
+    // not create, and never label a plan with paid artifacts as demo-only.
+    const narration = assembled.narration ?? data.narration;
+    const renderExportId = assembled.renderExportId ?? data.renderExportId;
     const updated = await input.store.update(
       access.ownerId,
       longFormKind,
       row.id,
       {
-        ...row.data,
+        ...working.data,
         status: "assembled",
         assembledAt: assembled.assembledAt,
         manifestHash: assembled.manifestHash,
+        narration,
+        renderExportId,
+        demo: data.demo && narration === null && renderExportId === null,
       },
-      row.version,
+      working.version,
     );
-    return longFormFrom(updated, project.version);
+    const result = longFormFrom(updated, project.version);
+    if (!renderExportId) return result;
+    const render = await input.longFormProduction.renderStatus(
+      access.ownerId,
+      projectId,
+      renderExportId,
+    );
+    return render ? { ...result, render } : result;
   }
 
   async function languages(access: ProjectAccessContext, projectId: string): Promise<LanguageVariant[]> {

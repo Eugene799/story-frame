@@ -71,6 +71,8 @@ export interface AppConfig {
   };
   /** One configured model per planning route; see Phase 5 in the README. */
   planning: { routes: ResolvedPlanningRoute[] };
+  /** Phase 18 real production, or the deterministic fake used by tests. */
+  longForm: { provider: "fake" | "real" };
   /** Phase 9 render bounds, single-copy download limits, and the credit guard. */
   video: VideoLimits & { sweepIntervalMs: number };
   /** Lip sync bounds, output-host allowlist, and the seconds guard. */
@@ -110,6 +112,13 @@ function usdEnv(
 function stringEnv(env: NodeJS.ProcessEnv, name: string): string | null {
   const raw = env[name]?.trim();
   return raw && raw.length > 0 ? raw : null;
+}
+
+function longFormProvider(env: NodeJS.ProcessEnv): "fake" | "real" {
+  const raw = env.LONG_FORM_PROVIDER?.trim().toLowerCase();
+  if (!raw || raw === "real") return "real";
+  if (raw === "fake") return "fake";
+  throw new Error('LONG_FORM_PROVIDER must be "real" or "fake".');
 }
 
 function supabaseUrl(env: NodeJS.ProcessEnv): string | null {
@@ -244,6 +253,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
       usageWindowMs: 24 * 60 * 60 * 1000,
     },
     planning: { routes: planningRoutes(env) },
+    longForm: { provider: longFormProvider(env) },
     video: {
       resolution: resolveVideoResolution(env.VIDEO_RESOLUTION),
       timeoutMs: intEnv(env, "VIDEO_TIMEOUT_MS", 30_000, 5_000, 120_000),

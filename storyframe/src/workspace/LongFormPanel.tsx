@@ -23,7 +23,7 @@ function messageFor(cause: unknown): string {
   return cause instanceof Error ? cause.message : "The request could not be completed.";
 }
 
-/** Phase 18 fake long-form chapter workflow. No model or render provider is called. */
+/** Phase 18 long-form chapter workflow. Fake plans are labeled from plan.demo. */
 export function LongFormPanel({ project, dirty, getAccessToken, onBusyChange }: LongFormPanelProps) {
   const [plan, setPlan] = useState<LongFormPlan | null>(null);
   const [chapterCount, setChapterCount] = useState(4);
@@ -58,14 +58,18 @@ export function LongFormPanel({ project, dirty, getAccessToken, onBusyChange }: 
 
   useEffect(() => () => onBusyChange?.(false), [onBusyChange]);
 
-  async function run(action: () => Promise<LongFormPlan>, success: string): Promise<void> {
+  async function run(
+    action: () => Promise<LongFormPlan>,
+    success: (next: LongFormPlan) => string,
+  ): Promise<void> {
     if (working || dirty) return;
     setWorking(true);
     setError(null);
     setNotice(null);
     try {
-      setPlan(await action());
-      setNotice(success);
+      const next = await action();
+      setPlan(next);
+      setNotice(success(next));
     } catch (cause) {
       setError(messageFor(cause));
     } finally {
@@ -81,7 +85,10 @@ export function LongFormPanel({ project, dirty, getAccessToken, onBusyChange }: 
           chapterCount,
           targetDurationSeconds,
         }),
-      "Built a new fake chapter outline against the saved project version.",
+      (next) =>
+        next.demo
+          ? "Built a new fake chapter outline against the saved project version."
+          : "Built a new chapter outline with the configured planning model.",
     );
   }
 
@@ -89,7 +96,7 @@ export function LongFormPanel({ project, dirty, getAccessToken, onBusyChange }: 
     if (!plan) return;
     void run(
       async () => approveLongFormOutline(await getAccessToken(), project.id, plan.version),
-      "Outline approved. Chapters can now be generated one at a time.",
+      () => "Outline approved. Chapters can now be generated one at a time.",
     );
   }
 
@@ -97,7 +104,10 @@ export function LongFormPanel({ project, dirty, getAccessToken, onBusyChange }: 
     if (!plan) return;
     void run(
       async () => generateLongFormChapter(await getAccessToken(), project.id, chapterId, plan.version),
-      "Generated the fake chapter script and scene drafts locally.",
+      (next) =>
+        next.demo
+          ? "Generated the fake chapter script and scene drafts locally."
+          : "Generated the chapter script and scene drafts with the configured planning model.",
     );
   }
 
@@ -105,7 +115,7 @@ export function LongFormPanel({ project, dirty, getAccessToken, onBusyChange }: 
     if (!plan) return;
     void run(
       async () => reviewLongFormChapter(await getAccessToken(), project.id, chapterId, plan.version),
-      "Chapter reviewed. Assembly stays blocked until every chapter is reviewed.",
+      () => "Chapter reviewed. Assembly stays blocked until every chapter is reviewed.",
     );
   }
 
@@ -113,7 +123,10 @@ export function LongFormPanel({ project, dirty, getAccessToken, onBusyChange }: 
     if (!plan) return;
     void run(
       async () => assembleLongFormPlan(await getAccessToken(), project.id, plan.version),
-      "Assembled the fake manifest. No video was rendered.",
+      (next) =>
+        next.demo
+          ? "Assembled the fake manifest. No video was rendered."
+          : "Submitted narration and the render. Refresh the plan to follow render status.",
     );
   }
 
@@ -127,14 +140,15 @@ export function LongFormPanel({ project, dirty, getAccessToken, onBusyChange }: 
     <section className="panel" aria-labelledby="longform-heading">
       <div className="longform-heading">
         <div>
-          <p className="eyebrow">Phase 18 · fake production</p>
+          <p className="eyebrow">Phase 18 · long-form production</p>
           <h3 id="longform-heading">Long-form chapters</h3>
         </div>
-        <span className="badge">Local fake</span>
+        {plan && <span className="badge">{plan.demo ? "Local fake" : "Real provider"}</span>}
       </div>
       <p className="hint">
-        Build a 3–5 minute chapter outline, approve it, generate each chapter, and assemble a reproducible fake
-        manifest. Nothing is sent to an AI or render provider, and no video file is produced.
+        {plan?.demo
+          ? "This saved plan is deterministic fake content: no model, narration, or render provider was called."
+          : "Build a 3–5 minute chapter outline, approve it, generate each chapter, and assemble the narrated render. The server's configured planning, narration, and render providers are used; tests run the deterministic fake."}
       </p>
 
       {dirty && (
@@ -183,7 +197,7 @@ export function LongFormPanel({ project, dirty, getAccessToken, onBusyChange }: 
           </select>
         </label>
         <button type="button" onClick={buildPlan} disabled={working || dirty}>
-          {working ? "Working..." : plan ? "Rebuild fake outline" : "Build fake outline"}
+          {working ? "Working..." : plan ? "Rebuild outline" : "Build outline"}
         </button>
       </div>
 
@@ -239,12 +253,14 @@ export function LongFormPanel({ project, dirty, getAccessToken, onBusyChange }: 
                     onClick={() => generate(chapter.id)}
                     disabled={working || dirty || plan.stale || !plan.outlineApproved}
                   >
-                    Generate fake chapter
+                    Generate chapter
                   </button>
                 ) : (
                   <>
                     <details>
-                      <summary>Fake script and {chapter.scenes.length} scene drafts</summary>
+                      <summary>
+                        {plan.demo ? "Fake" : "Chapter"} script and {chapter.scenes.length} scene drafts
+                      </summary>
                       <pre className="longform-script">{chapter.script}</pre>
                       <ul>
                         {chapter.scenes.map((scene) => (
@@ -278,14 +294,38 @@ export function LongFormPanel({ project, dirty, getAccessToken, onBusyChange }: 
               onClick={assemble}
               disabled={working || dirty || plan.stale || !allReviewed || plan.status === "assembled"}
             >
-              {plan.status === "assembled" ? "Fake cut assembled" : "Assemble fake cut"}
+              {plan.status === "assembled"
+                ? plan.demo
+                  ? "Fake cut assembled"
+                  : "Cut assembled"
+                : "Assemble cut"}
             </button>
           </div>
 
           {plan.status === "assembled" && (
             <p className="notice" role="status">
-              Fake assembly complete at {plan.assembledAt}. Manifest <code>{plan.manifestHash?.slice(0, 16)}…</code>.
-              No video was rendered.
+              {plan.demo ? "Fake assembly" : "Assembly"} complete at {plan.assembledAt}. Manifest{" "}
+              <code>{plan.manifestHash?.slice(0, 16)}…</code>.{" "}
+              {plan.demo
+                ? "No video was rendered."
+                : plan.narration
+                  ? "Narration and a render export were requested."
+                  : "No narration or render is attached yet."}
+            </p>
+          )}
+
+          {plan.narration && (
+            <p className="hint">
+              <strong>Narration:</strong> {plan.narration.durationSeconds.toFixed(1)}s ·{" "}
+              {plan.narration.voiceModel} · {plan.narration.characters} characters · $
+              {plan.narration.costUsd.toFixed(4)}
+            </p>
+          )}
+          {plan.render && (
+            <p className="hint">
+              <strong>Render:</strong> {plan.render.status}
+              {plan.render.failureCode ? ` (${plan.render.failureCode})` : ""}
+              {plan.render.failureMessage ? ` — ${plan.render.failureMessage}` : ""}
             </p>
           )}
         </div>

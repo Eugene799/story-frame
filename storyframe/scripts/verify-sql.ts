@@ -1,7 +1,7 @@
 import { readFileSync } from "node:fs";
-import { dirname, join } from "node:path";
-import { fileURLToPath } from "node:url";
+import { join } from "node:path";
 import { PGlite } from "@electric-sql/pglite";
+import { listMigrations, MIGRATIONS_DIR } from "./migrations";
 
 /**
  * Applies every migration to a real PostgreSQL engine (PGlite: PostgreSQL
@@ -12,46 +12,10 @@ import { PGlite } from "@electric-sql/pglite";
  * No Supabase project, network, or credentials are involved. This proves the
  * SQL itself; PostgREST behaviour is covered separately by the test fakes.
  */
-const MIGRATIONS = [
-  "20261124090000_create_ai_usage.sql",
-  "20261124100000_add_ai_usage_idempotency.sql",
-  "20261124120000_create_projects.sql",
-  "20261124140000_create_project_children.sql",
-  "20261124150000_create_profiles.sql",
-  "20261124160000_create_media_storage.sql",
-  "20261125120000_create_planning.sql",
-  "20261125140000_add_planning_attempt_preflight.sql",
-  "20261125160000_add_stock_media.sql",
-  "20261125180000_enforce_stock_import_uniqueness.sql",
-  "20261125200000_create_image_generations.sql",
-  "20261125210000_add_image_generation_cost_capture.sql",
-  "20261125220000_one_pending_image_generation.sql",
-  "20261125230000_create_narration_tracks.sql",
-  "20261125240000_create_narration_usage.sql",
-  "20261125250000_atomic_narration_usage_reservation.sql",
-  "20261125260000_preserve_narration_usage_on_project_delete.sql",
-  "20261126090000_add_video_render_jobs.sql",
-  "20261126100000_create_video_usage.sql",
-  "20261126110000_create_lipsync_exports.sql",
-  "20261126120000_create_job_leases.sql",
-  "20261127090000_create_products_and_campaigns.sql",
-  "20261127120000_create_product_ad_concepts.sql",
-  "20261127130000_allow_ad_concept_variants.sql",
-  "20261128090000_create_project_spend_views.sql",
-  "20261128091000_preserve_image_usage_on_project_delete.sql",
-  "20261128100000_add_provider_rate_card_and_spend_provenance.sql",
-  "20261128110000_add_project_r2_accounting.sql",
-  "20261128120000_add_footage_sources.sql",
-  "20261128130000_add_footage_transcripts.sql",
-  "20261128140000_add_footage_clip_proposals.sql",
-  "20261128150000_add_footage_clip_exports.sql",
-  "20261128160000_add_edit_plans.sql",
-  "20261128170000_add_account_credits.sql",
-  "20261128180000_create_billing.sql",
-  "20261128190000_create_studio_records.sql",
-  "20261128200000_add_long_form_studio_kind.sql",
-];
-const MIGRATIONS_DIR = join(dirname(fileURLToPath(import.meta.url)), "..", "supabase", "migrations");
+// Derive the list from the directory. A manually maintained array silently
+// skipped every migration that was added without also being appended to it.
+const MIGRATIONS = listMigrations();
+console.log(`discovered ${MIGRATIONS.length} migrations`);
 
 const USER_A = "11111111-1111-4111-8111-111111111111";
 const USER_B = "22222222-2222-4222-8222-222222222222";

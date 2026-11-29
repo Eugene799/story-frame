@@ -1,5 +1,11 @@
 import { createHmac, randomUUID, timingSafeEqual } from "node:crypto";
 import { ApiError } from "./api-error";
+import type {
+  BillingProvider,
+  BillingProviderSession,
+  BillingSubscriptionCancelResult,
+  BillingWebhookEvent,
+} from "./billing-provider";
 
 /**
  * Local payment-provider stand-in for Phase 15.
@@ -10,29 +16,7 @@ import { ApiError } from "./api-error";
  * charges anything and is labeled as fake in every API response.
  */
 
-export interface FakeCheckoutSession {
-  providerSessionId: string;
-  checkoutUrl: string;
-  expiresAt: string;
-}
-
-export interface BillingWebhookEvent {
-  id: string;
-  type: string;
-  createdAt: string;
-  data: Record<string, unknown>;
-}
-
-export interface BillingProvider {
-  readonly name: string;
-  checkoutUrl(checkoutId: string): string;
-  createCheckout(input: {
-    checkoutId: string;
-    amountUsd: number;
-    expiresAt: string;
-  }): Promise<FakeCheckoutSession>;
-  verifyWebhook(rawBody: string, signature: string | null): BillingWebhookEvent;
-}
+export type FakeCheckoutSession = BillingProviderSession;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -65,22 +49,31 @@ export function createFakeBillingProvider(input: {
   webhookSecret: string;
   checkoutBaseUrl: string;
 }): BillingProvider {
-  const checkoutUrl = (checkoutId: string): string =>
+  const fakeCheckoutUrl = (checkoutId: string): string =>
     `${input.checkoutBaseUrl.replace(/\/+$/, "")}/api/billing/fake-checkout/${checkoutId}`;
 
   return {
     name: "fake",
+    webhookSignatureHeader: "x-storyframe-signature",
 
-    checkoutUrl,
+    async checkoutUrl({ id }): Promise<string> {
+      return fakeCheckoutUrl(id);
+    },
 
-    async createCheckout({ checkoutId, expiresAt }): Promise<FakeCheckoutSession> {
+    async createCheckout({ checkoutId, expiresAt }): Promise<BillingProviderSession> {
       // The id is stable for the checkout row, so a replayed idempotency key
       // returns the same fake provider session instead of minting a new one.
       return {
         providerSessionId: `fake_cs_${checkoutId}`,
-        checkoutUrl: checkoutUrl(checkoutId),
+        checkoutUrl: fakeCheckoutUrl(checkoutId),
         expiresAt,
       };
+    },
+
+    async cancelSubscription(): Promise<BillingSubscriptionCancelResult> {
+      // The fake subscription never renews, so there is nothing to stop at the
+      // provider; the caller still records the local cancellation.
+      return { currentPeriodEnd: null };
     },
 
     verifyWebhook(rawBody, signature): BillingWebhookEvent {

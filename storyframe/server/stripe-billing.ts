@@ -1,0 +1,368 @@
+import { createHmac, timingSafeEqual } from "node:crypto";
+import { ApiError } from "./api-error";
+import type {
+  BillingCheckoutInput,
+  BillingProvider,
+  BillingProviderCheckoutRef,
+  BillingProviderSession,
+  BillingSubscriptionCancelResult,
+  BillingWebhookEvent,
+} from "./billing-provider";
+
+/**
+ * Stripe Checkout + signed webhook adapter. This does not use a browser SDK and
+ * never accepts a client success claim: checkout sessions are created
+ * server-side, and entitlement changes happen only after `verifyWebhook`
+ * validates Stripe's signature over the exact raw body.
+ *
+ * The adapter makes no live call unless the server explicitly selects
+ * `BILLING_PROVIDER=stripe`; tests inject a fetch stub and pay nothing.
+ */
+
+const STRIPE_API = "https://api.stripe.com/v1";
+const SIGNATURE_TOLERANCE_SECONDS = 300;
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function stringField(record: Record<string, unknown>, key: string, message: string): string {
+  const value = record[key];
+  if (typeof value !== "string" || value.length === 0) {
+    throw new ApiError(502, "BILLING_PROVIDER_FAILED", message);
+  }
+  return value;
+}
+
+function optionalId(value: unknown): string | null {
+  if (typeof value === "string" && value.length > 0) return value;
+  if (isRecord(value) && typeof value.id === "string" && value.id.length > 0) return value.id;
+  return null;
+}
+
+function unixIso(value: unknown): string | null {
+  return typeof value === "number" && Number.isFinite(value)
+    ? new Date(value * 1000).toISOString()
+    : null;
+}
+
+/**
+ * 2025-03-31.basil removed subscription-level billing periods and moved them
+ * onto each subscription item. Read the item periods when the top-level fields
+ * are absent so a renewal still advances the local period (which resets
+ * metered credits), and accept the legacy fields for older API versions.
+ */
+function subscriptionPeriods(value: Record<string, unknown>): {
+  start: string | null;
+  end: string | null;
+} {
+  // Checkout creates a single-item subscription, so the first item carries the
+  // subscription's billing period from 2025-03-31.basil on. Older API versions
+  // still expose the period on the subscription itself.
+  const item =
+    isRecord(value.items) && Array.isArray(value.items.data) && isRecord(value.items.data[0])
+      ? value.items.data[0]
+      : null;
+  return {
+    start: unixIso(value.current_period_start) ?? unixIso(item?.current_period_start),
+    end: unixIso(value.current_period_end) ?? unixIso(item?.current_period_end),
+  };
+}
+
+/**
+ * Stripe moved the invoice's subscription reference in the 2025-03-31.basil
+ * API: `invoice.subscription` became `invoice.parent.subscription_details.
+ * subscription`. Read the new location first and keep the old one so events
+ * from either API version resolve the same subscription.
+ */
+function invoiceSubscriptionId(object: Record<string, unknown>): string | null {
+  const parent = object.parent;
+  if (isRecord(parent) && parent.type === "subscription_details" && isRecord(parent.subscription_details)) {
+    const current = optionalId(parent.subscription_details.subscription);
+    if (current) return current;
+  }
+  return optionalId(object.subscription);
+}
+
+/** Maps Stripe's subscription statuses onto the three local entitlement states. */
+function subscriptionStatusFor(value: unknown): "active" | "past_due" | "canceled" | null {
+  if (value === "active" || value === "trialing") return "active";
+  if (
+    value === "past_due" ||
+    value === "unpaid" ||
+    value === "incomplete" ||
+    value === "paused"
+  ) {
+    return "past_due";
+  }
+  if (value === "canceled" || value === "incomplete_expired") return "canceled";
+  return null;
+}
+
+function parseSignature(header: string): { timestamp: number; signatures: string[] } {
+  let timestamp: number | null = null;
+  const signatures: string[] = [];
+  for (const part of header.split(",")) {
+    const separator = part.indexOf("=");
+    if (separator < 0) continue;
+    const key = part.slice(0, separator).trim();
+    const value = part.slice(separator + 1).trim();
+    if (key === "t" && /^\d+$/.test(value)) timestamp = Number(value);
+    if (key === "v1" && /^[a-f0-9]{64}$/i.test(value)) signatures.push(value.toLowerCase());
+  }
+  if (timestamp === null || signatures.length === 0) {
+    throw new ApiError(401, "INVALID_BILLING_SIGNATURE", "The billing webhook signature is invalid.");
+  }
+  return { timestamp, signatures };
+}
+
+function validEvent(payload: unknown): BillingWebhookEvent {
+  if (!isRecord(payload)) {
+    throw new ApiError(400, "INVALID_BILLING_EVENT", "The billing event must be a JSON object.");
+  }
+  const id = payload.id;
+  const type = payload.type;
+  const created = payload.created;
+  if (typeof id !== "string" || id.length < 8 || id.length > 300) {
+    throw new ApiError(400, "INVALID_BILLING_EVENT", "The billing event is missing a stable id.");
+  }
+  if (typeof type !== "string" || type.length === 0 || type.length > 120) {
+    throw new ApiError(400, "INVALID_BILLING_EVENT", "The billing event is missing its type.");
+  }
+  if (typeof created !== "number" || !Number.isFinite(created)) {
+    throw new ApiError(400, "INVALID_BILLING_EVENT", "The billing event is missing its created timestamp.");
+  }
+  if (!isRecord(payload.data) || !isRecord(payload.data.object)) {
+    throw new ApiError(400, "INVALID_BILLING_EVENT", "The billing event data must contain an object.");
+  }
+
+  const object = payload.data.object;
+  const data: Record<string, unknown> = { object };
+  if (type === "checkout.session.completed" || type === "checkout.session.async_payment_succeeded") {
+    const sessionId = object.id;
+    if (typeof sessionId !== "string" || sessionId.length === 0 || sessionId.length > 300) {
+      throw new ApiError(400, "INVALID_BILLING_EVENT", "The checkout event is missing its session id.");
+    }
+    data.providerSessionId = sessionId;
+    const subscription = optionalId(object.subscription);
+    if (subscription) data.providerSubscriptionId = subscription;
+    const customer = optionalId(object.customer);
+    if (customer) data.providerCustomerId = customer;
+  } else if (type === "invoice.payment_failed") {
+    const subscription = invoiceSubscriptionId(object);
+    if (subscription) data.providerSubscriptionId = subscription;
+  } else if (type === "customer.subscription.updated") {
+    const subscription = optionalId(object.id);
+    if (subscription) data.providerSubscriptionId = subscription;
+    const status = subscriptionStatusFor(object.status);
+    if (status) data.subscriptionStatus = status;
+    if (typeof object.cancel_at_period_end === "boolean") {
+      data.cancelAtPeriodEnd = object.cancel_at_period_end;
+    }
+    const periods = subscriptionPeriods(object);
+    if (periods.start) data.currentPeriodStart = periods.start;
+    if (periods.end) data.currentPeriodEnd = periods.end;
+  } else if (type === "customer.subscription.deleted") {
+    const subscription = optionalId(object.id);
+    if (subscription) data.providerSubscriptionId = subscription;
+  }
+
+  return {
+    id,
+    type,
+    createdAt: new Date(created * 1000).toISOString(),
+    data,
+  };
+}
+
+export function createStripeBillingProvider(input: {
+  secretKey: string;
+  webhookSecret: string;
+  appOrigin: string;
+  timeoutMs: number;
+  fetchImpl?: typeof fetch;
+  now?: () => number;
+}): BillingProvider {
+  const fetchImpl = input.fetchImpl ?? fetch;
+  const now = input.now ?? (() => Date.now());
+  const appOrigin = input.appOrigin.replace(/\/+$/, "");
+
+  async function stripeRequest(path: string, init: RequestInit): Promise<Record<string, unknown>> {
+    let response: Response;
+    try {
+      response = await fetchImpl(`${STRIPE_API}${path}`, {
+        ...init,
+        signal: AbortSignal.timeout(input.timeoutMs),
+      });
+    } catch {
+      throw new ApiError(502, "BILLING_PROVIDER_UNAVAILABLE", "The payment provider is unreachable.");
+    }
+    const payload: unknown = await response.json().catch(() => null);
+    if (!response.ok) {
+      throw new ApiError(
+        502,
+        "BILLING_PROVIDER_FAILED",
+        `The payment provider rejected the request (HTTP ${response.status}).`,
+      );
+    }
+    if (!isRecord(payload)) {
+      throw new ApiError(502, "BILLING_PROVIDER_FAILED", "The payment provider returned an unreadable response.");
+    }
+    return payload;
+  }
+
+  return {
+    name: "stripe",
+    webhookSignatureHeader: "stripe-signature",
+
+    async createCheckout(checkout: BillingCheckoutInput): Promise<BillingProviderSession> {
+      const cents = Math.round(checkout.amountUsd * 100);
+      if (!Number.isInteger(cents) || cents <= 0) {
+        throw new ApiError(400, "INVALID_BILLING_CHECKOUT", "The checkout amount must be positive.");
+      }
+      const form = new URLSearchParams();
+      form.set("mode", "subscription");
+      form.set("success_url", `${appOrigin}/?billing=success&checkout=${encodeURIComponent(checkout.checkoutId)}`);
+      form.set("cancel_url", `${appOrigin}/?billing=canceled`);
+      form.set("client_reference_id", checkout.checkoutId);
+      form.set("line_items[0][quantity]", "1");
+      form.set("line_items[0][price_data][currency]", "usd");
+      form.set("line_items[0][price_data][unit_amount]", String(cents));
+      form.set("line_items[0][price_data][recurring][interval]", checkout.term);
+      form.set(
+        "line_items[0][price_data][product_data][name]",
+        `StoryFrame ${checkout.planName} (${checkout.term === "month" ? "monthly" : "annual"})`,
+      );
+      for (const [key, value] of [
+        ["checkout_id", checkout.checkoutId],
+        ["owner_id", checkout.ownerId],
+        ["plan_id", checkout.planId],
+        ["term", checkout.term],
+        ["seats", String(checkout.seats)],
+      ] as const) {
+        form.set(`metadata[${key}]`, value);
+        form.set(`subscription_data[metadata][${key}]`, value);
+      }
+
+      const payload = await stripeRequest("/checkout/sessions", {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${input.secretKey}`,
+          "Content-Type": "application/x-www-form-urlencoded",
+          "Idempotency-Key": checkout.checkoutId,
+        },
+        body: form.toString(),
+      });
+      const sessionId = stringField(
+        payload,
+        "id",
+        "The payment provider did not return a checkout session id.",
+      );
+      const checkoutUrl = stringField(
+        payload,
+        "url",
+        "The payment provider did not return a checkout URL.",
+      );
+      if (!checkoutUrl.startsWith("https://")) {
+        throw new ApiError(502, "BILLING_PROVIDER_FAILED", "The payment provider returned an insecure checkout URL.");
+      }
+      const expiresAt =
+        typeof payload.expires_at === "number" && Number.isFinite(payload.expires_at)
+          ? new Date(payload.expires_at * 1000).toISOString()
+          : checkout.expiresAt;
+      return { providerSessionId: sessionId, checkoutUrl, expiresAt };
+    },
+
+    async checkoutUrl(checkout: BillingProviderCheckoutRef): Promise<string> {
+      const payload = await stripeRequest(
+        `/checkout/sessions/${encodeURIComponent(checkout.providerSessionId)}`,
+        {
+          method: "GET",
+          headers: { Authorization: `Bearer ${input.secretKey}` },
+        },
+      );
+      const checkoutUrl = stringField(
+        payload,
+        "url",
+        "The payment provider did not return a checkout URL.",
+      );
+      if (!checkoutUrl.startsWith("https://")) {
+        throw new ApiError(502, "BILLING_PROVIDER_FAILED", "The payment provider returned an insecure checkout URL.");
+      }
+      return checkoutUrl;
+    },
+
+    async cancelSubscription(
+      providerSubscriptionId: string,
+      options: { immediate?: boolean } = {},
+    ): Promise<BillingSubscriptionCancelResult> {
+      const path = `/subscriptions/${encodeURIComponent(providerSubscriptionId)}`;
+      if (options.immediate) {
+        // DELETE ends the subscription now. A past-due subscription must not
+        // keep blocking the account until a period end it will never pay for.
+        const canceled = await stripeRequest(path, {
+          method: "DELETE",
+          headers: { Authorization: `Bearer ${input.secretKey}` },
+        });
+        if (canceled.status !== "canceled") {
+          throw new ApiError(
+            502,
+            "BILLING_PROVIDER_FAILED",
+            "The payment provider did not confirm the immediate cancellation.",
+          );
+        }
+        return { currentPeriodEnd: subscriptionPeriods(canceled).end };
+      }
+      const form = new URLSearchParams();
+      form.set("cancel_at_period_end", "true");
+      const payload = await stripeRequest(path, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${input.secretKey}`,
+          "Content-Type": "application/x-www-form-urlencoded",
+        },
+        body: form.toString(),
+      });
+      if (payload.cancel_at_period_end !== true) {
+        throw new ApiError(
+          502,
+          "BILLING_PROVIDER_FAILED",
+          "The payment provider did not confirm the scheduled cancellation.",
+        );
+      }
+      return { currentPeriodEnd: subscriptionPeriods(payload).end };
+    },
+
+    verifyWebhook(rawBody: string, signature: string | null): BillingWebhookEvent {
+      if (!signature) {
+        throw new ApiError(401, "INVALID_BILLING_SIGNATURE", "The billing webhook signature is missing.");
+      }
+      const parsed = parseSignature(signature);
+      const expected = createHmac("sha256", input.webhookSecret)
+        .update(`${parsed.timestamp}.${rawBody}`, "utf8")
+        .digest("hex");
+      const expectedBuffer = Buffer.from(expected, "utf8");
+      const valid = parsed.signatures.some((provided) => {
+        const providedBuffer = Buffer.from(provided, "utf8");
+        return (
+          expectedBuffer.length === providedBuffer.length &&
+          timingSafeEqual(expectedBuffer, providedBuffer)
+        );
+      });
+      if (!valid) {
+        throw new ApiError(401, "INVALID_BILLING_SIGNATURE", "The billing webhook signature is invalid.");
+      }
+      const age = Math.abs(Math.floor(now() / 1000) - parsed.timestamp);
+      if (age > SIGNATURE_TOLERANCE_SECONDS) {
+        throw new ApiError(401, "INVALID_BILLING_SIGNATURE", "The billing webhook timestamp is outside the allowed window.");
+      }
+      let payload: unknown;
+      try {
+        payload = JSON.parse(rawBody);
+      } catch {
+        throw new ApiError(400, "INVALID_BILLING_EVENT", "The billing webhook body is not valid JSON.");
+      }
+      return validEvent(payload);
+    },
+  };
+}

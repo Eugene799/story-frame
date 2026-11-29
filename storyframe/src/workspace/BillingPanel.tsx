@@ -100,8 +100,10 @@ export function BillingPanel({ getAccessToken, onBusyChange }: BillingPanelProps
       setCheckout(created);
       setNotice(
         created.replayed
-          ? "This is the same pending test checkout you already started."
-          : "Fake checkout created. No card was charged and no real payment provider was called.",
+          ? "This is the same pending checkout you already started."
+          : state?.fakeProvider
+            ? "Fake checkout created. No card was charged and no real payment provider was called."
+            : "Secure checkout created with the payment provider. Entitlements activate only after its signed webhook.",
       );
     } catch (cause) {
       setError(toRequestError(cause));
@@ -138,9 +140,13 @@ export function BillingPanel({ getAccessToken, onBusyChange }: BillingPanelProps
     setNotice(null);
     onBusyChange?.(true);
     try {
-      await cancelBillingSubscription(await getAccessToken());
+      const canceled = await cancelBillingSubscription(await getAccessToken());
       await refresh();
-      setNotice("Cancellation is scheduled for the end of the current period.");
+      setNotice(
+        canceled.subscription.status === "canceled"
+          ? "Subscription canceled. You can start a new checkout now."
+          : "Cancellation is scheduled for the end of the current period.",
+      );
     } catch (cause) {
       setError(toRequestError(cause));
     } finally {
@@ -163,8 +169,8 @@ export function BillingPanel({ getAccessToken, onBusyChange }: BillingPanelProps
         {state?.fakeProvider && <span className="status status-warn">Fake provider · no charges</span>}
       </div>
       <p className="muted">
-        Prices and included allowances are provisional. We show the exact amount before a checkout and never
-        start a real charge in this local build.
+        Prices and included allowances are provisional. We show the exact amount before a checkout. Entitlements
+        change only from a verified payment-provider webhook, never from a browser success page.
       </p>
 
       {error && (
@@ -197,16 +203,19 @@ export function BillingPanel({ getAccessToken, onBusyChange }: BillingPanelProps
                   {new Date(subscription.currentPeriodEnd).toLocaleDateString()}
                 </p>
               </div>
-              {subscription.status === "active" && !subscription.cancelAtPeriodEnd && (
-                <button
-                  type="button"
-                  className="button-secondary button-small"
-                  onClick={() => void cancel()}
-                  disabled={busyPlan !== null}
-                >
-                  Cancel at period end
-                </button>
-              )}
+              {(subscription.status === "past_due" ||
+                (subscription.status === "active" && !subscription.cancelAtPeriodEnd)) && (
+                  <button
+                    type="button"
+                    className="button-secondary button-small"
+                    onClick={() => void cancel()}
+                    disabled={busyPlan !== null}
+                  >
+                    {subscription.status === "past_due"
+                      ? "Cancel subscription"
+                      : "Cancel at period end"}
+                  </button>
+                )}
             </div>
           ) : (
             <p className="empty-state">No subscription. Renders use the existing per-project guards.</p>
@@ -267,7 +276,7 @@ export function BillingPanel({ getAccessToken, onBusyChange }: BillingPanelProps
                   disabled={busyPlan !== null}
                 >
                   {busyPlan === plan.id
-                    ? "Starting fake checkout..."
+                    ? "Starting checkout..."
                     : subscription?.planId === plan.id
                       ? `Change to ${plan.name}`
                       : `Choose ${plan.name}`}
@@ -287,7 +296,7 @@ export function BillingPanel({ getAccessToken, onBusyChange }: BillingPanelProps
                     {new Date(checkout.checkout.expiresAt).toLocaleTimeString()}
                   </p>
                   <a href={checkout.checkout.checkoutUrl} target="_blank" rel="noreferrer">
-                    Open fake checkout
+                    {state.fakeProvider ? "Open fake checkout" : "Open secure checkout"}
                   </a>
                   {state.fakeProvider && (
                     <button

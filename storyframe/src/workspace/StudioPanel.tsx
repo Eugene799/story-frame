@@ -264,7 +264,7 @@ export function StudioPanel({ getAccessToken, onBusyChange, onProjectCreated }: 
       setNotice(
         bundle.mediaBytesIncluded
           ? "Backup prepared with every referenced media file's bytes."
-          : "Backup prepared, but some referenced media bytes could not be read.",
+          : "Backup prepared, but some referenced media was excluded because it was unavailable or too large.",
       );
     });
   }
@@ -273,10 +273,14 @@ export function StudioPanel({ getAccessToken, onBusyChange, onProjectCreated }: 
     await withBusy(async () => {
       const parsed = JSON.parse(backupText) as BackupBundle;
       const token = await getAccessToken();
-      const project = await importProjectBackup(token, parsed);
-      setProjects((current) => [project, ...current]);
-      setSelectedProjectId(project.id);
-      setNotice(`Imported "${project.title}" as a new project.`);
+      const result = await importProjectBackup(token, parsed);
+      setProjects((current) => [result.project, ...current]);
+      setSelectedProjectId(result.project.id);
+      setNotice(
+        result.warnings.length > 0
+          ? `Imported "${result.project.title}" with ${result.warnings.length} warning${result.warnings.length === 1 ? "" : "s"}: ${result.warnings.join(" ")}`
+          : `Imported "${result.project.title}" as a new project.`,
+      );
     });
   }
 
@@ -729,7 +733,7 @@ export function StudioPanel({ getAccessToken, onBusyChange, onProjectCreated }: 
                   <span className="field-label">
                     {backup?.mediaBytesIncluded
                       ? `Backup bundle (${backup.media.length} media file${backup.media.length === 1 ? "" : "s"} with bytes)`
-                      : "Backup bundle (some media bytes were unavailable)"}
+                      : "Backup bundle (some media was excluded)"}
                   </span>
                   <textarea rows={8} value={backupText} onChange={(event) => setBackupText(event.target.value)} />
                 </label>

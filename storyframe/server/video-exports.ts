@@ -37,7 +37,7 @@ import {
   type MediaStore,
 } from "./media";
 import type { NarrationStore } from "./narration";
-import { buildNarrationScript } from "./narration";
+import { narrationFingerprint } from "./narration";
 import type { ProjectStore } from "./projects";
 import type { RowClaim } from "./job-lease";
 import type { R2Client } from "./r2";
@@ -1136,7 +1136,7 @@ export function createVideoExportService(deps: VideoExportDeps): VideoExportServ
       const track = active.narration;
       let fingerprint: string | null = null;
       try {
-        fingerprint = buildNarrationScript(document).fingerprint;
+        fingerprint = narrationFingerprint(document);
       } catch {
         throw new ApiError(
           409,

@@ -2,7 +2,9 @@ import { createHash } from "node:crypto";
 import type { ProjectRecord } from "../shared/project-contract";
 import type {
   LongFormChapter,
+  LongFormNarration,
   LongFormPlanStatus,
+  LongFormRender,
   LongFormSceneDraft,
 } from "../shared/longform-contract";
 import { ApiError } from "./api-error";
@@ -35,12 +37,56 @@ export interface LongFormPlanData {
   totalDurationSeconds: number;
   assembledAt: string | null;
   manifestHash: string | null;
+  demo: boolean;
+  narration: LongFormNarration | null;
+  /** The durable video export row, when the real provider submitted one. */
+  renderExportId: string | null;
 }
 
 export interface ParsedLongFormPlanInput {
   projectVersion: number;
   chapterCount: number;
   targetDurationSeconds: number;
+}
+
+export interface LongFormAssemblyResult {
+  assembledAt: string;
+  manifestHash: string;
+  narration: LongFormNarration | null;
+  renderExportId: string | null;
+}
+
+/**
+ * Durability points between the paid assembly steps. The real provider calls
+ * these before moving on, so a later failure cannot repeat a completed charge.
+ */
+export interface LongFormAssemblyCheckpoint {
+  narration(narration: LongFormNarration): Promise<void>;
+  render(exportId: string): Promise<void>;
+}
+
+/**
+ * The production seam. The fake provider keeps the deterministic local slice
+ * used by tests and offline development; the real provider calls the existing
+ * Ollama planning, Deepgram narration, and JSON2Video export paths.
+ */
+export interface LongFormProduction {
+  plan(ownerId: string, project: ProjectRecord, input: ParsedLongFormPlanInput): Promise<LongFormPlanData>;
+  chapter(
+    ownerId: string,
+    project: ProjectRecord,
+    data: LongFormPlanData,
+    chapterId: string,
+  ): Promise<LongFormChapter[]>;
+  assemble(
+    ownerId: string,
+    project: ProjectRecord,
+    data: LongFormPlanData,
+    planId: string,
+    voiceModel: string | undefined,
+    checkpoint: LongFormAssemblyCheckpoint,
+  ): Promise<LongFormAssemblyResult>;
+  renderStatus(ownerId: string, projectId: string, exportId: string): Promise<LongFormRender | null>;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -95,6 +141,23 @@ export function parseLongFormVersionInput(value: unknown): number {
   }
   requireExactKeys(value, ["planVersion"], "long-form request");
   return integer(value.planVersion, "planVersion", 1, Number.MAX_SAFE_INTEGER);
+}
+
+export function parseLongFormAssembleInput(value: unknown): { planVersion: number; voiceModel?: string } {
+  if (!isRecord(value)) {
+    throw new ApiError(400, "INVALID_LONG_FORM_INPUT", "The long-form request must be a JSON object.");
+  }
+  requireExactKeys(value, ["planVersion", "voiceModel"], "long-form assembly request");
+  const planVersion = integer(value.planVersion, "planVersion", 1, Number.MAX_SAFE_INTEGER);
+  if (value.voiceModel === undefined) return { planVersion };
+  if (
+    typeof value.voiceModel !== "string" ||
+    value.voiceModel.trim().length === 0 ||
+    value.voiceModel.length > 80
+  ) {
+    throw new ApiError(400, "INVALID_VOICE", "voiceModel must be one of the listed Deepgram Aura-2 voices.");
+  }
+  return { planVersion, voiceModel: value.voiceModel.trim() };
 }
 
 const CHAPTER_TITLES = [
@@ -167,6 +230,9 @@ export function buildLongFormPlan(
     totalDurationSeconds: input.targetDurationSeconds,
     assembledAt: null,
     manifestHash: null,
+    demo: true,
+    narration: null,
+    renderExportId: null,
   };
 }
 
@@ -239,13 +305,9 @@ export function reviewLongFormChapter(data: LongFormPlanData, chapterId: string)
   );
 }
 
-export function assembleLongFormPlan(
-  data: LongFormPlanData,
-  now: number,
-): { assembledAt: string; manifestHash: string } {
-  if (data.status === "assembled" && data.assembledAt && data.manifestHash) {
-    return { assembledAt: data.assembledAt, manifestHash: data.manifestHash };
-  }
+/** The paid assembly steps require an approved outline and every chapter reviewed. */
+export function assertLongFormReady(data: LongFormPlanData): void {
+  if (data.status === "assembled" && data.assembledAt && data.manifestHash) return;
   if (!data.outlineApproved) {
     throw new ApiError(409, "LONG_FORM_OUTLINE_NOT_APPROVED", "Approve the outline before assembly.");
   }
@@ -256,6 +318,16 @@ export function assembleLongFormPlan(
   ) {
     throw new ApiError(409, "LONG_FORM_NOT_READY", "Generate and review every chapter before assembly.");
   }
+}
+
+export function assembleLongFormPlan(
+  data: LongFormPlanData,
+  now: number,
+): { assembledAt: string; manifestHash: string } {
+  if (data.status === "assembled" && data.assembledAt && data.manifestHash) {
+    return { assembledAt: data.assembledAt, manifestHash: data.manifestHash };
+  }
+  assertLongFormReady(data);
   const manifestHash = createHash("sha256")
     .update(
       JSON.stringify({
@@ -274,4 +346,34 @@ export function assembleLongFormPlan(
     )
     .digest("hex");
   return { assembledAt: new Date(now).toISOString(), manifestHash };
+}
+
+/**
+ * Deterministic provider used by tests and offline development. It keeps every
+ * previous fake behavior byte-for-byte: no provider is called, and assembly is
+ * only a reproducible manifest hash.
+ */
+export function createFakeLongFormProduction(
+  now: () => number = () => Date.now(),
+): LongFormProduction {
+  return {
+    async plan(_ownerId, project, input) {
+      return buildLongFormPlan(project, input, now());
+    },
+    async chapter(_ownerId, _project, data, chapterId) {
+      return generateLongFormChapter(data, chapterId, now());
+    },
+    async assemble(_ownerId, _project, data) {
+      const assembled = assembleLongFormPlan(data, now());
+      return {
+        assembledAt: assembled.assembledAt,
+        manifestHash: assembled.manifestHash,
+        narration: null,
+        renderExportId: null,
+      };
+    },
+    async renderStatus() {
+      return null;
+    },
+  };
 }

@@ -118,13 +118,14 @@ async function uploadImage(
   app: TestApp,
   projectId: string,
   token = USER_A.token,
+  bytes = PNG,
 ): Promise<MediaRecord> {
   const initiated = await apiRequest(
     app.url,
     `/api/projects/${projectId}/media`,
     {
       method: "POST",
-      body: JSON.stringify({ kind: "image", contentType: "image/png", byteSize: PNG.length }),
+      body: JSON.stringify({ kind: "image", contentType: "image/png", byteSize: bytes.length }),
     },
     token,
   );
@@ -133,7 +134,7 @@ async function uploadImage(
   const put = await fetch(ticket.upload.url, {
     method: "PUT",
     headers: ticket.upload.headers,
-    body: new Uint8Array(PNG),
+    body: new Uint8Array(bytes),
   });
   expect(put.status).toBe(200);
   const completed = await apiRequest(
@@ -279,9 +280,12 @@ describe("studio fake expansion", () => {
       body: JSON.stringify(bundle),
     });
     expect(imported.status).toBe(201);
-    const importedProject = ((await imported.json()) as { project: ProjectRecord }).project;
+    const importedBody = (await imported.json()) as { project: ProjectRecord; warnings: string[] };
+    const importedProject = importedBody.project;
     expect(importedProject.id).not.toBe(project.id);
     expect(importedProject.title).toBe(project.title);
+    expect(importedBody.warnings.join(" ")).toContain("private-asset-1");
+    expect(importedProject.document.scenes[0].assetIds).toEqual([]);
 
     const tampered = await apiRequest(app.url, "/api/studio/backups/import", {
       method: "POST",
@@ -402,6 +406,87 @@ describe("studio fake expansion", () => {
     expect(((await rejected.json()) as { error: { code: string } }).error.code).toBe(
       "BACKUP_MEDIA_SIZE_MISMATCH",
     );
+  });
+
+  it("excludes media that would exceed the backup bundle limit and reports it on import", async () => {
+    await app.close();
+    app = await startTestServer({ backupBundleMaxBytes: 8192 });
+    const project = await createProject(app);
+    const oversized = Buffer.concat([
+      Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+      Buffer.alloc(20 * 1024, 5),
+    ]);
+    const media = await uploadImage(app, project.id, USER_A.token, oversized);
+    const document = structuredClone(project.document);
+    document.scenes[0].assetIds = [media.id];
+    const saved = await apiRequest(app.url, `/api/projects/${project.id}`, {
+      method: "PUT",
+      body: JSON.stringify({ title: project.title, document, version: project.version }),
+    });
+    expect(saved.status).toBe(200);
+
+    const backup = await apiRequest(app.url, `/api/studio/projects/${project.id}/backup`);
+    expect(backup.status).toBe(200);
+    const bundle = ((await backup.json()) as { bundle: BackupBundle }).bundle;
+    expect(bundle.mediaBytesIncluded).toBe(false);
+    const entry = bundle.media.find((item) => item.id === media.id)!;
+    expect(entry.included).toBe(false);
+    expect(entry.dataBase64).toBeNull();
+    expect(entry.byteSize).toBe(oversized.length);
+    expect(bundle.warnings.join(" ")).toContain(media.id);
+    expect(Buffer.byteLength(JSON.stringify(bundle))).toBeLessThanOrEqual(8192);
+
+    const imported = await apiRequest(app.url, "/api/studio/backups/import", {
+      method: "POST",
+      body: JSON.stringify(bundle),
+    });
+    expect(imported.status).toBe(201);
+    const result = (await imported.json()) as { project: ProjectRecord; warnings: string[] };
+    expect(result.warnings.join(" ")).toContain(media.id);
+    expect(result.project.document.scenes[0].assetIds).toEqual([]);
+  });
+
+  it("removes legacy backup rows when their project is deleted", async () => {
+    const project = await createProject(app);
+    const other = await createProject(app);
+    const stamp = new Date().toISOString();
+    const row = (id: string, key: string, projectId: string) => ({
+      id,
+      owner_id: USER_A.id,
+      kind: "backup",
+      record_key: key,
+      data: { projectId },
+      version: 1,
+      created_at: stamp,
+      updated_at: stamp,
+    });
+    app.supabase.studioRecords.push(
+      row(randomUUID(), `${project.id}-timestamp`, project.id),
+      row(randomUUID(), "manual-legacy-key", project.id),
+      row(randomUUID(), `${other.id}-timestamp`, other.id),
+    );
+
+    const deleted = await apiRequest(app.url, `/api/projects/${project.id}`, { method: "DELETE" });
+    expect(deleted.status).toBe(200);
+    expect(
+      app.supabase.studioRecords.some(
+        (record) => record.kind === "backup" && (record.record_key as string).startsWith(`${project.id}-`),
+      ),
+    ).toBe(false);
+    expect(
+      app.supabase.studioRecords.filter(
+        (record) =>
+          record.kind === "backup" &&
+          (record.data as Record<string, unknown>).projectId === project.id,
+      ),
+    ).toHaveLength(0);
+    expect(
+      app.supabase.studioRecords.some(
+        (record) =>
+          record.kind === "backup" &&
+          (record.data as Record<string, unknown>).projectId === other.id,
+      ),
+    ).toBe(true);
   });
 
   it("grants a project to an accepted invite and revokes it on removal", async () => {
@@ -1210,11 +1295,7 @@ describe("studio fake expansion", () => {
     const entry = bundle.media.find((item) => item.id === media.id)!;
     expect(entry.included).toBe(true);
     expect(Buffer.from(entry.dataBase64!, "base64")).toEqual(PNG);
-    expect(
-      app.supabase.studioRecords.some(
-        (record) => record.kind === "backup" && record.owner_id === USER_A.id,
-      ),
-    ).toBe(true);
+    expect(app.supabase.studioRecords.some((record) => record.kind === "backup")).toBe(false);
   });
 
   it("ties comments and approvals to the exact content fingerprint", async () => {

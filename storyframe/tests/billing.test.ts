@@ -4,9 +4,13 @@ import type {
   BillingCheckoutResponse,
   BillingStateResponse,
 } from "../shared/billing-contract";
-import { USER_A, USER_B } from "./fake-supabase";
+import { SERVICE_ROLE_KEY, USER_A, USER_B, startFakeSupabase } from "./fake-supabase";
 import { apiRequest, startTestServer, type TestApp } from "./server-helpers";
-import { createBillingService, type BillingStore } from "../server/billing";
+import {
+  createBillingService,
+  createSupabaseBillingStore,
+  type BillingStore,
+} from "../server/billing";
 import { DEFAULT_BILLING_PLANS } from "../server/billing-plans";
 import { createFakeBillingProvider } from "../server/fake-billing";
 
@@ -60,6 +64,19 @@ describe("billing plans and fake checkout", () => {
 
   afterEach(async () => {
     await app.close();
+  });
+
+  it("fails closed when no billing provider is selected", async () => {
+    const disabled = await startTestServer({ env: { BILLING_PROVIDER: "" } });
+    try {
+      const response = await apiRequest(disabled.url, "/api/billing/plans");
+      expect(response.status).toBe(503);
+      expect((await response.json()) as { error?: { code?: string } }).toMatchObject({
+        error: { code: "BILLING_DISABLED" },
+      });
+    } finally {
+      await disabled.close();
+    }
   });
 
   it("returns the provisional plan catalog only to a signed-in account", async () => {
@@ -212,26 +229,157 @@ describe("billing plans and fake checkout", () => {
       USER_A.token,
     );
     expect(canceled.status).toBe(200);
-    expect(((await canceled.json()) as { subscription: { cancelAtPeriodEnd: boolean } }).subscription.cancelAtPeriodEnd).toBe(true);
+    expect(
+      (await canceled.json()) as { subscription: { status: string; cancelAtPeriodEnd: boolean } },
+    ).toMatchObject({ subscription: { status: "canceled", cancelAtPeriodEnd: false } });
 
     const deleted = event("customer.subscription.deleted", { providerSubscriptionId: subscriptionId });
     expect((await postWebhook(app, deleted)).status).toBe(200);
     response = await apiRequest(app.url, "/api/billing/subscription");
     expect(((await response.json()) as BillingStateResponse).subscription?.status).toBe("canceled");
   });
+
+  it("refuses a second checkout while a subscription is still in effect", async () => {
+    const checkout = await subscribe(app);
+    const completed = event("checkout.session.completed", {
+      providerSessionId: `fake_cs_${checkout.checkout.id}`,
+    });
+    expect((await postWebhook(app, completed)).status).toBe(200);
+
+    const body = JSON.stringify({ planId: "pro", term: "year", seats: 1 });
+    const second = await apiRequest(
+      app.url,
+      "/api/billing/checkout",
+      { method: "POST", headers: { "Idempotency-Key": "billing-second-checkout-1" }, body },
+      USER_A.token,
+    );
+    expect(second.status).toBe(409);
+    expect((await second.json()) as { error?: { code?: string } }).toMatchObject({
+      error: { code: "BILLING_SUBSCRIPTION_ACTIVE" },
+    });
+    expect(app.supabase.billingCheckouts).toHaveLength(1);
+    expect(app.supabase.billingSubscriptions).toHaveLength(1);
+
+    const subscriptionId = String(app.supabase.billingSubscriptions[0]?.provider_subscription_id);
+    const deleted = event("customer.subscription.deleted", { providerSubscriptionId: subscriptionId });
+    expect((await postWebhook(app, deleted)).status).toBe(200);
+
+    const afterCancel = await apiRequest(
+      app.url,
+      "/api/billing/checkout",
+      { method: "POST", headers: { "Idempotency-Key": "billing-after-cancel-1" }, body },
+      USER_A.token,
+    );
+    expect(afterCancel.status).toBe(201);
+    expect(app.supabase.billingCheckouts).toHaveLength(2);
+  });
+
+  it("lets a past-due account cancel the failed subscription and start a new checkout", async () => {
+    const checkout = await subscribe(app);
+    const completed = event("checkout.session.completed", {
+      providerSessionId: `fake_cs_${checkout.checkout.id}`,
+    });
+    expect((await postWebhook(app, completed)).status).toBe(200);
+
+    const subscriptionId = String(app.supabase.billingSubscriptions[0]?.provider_subscription_id);
+    const failed = event("invoice.payment_failed", { providerSubscriptionId: subscriptionId });
+    expect((await postWebhook(app, failed)).status).toBe(200);
+
+    const body = JSON.stringify({ planId: "pro", term: "month", seats: 1 });
+    const blocked = await apiRequest(
+      app.url,
+      "/api/billing/checkout",
+      { method: "POST", headers: { "Idempotency-Key": "billing-past-due-blocked-1" }, body },
+      USER_A.token,
+    );
+    expect(blocked.status).toBe(409);
+
+    const canceled = await apiRequest(
+      app.url,
+      "/api/billing/subscription/cancel",
+      { method: "POST" },
+      USER_A.token,
+    );
+    expect(canceled.status).toBe(200);
+    expect(
+      (await canceled.json()) as { subscription: { status: string; cancelAtPeriodEnd: boolean } },
+    ).toMatchObject({ subscription: { status: "canceled", cancelAtPeriodEnd: false } });
+
+    const retry = await apiRequest(
+      app.url,
+      "/api/billing/checkout",
+      { method: "POST", headers: { "Idempotency-Key": "billing-past-due-retry-1" }, body },
+      USER_A.token,
+    );
+    expect(retry.status).toBe(201);
+    const next = (await retry.json()) as BillingCheckoutResponse;
+    expect(next.checkout).toMatchObject({ planId: "pro", status: "pending" });
+
+    const completedNext = await apiRequest(
+      app.url,
+      `/api/billing/fake-checkout/${next.checkout.id}/complete`,
+      { method: "POST" },
+      USER_A.token,
+    );
+    expect(completedNext.status).toBe(200);
+    expect(((await completedNext.json()) as BillingStateResponse).subscription).toMatchObject({
+      planId: "pro",
+      status: "active",
+    });
+  });
+
+  it("syncs provider subscription updates without resurrecting a canceled subscription", async () => {
+    const checkout = await subscribe(app);
+    const completed = event("checkout.session.completed", {
+      providerSessionId: `fake_cs_${checkout.checkout.id}`,
+    });
+    expect((await postWebhook(app, completed)).status).toBe(200);
+
+    const subscriptionId = String(app.supabase.billingSubscriptions[0]?.provider_subscription_id);
+    const updated = event("customer.subscription.updated", {
+      providerSubscriptionId: subscriptionId,
+      subscriptionStatus: "active",
+      cancelAtPeriodEnd: true,
+      currentPeriodStart: "2026-11-15T00:00:00.000Z",
+      currentPeriodEnd: "2027-11-15T00:00:00.000Z",
+    });
+    expect((await postWebhook(app, updated)).status).toBe(200);
+    let response = await apiRequest(app.url, "/api/billing/subscription");
+    expect(((await response.json()) as BillingStateResponse).subscription).toMatchObject({
+      status: "active",
+      cancelAtPeriodEnd: true,
+      currentPeriodStart: "2026-11-15T00:00:00.000Z",
+      currentPeriodEnd: "2027-11-15T00:00:00.000Z",
+    });
+
+    const deleted = event("customer.subscription.deleted", { providerSubscriptionId: subscriptionId });
+    expect((await postWebhook(app, deleted)).status).toBe(200);
+
+    const late = event("customer.subscription.updated", {
+      providerSubscriptionId: subscriptionId,
+      subscriptionStatus: "active",
+      cancelAtPeriodEnd: false,
+    });
+    expect((await postWebhook(app, late)).status).toBe(200);
+    response = await apiRequest(app.url, "/api/billing/subscription");
+    expect(((await response.json()) as BillingStateResponse).subscription).toMatchObject({
+      status: "canceled",
+    });
+  });
 });
 
 describe("billing entitlement guards", () => {
-  it("blocks a render that would cross the period allowance and an oversized batch", async () => {
-    const store: BillingStore = {
+  function guardStore(term: "month" | "year", used: number): BillingStore {
+    return {
       getSubscription: vi.fn(async () => ({
         ownerId: "user-guard",
         planId: "creator" as const,
-        term: "month" as const,
+        term,
         status: "active" as const,
         seats: 1,
         currentPeriodStart: "2026-11-01T00:00:00.000Z",
-        currentPeriodEnd: "2026-12-01T00:00:00.000Z",
+        currentPeriodEnd:
+          term === "year" ? "2027-11-01T00:00:00.000Z" : "2026-12-01T00:00:00.000Z",
         cancelAtPeriodEnd: false,
         provider: "fake",
         providerCustomerId: null,
@@ -249,9 +397,12 @@ describe("billing entitlement guards", () => {
       recordEvent: vi.fn(async () => true),
       eventProcessed: vi.fn(async () => false),
       markEventProcessed: vi.fn(async () => undefined),
-      renderCreditsSince: vi.fn(async () => 120),
+      renderCreditsSince: vi.fn(async () => used),
     };
-    const service = createBillingService({
+  }
+
+  function guardService(store: BillingStore) {
+    return createBillingService({
       store,
       plans: DEFAULT_BILLING_PLANS.map((plan) => ({ ...plan })),
       provider: createFakeBillingProvider({
@@ -260,6 +411,10 @@ describe("billing entitlement guards", () => {
       }),
       webhookSecret: SECRET,
     });
+  }
+
+  it("blocks a render that would cross the period allowance and an oversized batch", async () => {
+    const service = guardService(guardStore("month", 120));
 
     await expect(service.assertRenderAllowance("user-guard", 1)).rejects.toMatchObject({
       status: 429,
@@ -269,5 +424,56 @@ describe("billing entitlement guards", () => {
       status: 400,
       code: "BILLING_BATCH_LIMIT",
     });
+  });
+
+  it("meters an annual subscription against twelve monthly render allowances", async () => {
+    const service = guardService(guardStore("year", 120));
+
+    await expect(service.assertRenderAllowance("user-guard", 1)).resolves.toBeUndefined();
+    const state = await service.state("user-guard");
+    expect(state.usage).toMatchObject({ renderCreditsUsed: 120, renderCreditsLimit: 1440 });
+    await expect(service.assertRenderAllowance("user-guard", 1321)).rejects.toMatchObject({
+      status: 429,
+      code: "BILLING_RENDER_QUOTA_EXCEEDED",
+    });
+  });
+});
+
+describe("billing usage metering", () => {
+  it("sums every usage row when the period spans more than one PostgREST page", async () => {
+    const supabase = await startFakeSupabase();
+    try {
+      for (let index = 0; index < 250; index += 1) {
+        supabase.videoUsage.push({
+          id: randomUUID(),
+          owner_id: USER_A.id,
+          project_id: null,
+          render_id: `render-${index}`,
+          status: "settled",
+          credits_counted: 2,
+          created_at: `2026-11-02T00:00:${String(index % 60).padStart(2, "0")}.${String(index).padStart(3, "0")}Z`,
+        });
+      }
+      supabase.videoUsage.push({
+        id: randomUUID(),
+        owner_id: USER_A.id,
+        project_id: null,
+        render_id: "render-before-period",
+        status: "settled",
+        credits_counted: 999,
+        created_at: "2026-10-01T00:00:00.000Z",
+      });
+      const store = createSupabaseBillingStore({
+        url: supabase.url,
+        serviceRoleKey: SERVICE_ROLE_KEY,
+        timeoutMs: 1_000,
+      });
+
+      await expect(
+        store.renderCreditsSince(USER_A.id, "2026-11-01T00:00:00.000Z"),
+      ).resolves.toBe(500);
+    } finally {
+      await supabase.close();
+    }
   });
 });

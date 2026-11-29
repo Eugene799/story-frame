@@ -65,6 +65,8 @@ function plan(overrides: Partial<LongFormPlan> = {}): LongFormPlan {
     assembledAt: null,
     manifestHash: null,
     demo: true,
+    narration: null,
+    render: null,
     ...overrides,
   };
 }
@@ -121,7 +123,7 @@ describe("LongFormPanel", () => {
     render(<LongFormPanel project={PROJECT} dirty={false} getAccessToken={async () => "token"} />);
 
     expect(await screen.findByText("1. Opening")).toBeTruthy();
-    fireEvent.click(screen.getByRole("button", { name: "Rebuild fake outline" }));
+    fireEvent.click(screen.getByRole("button", { name: "Rebuild outline" }));
 
     await waitFor(() =>
       expect(apiMocks.planLongFormProject).toHaveBeenCalledWith("token", PROJECT.id, {
@@ -135,7 +137,7 @@ describe("LongFormPanel", () => {
     fireEvent.click(approve);
     await waitFor(() => expect(apiMocks.approveLongFormOutline).toHaveBeenCalledWith("token", PROJECT.id, 1));
 
-    const generate = await screen.findByRole("button", { name: "Generate fake chapter" });
+    const generate = await screen.findByRole("button", { name: "Generate chapter" });
     fireEvent.click(generate);
     await waitFor(() =>
       expect(apiMocks.generateLongFormChapter).toHaveBeenCalledWith("token", PROJECT.id, "chapter-1", 2),
@@ -147,7 +149,7 @@ describe("LongFormPanel", () => {
       expect(apiMocks.reviewLongFormChapter).toHaveBeenCalledWith("token", PROJECT.id, "chapter-1", 3),
     );
 
-    const assemble = await screen.findByRole("button", { name: "Assemble fake cut" });
+    const assemble = await screen.findByRole("button", { name: "Assemble cut" });
     fireEvent.click(assemble);
     await waitFor(() =>
       expect(apiMocks.assembleLongFormPlan).toHaveBeenCalledWith("token", PROJECT.id, 4),
