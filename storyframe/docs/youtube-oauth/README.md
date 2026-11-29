@@ -57,11 +57,24 @@ production app does not have is a rejection risk and a misrepresentation.
 | F14 | Cookie/analytics tools and consent approach | Privacy | Supabase session uses browser storage. No advertising or third-party analytics script was found. |
 | F15 | Whether Gemini will process user content | Privacy | No Gemini code path. `GEMINI_API_KEY` is present but the API is blocked; not a current provider. |
 | F16 | Whether any human reads YouTube API Data | Privacy | No process exists. The policy states no human review except security, abuse, law, or consent. |
-| F17 | OAuth callback, scopes, token encryption, and token storage | Both | No OAuth code. Proposed callback: `/api/oauth/google/callback`. Proposed scopes are upload, readonly, and analytics readonly. |
+| F17 | OAuth callback, scopes, token encryption, and token storage | Both | No OAuth code. Proposed callback: `/api/oauth/google/callback`. Proposed scopes are upload, readonly, and analytics readonly. See **YouTube OAuth client inputs to supply** below. |
 | F18 | Account-deletion path and verification process | Both | No route. The drafts use an email request placeholder. |
 | F19 | CCPA/CPRA applicability and required notices | Privacy | Not assessed. |
 | F20 | DMCA agent and legal-notice address | Terms | Not set. |
 | F21 | Legal review completed | Both | Not done. |
+
+## YouTube OAuth client inputs to supply
+
+These four inputs block OAuth client setup. They are the blocking subset of F2, F17, and F18.
+Supply the decisions and values; do not create or change Google resources on this packet's
+behalf. Put a client secret in Settings → Project settings → Secrets, never in this file or chat.
+
+| Field | What to supply | Current state | Recommendation |
+| --- | --- | --- | --- |
+| Client type | Confirm that the existing `YOUTUBE_DATA_CLIENT_ID` is a **Web application** OAuth client, or supply a new Web application client ID. Desktop, Android, iOS, Chrome-extension, and TV/Limited-input clients use a different authorization flow. | Client ID present; its type was not inspected. | Web application. It is the type that fits a hosted server-side HTTPS callback and refresh-token storage. |
+| Credential flow | Choose a confidential Web application client with a client secret, or a public client with PKCE. Supply the secret only through project settings. | No `YOUTUBE_DATA_CLIENT_SECRET` is configured. | Confidential client with `YOUTUBE_DATA_CLIENT_SECRET`. For a Web application client, PKCE does not replace the secret. |
+| Redirect URI | Exact production and local callback URLs, plus `APP_ORIGIN`. No wildcard, query string, fragment, or trailing-slash ambiguity. | `APP_ORIGIN` is unset and no callback route exists. | `https://PRODUCTION_DOMAIN/api/oauth/google/callback` and `http://localhost:8787/api/oauth/google/callback`. |
+| Project ownership | Project ID and number; whether `YOUTUBE_DATA_CLIENT_ID` and `YOUTUBE_DATA_API_KEY` belong to it; confirmation that it is the intended production project; consent-screen and YouTube API enablement state. | Ownership, consent state, and API enablement were not inspected. | One production project owning both credentials, with YouTube Data API v3 and YouTube Analytics API enabled. |
 
 ## Providers reflected in the drafts
 
@@ -80,7 +93,7 @@ production app does not have is a rejection risk and a misrepresentation.
 | Resend | Transactional invitation email | Recipient email, invitation link | Planned; no code path. |
 | Google / YouTube | OAuth, uploads, status, analytics | Channel identity, video metadata, OAuth tokens, analytics | Planned; no adapter, client secret, or channel authorization. A read-only Data API key exists for public reads. |
 | DeepL | Text translation | Project text and glossary | Planned; no code path. |
-| ElevenLabs | Localized narration | Narration text and audio | Deferred; SDK and server-only client module installed, no narration wiring. |
+| ElevenLabs | Localized narration | Narration text and audio | Deferred; SDK and server-only client module installed. Read-only voices/subscription check passed 2026-11-29; no narration wiring or synthesis. |
 | Gemini | None | None | Credential present but blocked; no code path. Do not list it unless a feature ships. |
 | SerpApi | Trend data | Search queries | Deferred; no code path. |
 
@@ -114,7 +127,7 @@ consent state remain unverified.
 | `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, `YOUTUBE_API_KEY` (legacy names) | Unset. No service-account JSON, no `gcloud` ADC file. | The repository reads none of these names; the configured `YOUTUBE_DATA_*` names are not in `.env.example` or code. |
 | `APP_ORIGIN` | Unset. | No exact production origin is configured, so the required public policy URL and redirect URI are not defined. |
 | Resend integration | Connected. Domain listing returned HTTP 401: "This API key is restricted to only send emails." `RESEND_API_KEY` is present in project settings. | The sending key is valid for sending but cannot read domains. No `RESEND_FROM_EMAIL` or Resend code path exists, so invitations still cannot send. |
-| ElevenLabs integration | `ELEVENLABS_API_KEY` is present in project settings; the ElevenLabs CLI reported the key is valid. Starter subscription active; 0 of 40,000 monthly characters used. | Credential is ready. The SDK and `server/elevenlabs.ts` client module are installed; no narration wiring or provider call path exists yet. |
+| ElevenLabs integration | `ELEVENLABS_API_KEY` is present in project settings. Live read-only check on 2026-11-29 through `server/elevenlabs.ts`: `client.voices.search()` returned a 10-voice page and `client.user.subscription.get()` returned active Starter with **0 of 40,000** characters used. No synthesis call was made. | The credential, SDK, and server module work end to end for read-only workspace access. TTS, narration wiring, a rate/quota guard, and a live synthesis/error-path check remain. |
 | Stripe integration | Connected; live balance returned in USD; no `STRIPE_SECRET_KEY` visible to this shell. | Account is valid, but the repository adapter is fake-backed and the billing migrations are unapplied. |
 | Cloudflare API token | Token verification returned HTTP 200; account listing returned an empty result; account ID and R2 S3-style keys are present. | Token is valid but may lack account-read scope. R2 was not live-tested here. |
 | Ollama | Key present; `GET /api/tags` returned HTTP 200. | Reaches the provider; no generation call was made. |

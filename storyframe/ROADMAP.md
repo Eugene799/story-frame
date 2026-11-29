@@ -443,7 +443,7 @@ Sources checked: [quota and compliance audits](https://developers.google.com/you
 
 | Integration | Add when | Credential when added |
 | --- | --- | --- |
-| ElevenLabs multilingual TTS | Portuguese localized narration ships. | `ELEVENLABS_API_KEY` present; SDK and server-only client installed; add `eleven_multilingual_v2` and voice IDs when wiring. |
+| ElevenLabs multilingual TTS | Portuguese localized narration ships. | `ELEVENLABS_API_KEY` present; SDK and server-only client installed. Read-only voices/subscription check passed 2026-11-29: 10-voice page, active Starter, 0 of 40,000 characters used, no synthesis. Add `eleven_multilingual_v2` and voice IDs when wiring. |
 | SerpApi Google Trends | Trend data is required. | **New** `SERPAPI_API_KEY`; `engine=google_trends`. |
 | Enterprise SSO / SCIM | An enterprise customer or contract requires SSO/provisioning. | **New** Okta/Entra/Google Workspace SAML metadata or OIDC client ID/secret; SCIM token. |
 
