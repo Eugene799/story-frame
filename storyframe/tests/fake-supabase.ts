@@ -9,16 +9,19 @@ export const SERVICE_ROLE_KEY = "test-service-role-key";
 interface FakeUser {
   token: string;
   id: string;
+  email: string;
 }
 
 export const USER_A: FakeUser = {
   token: "test-session-user-a",
   id: "11111111-1111-4111-8111-111111111111",
+  email: "owner@example.com",
 };
 
 export const USER_B: FakeUser = {
   token: "test-session-user-b",
   id: "22222222-2222-4222-8222-222222222222",
+  email: "member@example.com",
 };
 
 export const EXPIRED_TOKEN = "test-session-expired";
@@ -649,7 +652,11 @@ export async function startFakeSupabase(
           sendJson(response, 401, { message: "invalid JWT" });
           return;
         }
-        sendJson(response, 200, { id: user.id });
+        sendJson(response, 200, {
+          id: user.id,
+          email: user.email,
+          email_confirmed_at: "2026-11-01T00:00:00.000Z",
+        });
         return;
       }
 

@@ -197,6 +197,12 @@ export interface BackupMediaAdapter {
   ): Promise<string>;
 }
 
+export type InvitationActor = {
+  id: string;
+  email?: string;
+  emailVerified?: boolean;
+};
+
 export interface StudioService {
   preferences(ownerId: string): Promise<DiscoveryPreferences | null>;
   putPreferences(ownerId: string, input: unknown): Promise<DiscoveryPreferences>;
@@ -214,7 +220,7 @@ export interface StudioService {
   team(ownerId: string): Promise<TeamMember[]>;
   invite(ownerId: string, input: unknown): Promise<TeamMember & { inviteToken: string }>;
   acceptInvitation(
-    userId: string,
+    actor: InvitationActor,
     input: unknown,
   ): Promise<{ workspaceOwnerId: string; member: TeamMember }>;
   revokeMember(ownerId: string, id: string): Promise<void>;
@@ -793,6 +799,23 @@ export function createStudioService(input: {
     };
   }
 
+  function normalizedEmail(value: unknown): string {
+    return typeof value === "string" ? value.trim().toLowerCase() : "";
+  }
+
+  function revocationGenerationOf(data: Record<string, unknown>): number {
+    const value = data.revocationGeneration;
+    return typeof value === "number" && Number.isInteger(value) && value > 0 ? value : 0;
+  }
+
+  async function workspaceRevocationGeneration(ownerId: string): Promise<number> {
+    let generation = 0;
+    for (const member of await list(ownerId, "team_member")) {
+      generation = Math.max(generation, revocationGenerationOf(member.data));
+    }
+    return generation;
+  }
+
   async function invite(ownerId: string, body: unknown): Promise<TeamMember & { inviteToken: string }> {
     if (!isRecord(body)) throw new ApiError(400, "INVALID_INVITATION", "An invitation must be a JSON object.");
     const email = text(body.email, "email", 254);
@@ -802,6 +825,7 @@ export function createStudioService(input: {
     const role = oneOf(body.role, "role", TEAM_ROLES);
     const inviteToken = randomBytes(24).toString("base64url");
     const expiresAt = new Date(now() + 7 * 24 * 60 * 60 * 1000).toISOString();
+    const revocationGeneration = await workspaceRevocationGeneration(ownerId);
     const row = await input.store.create(
       ownerId,
       "invitation",
@@ -812,6 +836,7 @@ export function createStudioService(input: {
         status: "invited",
         invitedAt: stamp(),
         expiresAt,
+        revocationGeneration,
       },
     );
     return { ...memberFrom({ ...row, data: row.data }), inviteToken };
@@ -835,9 +860,10 @@ export function createStudioService(input: {
   }
 
   async function acceptInvitation(
-    userId: string,
+    actor: InvitationActor,
     body: unknown,
   ): Promise<{ workspaceOwnerId: string; member: TeamMember }> {
+    const userId = actor.id;
     if (!isRecord(body)) throw new ApiError(400, "INVALID_INVITATION", "An invitation acceptance must be a JSON object.");
     const token = text(body.token ?? body.inviteToken, "token", 200);
     const invitation = await input.store.findByRecordKey(
@@ -854,6 +880,15 @@ export function createStudioService(input: {
       }, invitation.version).catch(() => undefined);
       throw new ApiError(410, "INVITATION_EXPIRED", "That invitation has expired.");
     }
+    const invitationEmail = normalizedEmail(invitation.data.email);
+    const actorEmail = normalizedEmail(actor.email);
+    if (actor.emailVerified !== true || !actorEmail || actorEmail !== invitationEmail) {
+      throw new ApiError(
+        403,
+        "INVITATION_IDENTITY_MISMATCH",
+        "Sign in with the verified email address that was invited.",
+      );
+    }
     const workspaceOwnerId = invitation.ownerId;
     const role = oneOf(invitation.data.role, "role", TEAM_ROLES);
     const email = optionalText(invitation.data.email, "email", 254);
@@ -861,6 +896,28 @@ export function createStudioService(input: {
     const existingMember = existingMembership
       ? await input.store.get(workspaceOwnerId, "team_member", String(existingMembership.data.memberId ?? ""))
       : null;
+    const memberKey = `member-${userId}`;
+    const previous = await input.store.findByKey(workspaceOwnerId, "team_member", memberKey);
+    const members = await list(workspaceOwnerId, "team_member");
+    // A revoked member can reappear under a new auth id for the same email, so
+    // fence the invitation by email as well as by the member key.
+    const emailGeneration = members.reduce((generation, member) => {
+      return normalizedEmail(member.data.email) === invitationEmail
+        ? Math.max(generation, revocationGenerationOf(member.data))
+        : generation;
+    }, 0);
+    const targetGeneration = Math.max(
+      emailGeneration,
+      revocationGenerationOf(previous?.data ?? {}),
+      revocationGenerationOf(existingMember?.data ?? {}),
+    );
+    if (revocationGenerationOf(invitation.data) < targetGeneration) {
+      throw new ApiError(
+        403,
+        "INVITATION_STALE",
+        "That invitation was issued before the member was revoked.",
+      );
+    }
     if (existingMember?.data.status === "active" && existingMember.data.userId === userId) {
       // Accepting again is idempotent, but the fresh token is still one-time.
       await input.store.remove(workspaceOwnerId, "invitation", invitation.id);
@@ -872,14 +929,13 @@ export function createStudioService(input: {
     // access, point the membership at it, then activate it. Activating last
     // keeps every earlier failure closed. A failed final invitation delete is
     // safe to retry through the active-member branch above.
-    const memberKey = `member-${userId}`;
     const memberFields = { email, role, userId, expiresAt: null };
-    const previous = await input.store.findByKey(workspaceOwnerId, "team_member", memberKey);
     const prepared = previous
       ? previous
       : await input.store.create(workspaceOwnerId, "team_member", memberKey, {
           ...memberFields,
           status: "invited",
+          revocationGeneration: 0,
           invitedAt:
             typeof invitation.data.invitedAt === "string" ? invitation.data.invitedAt : invitation.createdAt,
         });
@@ -1459,9 +1515,19 @@ export function createStudioService(input: {
           ownerId,
           typeof member.data.email === "string" ? member.data.email : "",
         );
+        // Every issued invitation carries at most the current member high-water
+        // mark, so +1 fences all earlier tokens. A later invitation starts from
+        // the new generation and can revive a member whose email has changed.
+        const nextGeneration = (await workspaceRevocationGeneration(ownerId)) + 1;
         // Access resolution refuses a workspace_member row whose team_member is
         // not active, so a failed cleanup delete below cannot leave access.
-        await input.store.update(ownerId, "team_member", id, { ...member.data, status: "revoked" }, member.version);
+        await input.store.update(
+          ownerId,
+          "team_member",
+          id,
+          { ...member.data, status: "revoked", revocationGeneration: nextGeneration },
+          member.version,
+        );
         if (typeof member.data.userId === "string") {
           const membership = await input.store.findByKey(member.data.userId, "workspace_member", ownerId);
           if (membership) await input.store.remove(member.data.userId, "workspace_member", membership.id);

@@ -2751,7 +2751,7 @@ export function createStoryframeServer(options: ServerOptions = {}): Server {
         return;
       }
       if (segments[1] === "invitations" && segments[2] === "accept" && method === "POST") {
-        sendJson(response, 200, { ok: true, ...(await service.acceptInvitation(user.id, await json())) });
+        sendJson(response, 200, { ok: true, ...(await service.acceptInvitation(user, await json())) });
         return;
       }
       if (segments[1] === "invitations" && method === "POST") {
@@ -2759,7 +2759,7 @@ export function createStoryframeServer(options: ServerOptions = {}): Server {
         return;
       }
       if (segments[1] === "accept" && method === "POST") {
-        sendJson(response, 200, { ok: true, ...(await service.acceptInvitation(user.id, await json())) });
+        sendJson(response, 200, { ok: true, ...(await service.acceptInvitation(user, await json())) });
         return;
       }
       if (segments[1] === "members" && segments[2] && method === "DELETE") {

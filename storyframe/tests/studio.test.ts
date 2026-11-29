@@ -20,6 +20,8 @@ import type {
 import { USER_A, USER_B } from "./fake-supabase";
 import { apiRequest, startTestServer, type TestApp } from "./server-helpers";
 
+const MEMBER_EMAIL = USER_B.email;
+
 function documentFor(): ProjectDocumentV2 {
   const document = emptyDocument("story");
   document.summary = "A test story";
@@ -40,10 +42,10 @@ function documentFor(): ProjectDocumentV2 {
   return document;
 }
 
-async function acceptInvite(app: TestApp, role: "admin" | "editor" | "reviewer", email: string): Promise<TeamMember> {
+async function acceptInvite(app: TestApp, role: "admin" | "editor" | "reviewer"): Promise<TeamMember> {
   const invite = await apiRequest(app.url, "/api/studio/team/invitations", {
     method: "POST",
-    body: JSON.stringify({ email, role }),
+    body: JSON.stringify({ email: MEMBER_EMAIL, role }),
   });
   expect(invite.status).toBe(201);
   const invitation = ((await invite.json()) as { member: TeamMember & { inviteToken: string } }).member;
@@ -77,7 +79,6 @@ async function createProject(app: TestApp, token = USER_A.token): Promise<Projec
  */
 async function acceptInviteWithLeftoverToken(
   app: TestApp,
-  email: string,
 ): Promise<{ project: ProjectRecord; member: TeamMember; invitation: TeamMember & { inviteToken: string } }> {
   app.supabase.failNextTableWrite({
     table: "studio_records",
@@ -88,7 +89,7 @@ async function acceptInviteWithLeftoverToken(
   const project = await createProject(app);
   const invite = await apiRequest(app.url, "/api/studio/team/invitations", {
     method: "POST",
-    body: JSON.stringify({ email, role: "editor" }),
+    body: JSON.stringify({ email: MEMBER_EMAIL, role: "editor" }),
   });
   expect(invite.status).toBe(201);
   const invitation = ((await invite.json()) as { member: TeamMember & { inviteToken: string } }).member;
@@ -101,7 +102,7 @@ async function acceptInviteWithLeftoverToken(
   expect(accepted.status).toBe(503);
   expect((await apiRequest(app.url, `/api/projects/${project.id}`, {}, USER_B.token)).status).toBe(200);
   const team = (await (await apiRequest(app.url, "/api/studio/team")).json()) as { members: TeamMember[] };
-  const member = team.members.find((entry) => entry.email === email && entry.status === "active");
+  const member = team.members.find((entry) => entry.email === MEMBER_EMAIL && entry.status === "active");
   expect(member).toBeTruthy();
   return { project, member: member!, invitation };
 }
@@ -361,7 +362,7 @@ describe("studio fake expansion", () => {
 
     const invite = await apiRequest(app.url, "/api/studio/team/invitations", {
       method: "POST",
-      body: JSON.stringify({ email: "collaborator@example.com", role: "editor" }),
+      body: JSON.stringify({ email: MEMBER_EMAIL, role: "editor" }),
     });
     expect(invite.status).toBe(201);
     const invitation = ((await invite.json()) as { member: TeamMember & { inviteToken: string } }).member;
@@ -423,7 +424,7 @@ describe("studio fake expansion", () => {
     });
 
     const project = await createProject(app);
-    const member = await acceptInvite(app, "editor", "partial-revoke@example.com");
+    const member = await acceptInvite(app, "editor");
     expect((await apiRequest(app.url, `/api/projects/${project.id}`, {}, USER_B.token)).status).toBe(200);
 
     const revoked = await apiRequest(
@@ -476,14 +477,14 @@ describe("studio fake expansion", () => {
     });
 
     const project = await createProject(app);
-    const member = await acceptInvite(app, "editor", "revive-me@example.com");
+    const member = await acceptInvite(app, "editor");
     const revoked = await apiRequest(app.url, `/api/studio/team/members/${member.id}`, { method: "DELETE" });
     expect(revoked.status).toBe(503);
     expect((await apiRequest(app.url, `/api/projects/${project.id}`, {}, USER_B.token)).status).toBe(404);
 
     const invite = await apiRequest(app.url, "/api/studio/team/invitations", {
       method: "POST",
-      body: JSON.stringify({ email: "revive-me@example.com", role: "editor" }),
+      body: JSON.stringify({ email: MEMBER_EMAIL, role: "editor" }),
     });
     expect(invite.status).toBe(201);
     const invitation = ((await invite.json()) as { member: TeamMember & { inviteToken: string } }).member;
@@ -523,7 +524,7 @@ describe("studio fake expansion", () => {
 
   it("revives a cleanly revoked member from a fresh invitation and consumes it", async () => {
     const project = await createProject(app);
-    const member = await acceptInvite(app, "editor", "revive-clean@example.com");
+    const member = await acceptInvite(app, "editor");
     const revoked = await apiRequest(app.url, `/api/studio/team/members/${member.id}`, { method: "DELETE" });
     expect(revoked.status).toBe(200);
     expect((await apiRequest(app.url, `/api/projects/${project.id}`, {}, USER_B.token)).status).toBe(404);
@@ -535,7 +536,7 @@ describe("studio fake expansion", () => {
 
     const invite = await apiRequest(app.url, "/api/studio/team/invitations", {
       method: "POST",
-      body: JSON.stringify({ email: "revive-clean@example.com", role: "editor" }),
+      body: JSON.stringify({ email: MEMBER_EMAIL, role: "editor" }),
     });
     expect(invite.status).toBe(201);
     const invitation = ((await invite.json()) as { member: TeamMember & { inviteToken: string } }).member;
@@ -574,10 +575,7 @@ describe("studio fake expansion", () => {
   });
 
   it("invalidates a pending invitation left by failed cleanup when the member is revoked", async () => {
-    const { project, member, invitation } = await acceptInviteWithLeftoverToken(
-      app,
-      "leftover-token@example.com",
-    );
+    const { project, member, invitation } = await acceptInviteWithLeftoverToken(app);
 
     const revoked = await apiRequest(app.url, `/api/studio/team/members/${member.id}`, { method: "DELETE" });
     expect(revoked.status).toBe(200);
@@ -598,11 +596,83 @@ describe("studio fake expansion", () => {
     expect(((await replay.json()) as { error: { code: string } }).error.code).toBe("INVITATION_NOT_FOUND");
   });
 
-  it("keeps the member active when invitation invalidation fails during revocation", async () => {
-    const { project, member, invitation } = await acceptInviteWithLeftoverToken(
-      app,
-      "invalidate-failure@example.com",
+  it("rejects a pre-revocation token even when its invitation row survives", async () => {
+    const { project, member, invitation } = await acceptInviteWithLeftoverToken(app);
+
+    const revoked = await apiRequest(app.url, `/api/studio/team/members/${member.id}`, { method: "DELETE" });
+    expect(revoked.status).toBe(200);
+
+    // Simulate a missed revocation cleanup: the invitation still looks live,
+    // but the member's generation has moved past it.
+    const leftover = app.supabase.studioRecords.find(
+      (record) => record.kind === "invitation" && record.id === invitation.id,
     );
+    (leftover!.data as Record<string, unknown>).status = "invited";
+
+    const replay = await apiRequest(
+      app.url,
+      "/api/studio/team/accept",
+      { method: "POST", body: JSON.stringify({ token: invitation.inviteToken }) },
+      USER_B.token,
+    );
+    expect(replay.status).toBe(403);
+    expect(((await replay.json()) as { error: { code: string } }).error.code).toBe("INVITATION_STALE");
+    expect((await apiRequest(app.url, `/api/projects/${project.id}`, {}, USER_B.token)).status).toBe(404);
+  });
+
+  it("rejects an old-email token after the verified email changes", async () => {
+    const newEmail = "changed-member@example.com";
+    try {
+      const { invitation } = await acceptInviteWithLeftoverToken(app);
+      USER_B.email = newEmail;
+
+      const replay = await apiRequest(
+        app.url,
+        "/api/studio/team/accept",
+        { method: "POST", body: JSON.stringify({ token: invitation.inviteToken }) },
+        USER_B.token,
+      );
+      expect(replay.status).toBe(403);
+      expect(((await replay.json()) as { error: { code: string } }).error.code).toBe(
+        "INVITATION_IDENTITY_MISMATCH",
+      );
+    } finally {
+      USER_B.email = MEMBER_EMAIL;
+    }
+  });
+
+  it("revives a member whose verified email changed through a fresh invitation", async () => {
+    const newEmail = "changed-member@example.com";
+    try {
+      const project = await createProject(app);
+      const member = await acceptInvite(app, "editor");
+      USER_B.email = newEmail;
+
+      const revoked = await apiRequest(app.url, `/api/studio/team/members/${member.id}`, { method: "DELETE" });
+      expect(revoked.status).toBe(200);
+
+      const invite = await apiRequest(app.url, "/api/studio/team/invitations", {
+        method: "POST",
+        body: JSON.stringify({ email: newEmail, role: "editor" }),
+      });
+      expect(invite.status).toBe(201);
+      const fresh = ((await invite.json()) as { member: TeamMember & { inviteToken: string } }).member;
+      const accepted = await apiRequest(
+        app.url,
+        "/api/studio/team/accept",
+        { method: "POST", body: JSON.stringify({ token: fresh.inviteToken }) },
+        USER_B.token,
+      );
+      expect(accepted.status).toBe(200);
+      expect(((await accepted.json()) as { member: TeamMember }).member.email).toBe(newEmail);
+      expect((await apiRequest(app.url, `/api/projects/${project.id}`, {}, USER_B.token)).status).toBe(200);
+    } finally {
+      USER_B.email = MEMBER_EMAIL;
+    }
+  });
+
+  it("keeps the member active when invitation invalidation fails during revocation", async () => {
+    const { project, member, invitation } = await acceptInviteWithLeftoverToken(app);
     app.supabase.failNextTableWrite({
       table: "studio_records",
       method: "PATCH",
@@ -658,8 +728,7 @@ describe("studio fake expansion", () => {
     });
 
     const project = await createProject(app);
-    const email = `recover-${kind}@example.com`;
-    const member = await acceptInvite(app, "editor", email);
+    const member = await acceptInvite(app, "editor");
     const revoked = await apiRequest(app.url, `/api/studio/team/members/${member.id}`, { method: "DELETE" });
     expect(revoked.status).toBe(503);
     expect((await apiRequest(app.url, `/api/projects/${project.id}`, {}, USER_B.token)).status).toBe(404);
@@ -673,7 +742,7 @@ describe("studio fake expansion", () => {
 
     const invite = await apiRequest(app.url, "/api/studio/team/invitations", {
       method: "POST",
-      body: JSON.stringify({ email, role: "editor" }),
+      body: JSON.stringify({ email: MEMBER_EMAIL, role: "editor" }),
     });
     expect(invite.status).toBe(201);
     const invitation = ((await invite.json()) as { member: TeamMember & { inviteToken: string } }).member;
@@ -739,7 +808,7 @@ describe("studio fake expansion", () => {
 
     const invite = await apiRequest(app.url, "/api/studio/team/invitations", {
       method: "POST",
-      body: JSON.stringify({ email: "media-editor@example.com", role: "editor" }),
+      body: JSON.stringify({ email: MEMBER_EMAIL, role: "editor" }),
     });
     const invitation = ((await invite.json()) as { member: TeamMember & { inviteToken: string } }).member;
     const accepted = await apiRequest(
@@ -799,7 +868,7 @@ describe("studio fake expansion", () => {
 
   it("forbids even an admin from deleting the project or spending owner credits", async () => {
     const project = await createProject(app);
-    const member = await acceptInvite(app, "admin", "spending-admin@example.com");
+    const member = await acceptInvite(app, "admin");
     expect(member.status).toBe("active");
 
     const deleted = await apiRequest(
@@ -849,7 +918,7 @@ describe("studio fake expansion", () => {
 
   it("refuses reviewer publications and templates from a shared project", async () => {
     const project = await createProject(app);
-    await acceptInvite(app, "reviewer", "reviewer-bypass@example.com");
+    await acceptInvite(app, "reviewer");
 
     const publication = await apiRequest(
       app.url,
@@ -887,7 +956,7 @@ describe("studio fake expansion", () => {
 
   it("rechecks the role before confirming a shared-project publication", async () => {
     const project = await createProject(app);
-    await acceptInvite(app, "editor", "editor-publisher@example.com");
+    await acceptInvite(app, "editor");
 
     const accountResponse = await apiRequest(
       app.url,
@@ -957,7 +1026,7 @@ describe("studio fake expansion", () => {
 
   it("keeps API-key project access owner-only, never workspace membership", async () => {
     const project = await createProject(app);
-    await acceptInvite(app, "editor", "api-editor@example.com");
+    await acceptInvite(app, "editor");
     expect((await apiRequest(app.url, `/api/projects/${project.id}`, {}, USER_B.token)).status).toBe(200);
 
     const created = await apiRequest(
@@ -993,7 +1062,7 @@ describe("studio fake expansion", () => {
 
   it("keeps reviewers read-only while allowing comments and approvals", async () => {
     const project = await createProject(app);
-    await acceptInvite(app, "reviewer", "review-only@example.com");
+    await acceptInvite(app, "reviewer");
 
     expect((await apiRequest(app.url, `/api/projects/${project.id}`, {}, USER_B.token)).status).toBe(200);
     for (const request of [
@@ -1054,7 +1123,7 @@ describe("studio fake expansion", () => {
       body: JSON.stringify({ title: project.title, document, version: project.version }),
     });
     expect(saved.status).toBe(200);
-    await acceptInvite(app, "editor", "backup-editor@example.com");
+    await acceptInvite(app, "editor");
 
     const backup = await apiRequest(
       app.url,

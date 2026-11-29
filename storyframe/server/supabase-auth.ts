@@ -16,6 +16,9 @@ export class SupabaseAuthError extends Error {
 
 export interface AuthenticatedUser {
   id: string;
+  /** Normalized verified email, when Supabase returns one. */
+  email?: string;
+  emailVerified?: boolean;
 }
 
 export interface SupabaseAuth {
@@ -79,8 +82,11 @@ export function createSupabaseAuth(options: SupabaseAuthOptions): SupabaseAuth {
       if (typeof id !== "string" || !USER_ID_PATTERN.test(id)) {
         throw new SupabaseAuthError("AUTH_UNAVAILABLE", 503, "Supabase returned an invalid user identity.");
       }
+      const email = typeof record?.email === "string" ? record.email.trim().toLowerCase() : "";
+      const confirmedAt = record?.email_confirmed_at ?? record?.confirmed_at;
+      const emailVerified = typeof confirmedAt === "string" && confirmedAt.length > 0;
 
-      return { id };
+      return { id, ...(email ? { email } : {}), emailVerified };
     },
   };
 }

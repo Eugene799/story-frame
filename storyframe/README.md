@@ -1295,10 +1295,13 @@ fake slices. All external adapters are local and named `fake`:
   limits still apply on restore.
 - **16B teams/review:** expiring invitations, roles, revocation, project comments,
   and approvals bound to the exact document fingerprint. `POST /api/studio/team/accept`
-  consumes an invitation token and writes both the workspace member record and
-  the invitee's workspace membership. Project reads, writes, revisions, media,
-  child resources, planning/status, narration, spend views, exports, backups,
-  and the project list then resolve through the workspace owner. Access
+  requires the signed-in user's verified email to match the invitation, rejects
+  tokens issued before a member revoke through a workspace revocation generation,
+  and then consumes the invitation token and writes both the workspace member
+  record and the invitee's workspace membership. Project reads, writes,
+  revisions, media, child resources, planning/status, narration, spend views,
+  exports, backups, and the project list then resolve through the workspace
+  owner. Access
   requires the authoritative `team_member` row to be active, so a revoked
   member loses access immediately even if the `workspace_member` cleanup
   delete fails; revoking also invalidates pending invitations for that
