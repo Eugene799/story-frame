@@ -34,6 +34,31 @@ import {
   type ProjectSpendStore,
 } from "./spend";
 import {
+  createSupabaseProjectCreditStore,
+  type ProjectCreditStore,
+} from "./credits";
+import type { ProjectCreditResponse } from "../shared/credit-contract";
+import {
+  createBillingService,
+  createSupabaseBillingStore,
+  parseBillingCheckoutRequest,
+  type BillingService,
+} from "./billing";
+import { loadBillingPlans } from "./billing-plans";
+import { createFakeBillingProvider } from "./fake-billing";
+import type { BillingStateResponse } from "../shared/billing-contract";
+import { createStudioService, type BackupMediaAdapter, type StudioService } from "./studio";
+import {
+  createProjectAccessStore,
+  ownerProjectAccess,
+  projectAccessContext,
+  type ProjectAccess,
+  type ProjectAccessContext,
+  type ProjectAccessResolver,
+} from "./project-access";
+import { createSupabaseStudioStore } from "./studio-store";
+import { createFakeStudioProviders } from "./fake-studio";
+import {
   PROJECT_LIMITS,
   PROJECT_LIST_LIMIT,
   PROJECT_NOT_FOUND_MESSAGE,
@@ -78,7 +103,7 @@ import {
 } from "./ad-concepts";
 import { manifestMediaIds, mergeAdConceptScenes } from "./ad-concept-project";
 import { AD_CONCEPT_LIMITS, type ProductAdVariantExport } from "../shared/ad-concept-contract";
-import type { VideoUsageSummary } from "../shared/video-contract";
+import { VIDEO_CREDITS_PER_SECOND, type VideoUsageSummary } from "../shared/video-contract";
 import { ApiError } from "./api-error";
 import type { MediaKind, MediaRecord } from "../shared/media-contract";
 import type { ProductRecord } from "../shared/product-contract";
@@ -122,11 +147,88 @@ import {
 } from "./media";
 import { R2Error, createR2Client, type R2Client } from "./r2";
 import {
+  createSupabaseFootageStore,
+  footageLimitsView,
+  footageObjectKey,
+  footageReferenceId,
+  isFootageContentType,
+  measureFootage,
+  parseFootageComplete,
+  parseFootageInitiate,
+  type FootageMeasurement,
+  type FootageStore,
+} from "./footage";
+import type { FootageContentType, FootageSource } from "../shared/footage-contract";
+import {
   createSupabaseR2UsageStore,
   recordR2UsageBestEffort,
   type R2UsageStore,
 } from "./r2-usage";
 import { DEEPGRAM_PREVIEW_TEXT, loadDeepgramSettings, synthesizeSpeech } from "./deepgram";
+import {
+  applyTranscriptCorrection,
+  correctionRequestSha256,
+  createSupabaseFootageTranscriptStore,
+  transcriptionRequestSha256,
+  transcriptContentSha256,
+  type FootageTranscriptStore,
+} from "./footage-transcript";
+import {
+  DEEPGRAM_STT_OPTION_FINGERPRINT,
+  transcribeDeepgram,
+  transcriptCostUsd,
+} from "./deepgram-stt";
+import {
+  DEEPGRAM_STT_RATE_VERSION,
+  type TranscriptCorrectionInput,
+} from "../shared/transcript-contract";
+import {
+  buildClipProposalPrompt,
+  ClipProposalInvalidError,
+  generateClipProposals,
+  withRevisionWarning,
+} from "./clip-proposals";
+import {
+  createSupabaseClipProposalStore,
+  type ClipProposalStore,
+} from "./footage-clip-proposals";
+import {
+  CLIP_PROPOSAL_MAX_INSTRUCTION_CHARS,
+  type ClipProposalGenerationRequest,
+  type ClipProposalResponse,
+  type ClipProposalListResponse,
+} from "../shared/clip-proposal-contract";
+import {
+  parseClipExportBatchInput,
+  parseClipExportInput,
+  planClipExport,
+} from "./clip-export";
+import {
+  createClipExportService,
+  createSupabaseClipExportStore,
+  type ClipExportService,
+} from "./clip-exports";
+import {
+  buildEditPlan,
+  createSupabaseEditPlanStore,
+  parseEditPlanApplyRequest,
+  parseEditPlanInput,
+  projectFingerprint,
+  type EditPlanStore,
+} from "./edit-plans";
+import type {
+  EditPlanApplyResponse,
+  EditPlanResponse,
+} from "../shared/edit-plan-contract";
+import type {
+  ClipExportBatchResponse,
+  ClipExportBatchResult,
+  ClipExportDetailResponse,
+  ClipExportFraming,
+  ClipExportListResponse,
+  ClipExportPlaybackResponse,
+  ClipExportResponse,
+} from "../shared/clip-export-contract";
 import {
   createSupabaseNarrationUsageStore,
   type NarrationUsageStore,
@@ -228,6 +330,9 @@ const CHILD_RESOURCES = new Set(["scenes", "sources", "claims", "proposals", "jo
 const PROJECT_REVISIONS_LIMIT = 20;
 const USAGE_PAGE_SIZE = 20;
 const PLANNING_BODY_BYTES = 8 * 1024;
+// Backups carry base64 media bytes in the JSON bundle. The per-media and
+// per-object limits still apply on restore; this only bounds the envelope.
+const STUDIO_BACKUP_BODY_BYTES = 32 * 1024 * 1024;
 const IDEMPOTENCY_KEY_PATTERN = /^[A-Za-z0-9._:-]{8,128}$/;
 /** Passed to an advance that holds no stored claim, so it has no deadline to hit. */
 const NO_ROW_DEADLINE = new AbortController().signal;
@@ -244,6 +349,8 @@ const ABANDONED_MESSAGE =
 export interface ServerOptions {
   env?: NodeJS.ProcessEnv;
   fetchImpl?: typeof fetch;
+  /** Keep the fake provider out of R2's fetch path in route tests. */
+  sttFetchImpl?: typeof fetch;
   now?: () => number;
   logger?: { error(message: string): void };
   /** DNS resolver for stock import checks; tests inject a deterministic one. */
@@ -452,6 +559,58 @@ function readJsonBody(request: IncomingMessage, maxBytes: number): Promise<unkno
   });
 }
 
+function readRawBody(request: IncomingMessage, maxBytes: number): Promise<string> {
+  const contentType = String(request.headers["content-type"] ?? "").toLowerCase();
+  if (!contentType.includes("application/json")) {
+    throw new HttpError(415, "UNSUPPORTED_MEDIA_TYPE", "Content-Type must be application/json.");
+  }
+  const declaredLength = Number(request.headers["content-length"] ?? "0");
+  if (Number.isFinite(declaredLength) && declaredLength > maxBytes) {
+    throw new HttpError(413, "BODY_TOO_LARGE", `Request body must be at most ${maxBytes} bytes.`);
+  }
+  return new Promise((resolve, reject) => {
+    const chunks: Buffer[] = [];
+    let total = 0;
+    let settled = false;
+    request.on("data", (chunk: Buffer | string) => {
+      if (settled) return;
+      const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      total += buffer.length;
+      if (total > maxBytes) {
+        settled = true;
+        reject(new HttpError(413, "BODY_TOO_LARGE", `Request body must be at most ${maxBytes} bytes.`));
+        request.resume();
+        return;
+      }
+      chunks.push(buffer);
+    });
+    request.on("aborted", () => {
+      if (settled) return;
+      settled = true;
+      reject(new HttpError(400, "INVALID_BODY", "The request body was interrupted."));
+    });
+    request.on("close", () => {
+      if (settled) return;
+      settled = true;
+      reject(new HttpError(400, "INVALID_BODY", "The request body was interrupted."));
+    });
+    request.on("end", () => {
+      if (settled) return;
+      settled = true;
+      if (total === 0) {
+        reject(new HttpError(400, "INVALID_BODY", "A JSON request body is required."));
+        return;
+      }
+      resolve(Buffer.concat(chunks).toString("utf8"));
+    });
+    request.on("error", () => {
+      if (settled) return;
+      settled = true;
+      reject(new HttpError(400, "INVALID_BODY", "Could not read the request body."));
+    });
+  });
+}
+
 function parsePlanningStart(body: unknown, currentVersion: number): PlanningStartRequest {
   if (!body || typeof body !== "object" || Array.isArray(body)) {
     throw new HttpError(400, "INVALID_PLANNING_REQUEST", "Request body must be a JSON object.");
@@ -495,6 +654,44 @@ function parsePlanningStart(body: unknown, currentVersion: number): PlanningStar
   return { route: record.route as PlanningRoute, instruction, baseVersion };
 }
 
+function parseClipProposalStart(body: unknown): ClipProposalGenerationRequest {
+  if (typeof body !== "object" || body === null || Array.isArray(body)) {
+    throw new HttpError(400, "INVALID_CLIP_PROPOSAL_REQUEST", "Request body must be a JSON object.");
+  }
+  const record = body as Record<string, unknown>;
+  for (const key of Object.keys(record)) {
+    if (key !== "baseRevision" && key !== "instruction") {
+      throw new HttpError(
+        400,
+        "UNEXPECTED_FIELD",
+        "Request body may only contain baseRevision and instruction.",
+      );
+    }
+  }
+  if (
+    typeof record.baseRevision !== "number" ||
+    !Number.isInteger(record.baseRevision) ||
+    record.baseRevision < 1
+  ) {
+    throw new HttpError(400, "INVALID_CLIP_PROPOSAL_REQUEST", "baseRevision must be a positive integer.");
+  }
+  let instruction = "";
+  if (record.instruction !== undefined && record.instruction !== null) {
+    if (typeof record.instruction !== "string") {
+      throw new HttpError(400, "INVALID_CLIP_PROPOSAL_REQUEST", "instruction must be a string.");
+    }
+    instruction = record.instruction.trim();
+    if (instruction.length > CLIP_PROPOSAL_MAX_INSTRUCTION_CHARS) {
+      throw new HttpError(
+        400,
+        "INVALID_CLIP_PROPOSAL_REQUEST",
+        `instruction must be at most ${CLIP_PROPOSAL_MAX_INSTRUCTION_CHARS} characters.`,
+      );
+    }
+  }
+  return { baseRevision: record.baseRevision, instruction };
+}
+
 function validateTestBody(body: unknown, config: AppConfig): { modelId: string; prompt: string } {
   if (!body || typeof body !== "object" || Array.isArray(body)) {
     throw new HttpError(400, "INVALID_BODY", "Request body must be a JSON object.");
@@ -533,6 +730,7 @@ export function createStoryframeServer(options: ServerOptions = {}): Server {
   const log = options.logger ?? console;
   const now = options.now ?? (() => Date.now());
   const fetchImpl = options.fetchImpl;
+  const sttFetchImpl = options.sttFetchImpl ?? fetchImpl;
   const recentRequestsByUser = new Map<string, number[]>();
   const inFlightByUser = new Map<string, number>();
   // One image generation per account at a time, so a double submit cannot
@@ -577,6 +775,54 @@ export function createStoryframeServer(options: ServerOptions = {}): Server {
           url: config.supabaseUrl,
           serviceRoleKey: config.supabaseServiceRoleKey,
           timeoutMs: config.authTimeoutMs,
+        })
+      : null;
+  const creditStore: ProjectCreditStore | null =
+    config.supabaseUrl && config.supabaseServiceRoleKey
+      ? createSupabaseProjectCreditStore({
+          url: config.supabaseUrl,
+          serviceRoleKey: config.supabaseServiceRoleKey,
+          timeoutMs: config.authTimeoutMs,
+        })
+      : null;
+
+  const studioStore =
+    config.supabaseUrl && config.supabaseServiceRoleKey
+      ? createSupabaseStudioStore({
+          url: config.supabaseUrl,
+          serviceRoleKey: config.supabaseServiceRoleKey,
+          timeoutMs: config.authTimeoutMs,
+        })
+      : null;
+  // Project rows stay owner-scoped. Accepted workspace members get an
+  // effective-owner lookup, so every existing project route keeps its owner
+  // check while a member can read/update the shared project.
+  const projectAccess = projectStore && studioStore ? createProjectAccessStore(projectStore, studioStore) : projectStore;
+
+  const billingPlans = loadBillingPlans(options.env ?? process.env);
+  const billingEnv = options.env ?? process.env;
+  const billingFakeProvider = billingEnv.BILLING_FAKE_PROVIDER?.trim() === "true";
+  const billingWebhookSecret = billingEnv.BILLING_WEBHOOK_SECRET?.trim() || null;
+  const billingStore =
+    config.supabaseUrl && config.supabaseServiceRoleKey
+      ? createSupabaseBillingStore({
+          url: config.supabaseUrl,
+          serviceRoleKey: config.supabaseServiceRoleKey,
+          timeoutMs: config.authTimeoutMs,
+        })
+      : null;
+  const billing: BillingService | null =
+    billingStore && billingFakeProvider && billingWebhookSecret
+      ? createBillingService({
+          store: billingStore,
+          plans: billingPlans,
+          provider: createFakeBillingProvider({
+            webhookSecret: billingWebhookSecret,
+            checkoutBaseUrl: billingEnv.APP_ORIGIN?.trim() || "http://localhost:8787",
+          }),
+          webhookSecret: billingWebhookSecret,
+          now,
+          logger: log,
         })
       : null;
 
@@ -638,6 +884,51 @@ export function createStoryframeServer(options: ServerOptions = {}): Server {
         })
       : null;
 
+  // Footage rows live in migration 29. The store is created independently of
+  // media so a deployment without that migration still serves media normally.
+  const footageStore: FootageStore | null =
+    config.supabaseUrl && config.supabaseServiceRoleKey
+      ? createSupabaseFootageStore({
+          url: config.supabaseUrl,
+          serviceRoleKey: config.supabaseServiceRoleKey,
+          timeoutMs: config.authTimeoutMs,
+        })
+      : null;
+
+  const footageTranscriptStore: FootageTranscriptStore | null =
+    config.supabaseUrl && config.supabaseServiceRoleKey
+      ? createSupabaseFootageTranscriptStore({
+          url: config.supabaseUrl,
+          serviceRoleKey: config.supabaseServiceRoleKey,
+          timeoutMs: config.authTimeoutMs,
+        })
+      : null;
+
+  const clipProposalStore: ClipProposalStore | null =
+    config.supabaseUrl && config.supabaseServiceRoleKey
+      ? createSupabaseClipProposalStore({
+          url: config.supabaseUrl,
+          serviceRoleKey: config.supabaseServiceRoleKey,
+          timeoutMs: config.authTimeoutMs,
+        })
+      : null;
+
+  const clipExportStore: ReturnType<typeof createSupabaseClipExportStore> | null =
+    config.supabaseUrl && config.supabaseServiceRoleKey
+      ? createSupabaseClipExportStore({
+          url: config.supabaseUrl,
+          serviceRoleKey: config.supabaseServiceRoleKey,
+          timeoutMs: config.authTimeoutMs,
+        })
+      : null;
+  const editPlanStore: EditPlanStore | null =
+    config.supabaseUrl && config.supabaseServiceRoleKey
+      ? createSupabaseEditPlanStore({
+          url: config.supabaseUrl,
+          serviceRoleKey: config.supabaseServiceRoleKey,
+          timeoutMs: config.authTimeoutMs,
+        })
+      : null;
   const modelHealth: ModelHealthStore | null =
     config.supabaseUrl && config.supabaseServiceRoleKey
       ? createSupabaseModelHealthStore({
@@ -648,6 +939,91 @@ export function createStoryframeServer(options: ServerOptions = {}): Server {
       : null;
 
   const mediaObjects: R2Client | null = config.r2 ? createR2Client(config.r2, { fetchImpl, now }) : null;
+
+  const studioBackupMedia: BackupMediaAdapter | undefined = mediaStore && mediaObjects
+    ? {
+        read: async (ownerId, projectId, mediaId) => {
+          const stored = await mediaStore.get(ownerId, projectId, mediaId);
+          if (!stored || stored.media.status !== "ready") return null;
+          const bytes = await mediaObjects.get(stored.objectKey);
+          if (!bytes) return null;
+          return {
+            kind: stored.media.kind,
+            contentType: stored.media.contentType,
+            byteSize: bytes.length,
+            sha256: createHash("sha256").update(bytes).digest("hex"),
+            dataBase64: bytes.toString("base64"),
+          };
+        },
+        write: async (ownerId, projectId, media) => {
+          const mediaId = newMediaId();
+          const objectKey = mediaObjectKey(ownerId, mediaId);
+          const upload = mediaObjects.presignPut(objectKey, config.media.uploadUrlSeconds);
+          const uploadExpiresAt = new Date(
+            now() + Math.min(config.media.uploadTtlMs, config.media.uploadUrlSeconds * 1000),
+          ).toISOString();
+          await mediaStore.createPending(ownerId, projectId, {
+            id: mediaId,
+            kind: media.kind,
+            contentType: media.contentType,
+            byteSize: media.byteSize,
+            sceneKey: null,
+            objectKey,
+            uploadExpiresAt,
+            provenance: null,
+          });
+          try {
+            const bytes = Buffer.from(media.dataBase64, "base64");
+            const put = await (fetchImpl ?? fetch)(upload.url, {
+              method: "PUT",
+              headers: { "Content-Type": media.contentType },
+              body: new Uint8Array(bytes),
+              signal: AbortSignal.timeout(config.image.downloadTimeoutMs),
+            });
+            if (!put.ok) throw new Error("Backup media upload was rejected.");
+            const head = await mediaObjects.head(objectKey);
+            if (!head) throw new Error("Backup media was not stored.");
+            const ready = await mediaStore.markReady(ownerId, projectId, mediaId, {
+              contentType: media.contentType,
+              byteSize: head.byteSize,
+            });
+            if (!ready) throw new Error("Backup media row changed during restore.");
+            return mediaId;
+          } catch (error) {
+            await mediaStore.markDeleted(ownerId, projectId, mediaId).catch(() => undefined);
+            await mediaObjects.delete(objectKey).catch(() => undefined);
+            throw error;
+          }
+        },
+      }
+    : undefined;
+  const studio: StudioService | null =
+    studioStore && projectStore && projectAccess
+      ? createStudioService({
+          store: studioStore,
+          projects: projectAccess,
+          ownerProjects: projectStore,
+          providers: createFakeStudioProviders(),
+          backupMedia: studioBackupMedia,
+          now,
+        })
+      : null;
+  const clipExports: ClipExportService | null =
+    clipExportStore && mediaStore && projectAccess && mediaObjects
+      ? createClipExportService({
+          store: clipExportStore,
+          media: mediaStore,
+          projects: projectAccess,
+          objects: mediaObjects,
+          settings: loadJson2VideoSettings(options.env ?? process.env),
+          limits: config.video,
+          mediaLimits: config.media,
+          claimRow: rowClaimer("clip-row", "CLIP_ROW"),
+          fetchImpl,
+          now,
+          logger: log,
+        })
+      : null;
 
   const imageStore: ImageGenerationStore | null =
     config.supabaseUrl && config.supabaseServiceRoleKey
@@ -692,12 +1068,12 @@ export function createStoryframeServer(options: ServerOptions = {}): Server {
   // The service exists without a provider key so listing, reading, playback and
   // deletion keep working; only submission refuses when the key is absent.
   const videoExports: VideoExportService | null =
-    videoExportStore && mediaStore && narrationStore && projectStore && mediaObjects
+    videoExportStore && mediaStore && narrationStore && projectAccess && mediaObjects
       ? createVideoExportService({
           store: videoExportStore,
           media: mediaStore,
           narration: narrationStore,
-          projects: projectStore,
+          projects: projectAccess,
           objects: mediaObjects,
           settings: loadJson2VideoSettings(options.env ?? process.env),
           limits: config.video,
@@ -915,6 +1291,19 @@ export function createStoryframeServer(options: ServerOptions = {}): Server {
     : null;
   if (videoJobs) server.on("close", () => videoJobs.stop());
 
+  // Clip exports use the same durable render/job shape and credit window.
+  const clipJobs = clipExports
+    ? startJobScheduler({
+        label: "clip",
+        code: "CLIP_SWEEP",
+        intervalMs: config.video.sweepIntervalMs,
+        run: () => clipExports.sweep(),
+        lease: jobLeaseFor("clip-sweep"),
+        logger: log,
+      })
+    : null;
+  if (clipJobs) server.on("close", () => clipJobs.stop());
+
   // A lip sync is advanced by its sweep too, so a restart resumes a paid task
   // and a GET never triggers a provider call.
   const lipsyncJobs = lipsync
@@ -986,6 +1375,21 @@ export function createStoryframeServer(options: ServerOptions = {}): Server {
 
     if (path === "/api/profile") {
       await handleProfile(request, response);
+      return;
+    }
+
+    if (path === "/api/billing/webhook" || path.startsWith("/api/billing/")) {
+      await handleBilling(request, response, path);
+      return;
+    }
+
+    if (path.startsWith("/api/public/")) {
+      await handlePublicApi(request, response, path);
+      return;
+    }
+
+    if (path === "/api/studio" || path.startsWith("/api/studio/")) {
+      await handleStudio(request, response, path);
       return;
     }
 
@@ -1145,6 +1549,18 @@ export function createStoryframeServer(options: ServerOptions = {}): Server {
   }
 
   function requireProjects(): ProjectStore {
+    if (!projectAccess) {
+      throw new HttpError(
+        503,
+        "PROJECTS_NOT_CONFIGURED",
+        "The project store is not configured on the server. Set SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY.",
+      );
+    }
+    return projectAccess;
+  }
+
+  /** Public API keys are owner-scoped by definition; they never use workspace membership. */
+  function requireOwnedProjects(): ProjectStore {
     if (!projectStore) {
       throw new HttpError(
         503,
@@ -1164,6 +1580,39 @@ export function createStoryframeServer(options: ServerOptions = {}): Server {
       );
     }
     return spendStore;
+  }
+
+  function requireCredits(): ProjectCreditStore {
+    if (!creditStore) {
+      throw new HttpError(
+        503,
+        "CREDITS_UNAVAILABLE",
+        "The project credit store is not configured on the server. Set SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY.",
+      );
+    }
+    return creditStore;
+  }
+
+  function requireStudio(): StudioService {
+    if (!studio) {
+      throw new HttpError(
+        503,
+        "STUDIO_UNAVAILABLE",
+        "The studio store is not configured on the server. Set SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY.",
+      );
+    }
+    return studio;
+  }
+
+  function requireBilling(): BillingService {
+    if (!billing) {
+      throw new HttpError(
+        503,
+        "BILLING_DISABLED",
+        "Billing is not configured. Set BILLING_FAKE_PROVIDER=true and BILLING_WEBHOOK_SECRET for the local fake provider.",
+      );
+    }
+    return billing;
   }
 
   function requireCatalog(): ProductStore {
@@ -1208,6 +1657,61 @@ export function createStoryframeServer(options: ServerOptions = {}): Server {
       );
     }
     return mediaStore;
+  }
+
+  function requireFootage(): FootageStore {
+    if (!footageStore) {
+      throw new HttpError(
+        503,
+        "FOOTAGE_NOT_CONFIGURED",
+        "Footage ingest is not configured on the server. Set SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY.",
+      );
+    }
+    return footageStore;
+  }
+
+  function requireFootageTranscripts(): FootageTranscriptStore {
+    if (!footageTranscriptStore) {
+      throw new HttpError(
+        503,
+        "TRANSCRIPT_NOT_CONFIGURED",
+        "Footage transcription is not configured on the server. Set SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY.",
+      );
+    }
+    return footageTranscriptStore;
+  }
+
+  function requireClipProposals(): ClipProposalStore {
+    if (!clipProposalStore) {
+      throw new HttpError(
+        503,
+        "CLIP_PROPOSAL_NOT_CONFIGURED",
+        "Clip proposals are not configured on the server. Set SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY.",
+      );
+    }
+    return clipProposalStore;
+  }
+
+  function requireEditPlans(): EditPlanStore {
+    if (!editPlanStore) {
+      throw new HttpError(
+        503,
+        "EDIT_PLAN_STORE_UNAVAILABLE",
+        "Edit plans are not configured on the server. Set SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY.",
+      );
+    }
+    return editPlanStore;
+  }
+
+  function requireClipExports(): ClipExportService {
+    if (!clipExports) {
+      throw new HttpError(
+        503,
+        "CLIP_EXPORT_UNAVAILABLE",
+        "Clip export is not configured on the server. Set SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY, JSON2VIDEO_API_KEY, and the R2 keys.",
+      );
+    }
+    return clipExports;
   }
 
   function requireVideoExports(): VideoExportService {
@@ -2083,6 +2587,420 @@ export function createStoryframeServer(options: ServerOptions = {}): Server {
       await discardMedia(store, objects, user.id, projectId, mediaId, objectKey);
       throw error;
     }
+  }
+
+  async function handleStudio(
+    request: IncomingMessage,
+    response: ServerResponse,
+    path: string,
+  ): Promise<void> {
+    const service = requireStudio();
+    checkOrigin(request);
+    const user = await authenticate(request);
+    const method = request.method ?? "GET";
+    const url = new URL(request.url ?? path, "http://localhost");
+    const segments = path.replace(/^\/api\/studio\/?/, "").split("/").filter(Boolean);
+    let cachedBody: Promise<unknown> | null = null;
+    const json = (): Promise<unknown> => {
+      cachedBody ??= readJsonBody(request, PROJECT_LIMITS.bodyBytes);
+      return cachedBody;
+    };
+    const format = (): "short" | "long" => {
+      const value = url.searchParams.get("format") ?? "short";
+      if (value !== "short" && value !== "long") {
+        throw new HttpError(400, "INVALID_DISCOVERY_FORMAT", "format must be short or long.");
+      }
+      return value;
+    };
+    // Every Studio operation that names a project receives this resolver, so
+    // the service checks the same workspace role and effective owner as the
+    // project routes instead of trusting a raw actor id.
+    const accessForProject: ProjectAccessResolver = (projectId) =>
+      resolveProjectAccessContext(requireProjects(), user.id, projectId);
+
+    if (segments[0] === "preferences") {
+      if (method === "GET") {
+        sendJson(response, 200, { ok: true, demo: true, preferences: await service.preferences(user.id) });
+        return;
+      }
+      if (method === "PUT") {
+        sendJson(response, 200, {
+          ok: true,
+          demo: true,
+          preferences: await service.putPreferences(user.id, await json()),
+        });
+        return;
+      }
+      throw new HttpError(405, "METHOD_NOT_ALLOWED", "Use GET or PUT for discovery preferences.");
+    }
+
+    if (segments[0] === "discover" && segments.length === 1) {
+      if (method !== "GET") throw new HttpError(405, "METHOD_NOT_ALLOWED", "Use GET for discovery.");
+      sendJson(response, 200, await service.discover(user.id, format()));
+      return;
+    }
+
+    if (segments[0] === "discover" && segments[1] === "refresh" && method === "POST") {
+      sendJson(response, 200, await service.refresh(user.id, format()));
+      return;
+    }
+
+    if (segments[0] === "ideas" && segments.length === 1 && method === "GET") {
+      sendJson(response, 200, { ok: true, demo: true, ideas: await service.savedIdeas(user.id) });
+      return;
+    }
+
+    if (segments[0] === "ideas" && segments[1]) {
+      const ideaId = segments[1];
+      if (segments[2] === "feedback" && method === "POST") {
+        sendJson(response, 200, { ok: true, idea: await service.feedback(user.id, ideaId, await json()) });
+        return;
+      }
+      if (segments[2] === "replace" && method === "POST") {
+        sendJson(response, 200, { ok: true, idea: await service.replaceIdea(user.id, ideaId) });
+        return;
+      }
+      if (segments[2] === "project" && method === "POST") {
+        sendJson(response, 201, { ok: true, ...(await service.createProjectFromIdea(user.id, ideaId)) });
+        return;
+      }
+      throw new HttpError(404, "NOT_FOUND", "Unknown discovery idea endpoint.");
+    }
+
+    if (segments[0] === "brands") {
+      if (segments.length === 1) {
+        if (method === "GET") {
+          sendJson(response, 200, { ok: true, brands: await service.brands(user.id) });
+          return;
+        }
+        if (method === "POST") {
+          sendJson(response, 201, { ok: true, brand: await service.createBrand(user.id, await json()) });
+          return;
+        }
+      }
+      if (segments.length === 2 && method === "DELETE") {
+        await service.deleteBrand(user.id, segments[1]);
+        sendJson(response, 200, { ok: true, deletedId: segments[1] });
+        return;
+      }
+      throw new HttpError(405, "METHOD_NOT_ALLOWED", "Use GET, POST, or DELETE for brand recipes.");
+    }
+
+    if (segments[0] === "backups" && segments[1] === "import" && method === "POST") {
+      sendJson(response, 201, {
+        ok: true,
+        project: await service.importBackup(user.id, await readJsonBody(request, STUDIO_BACKUP_BODY_BYTES)),
+      });
+      return;
+    }
+
+    if (segments[0] === "projects" && segments[1]) {
+      const projectId = segments[1];
+      // Shared project endpoints use the same effective owner as /api/projects,
+      // so a member's backup reads the owner's media rows and bytes, and the
+      // service checks the role before doing any work.
+      const access = await accessForProject(projectId);
+      if (segments[2] === "backup" && method === "GET") {
+        sendJson(response, 200, { ok: true, bundle: await service.exportBackup(access, projectId) });
+        return;
+      }
+      if (segments[2] === "comments") {
+        if (method === "GET") {
+          sendJson(response, 200, { ok: true, comments: await service.comments(access, projectId) });
+          return;
+        }
+        if (method === "POST") {
+          // Reviewers exist to leave review notes, so every member role may comment.
+          sendJson(response, 201, {
+            ok: true,
+            comment: await service.addComment(access, projectId, await json()),
+          });
+          return;
+        }
+      }
+      if (segments[2] === "approval" && method === "POST") {
+        sendJson(response, 201, { ok: true, approval: await service.approve(access, projectId, await json()) });
+        return;
+      }
+      if (segments[2] === "formats") {
+        if (method === "GET") {
+          sendJson(response, 200, { ok: true, formats: await service.formats(access, projectId) });
+          return;
+        }
+        if (method === "POST") {
+          sendJson(response, 201, { ok: true, format: await service.planFormat(access, projectId, await json()) });
+          return;
+        }
+      }
+      if (segments[2] === "languages") {
+        if (method === "GET") {
+          sendJson(response, 200, { ok: true, languages: await service.languages(access, projectId) });
+          return;
+        }
+        if (method === "POST") {
+          sendJson(response, 201, { ok: true, variant: await service.createLanguage(access, projectId, await json()) });
+          return;
+        }
+      }
+      throw new HttpError(404, "NOT_FOUND", "Unknown studio project endpoint.");
+    }
+
+    if (segments[0] === "team") {
+      if (segments.length === 1 && method === "GET") {
+        sendJson(response, 200, { ok: true, members: await service.team(user.id) });
+        return;
+      }
+      if (segments[1] === "invitations" && segments[2] === "accept" && method === "POST") {
+        sendJson(response, 200, { ok: true, ...(await service.acceptInvitation(user.id, await json())) });
+        return;
+      }
+      if (segments[1] === "invitations" && method === "POST") {
+        sendJson(response, 201, { ok: true, member: await service.invite(user.id, await json()) });
+        return;
+      }
+      if (segments[1] === "accept" && method === "POST") {
+        sendJson(response, 200, { ok: true, ...(await service.acceptInvitation(user.id, await json())) });
+        return;
+      }
+      if (segments[1] === "members" && segments[2] && method === "DELETE") {
+        await service.revokeMember(user.id, segments[2]);
+        sendJson(response, 200, { ok: true, revokedId: segments[2] });
+        return;
+      }
+      throw new HttpError(405, "METHOD_NOT_ALLOWED", "Use GET, POST, or DELETE for team access.");
+    }
+
+    if (segments[0] === "publishing" && segments[1] === "accounts") {
+      if (method === "GET") {
+        sendJson(response, 200, { ok: true, accounts: await service.publishingAccounts(user.id) });
+        return;
+      }
+      if (method === "POST") {
+        sendJson(response, 201, { ok: true, account: await service.connectAccount(user.id, await json()) });
+        return;
+      }
+      throw new HttpError(405, "METHOD_NOT_ALLOWED", "Use GET or POST for publishing accounts.");
+    }
+
+    if (segments[0] === "publications") {
+      if (segments.length === 1) {
+        if (method === "GET") {
+          sendJson(response, 200, { ok: true, publications: await service.publications(user.id) });
+          return;
+        }
+        if (method === "POST") {
+          sendJson(response, 201, {
+            ok: true,
+            publication: await service.draftPublication(accessForProject, await json()),
+          });
+          return;
+        }
+      }
+      if (segments[2] === "confirm" && method === "POST") {
+        sendJson(response, 200, {
+          ok: true,
+          publication: await service.confirmPublication(accessForProject, user.id, segments[1], await json()),
+        });
+        return;
+      }
+      if (segments[2] === "analytics" && method === "GET") {
+        sendJson(response, 200, { ok: true, analytics: await service.analytics(user.id, segments[1]) });
+        return;
+      }
+      throw new HttpError(404, "NOT_FOUND", "Unknown publication endpoint.");
+    }
+
+    if (segments[0] === "api-keys") {
+      if (segments.length === 1) {
+        if (method === "GET") {
+          sendJson(response, 200, { ok: true, keys: await service.apiKeys(user.id) });
+          return;
+        }
+        if (method === "POST") {
+          sendJson(response, 201, { ok: true, key: await service.createApiKey(user.id, await json()) });
+          return;
+        }
+      }
+      if (segments.length === 2 && method === "DELETE") {
+        await service.revokeApiKey(user.id, segments[1]);
+        sendJson(response, 200, { ok: true, revokedId: segments[1] });
+        return;
+      }
+      throw new HttpError(405, "METHOD_NOT_ALLOWED", "Use GET, POST, or DELETE for API keys.");
+    }
+
+    if (segments[0] === "templates") {
+      if (segments.length === 1) {
+        if (method === "GET") {
+          sendJson(response, 200, { ok: true, templates: await service.templates(user.id) });
+          return;
+        }
+        if (method === "POST") {
+          sendJson(response, 201, {
+            ok: true,
+            template: await service.createTemplate(accessForProject, await json()),
+          });
+          return;
+        }
+      }
+      if (segments[2] === "apply" && method === "POST") {
+        sendJson(response, 201, { ok: true, project: await service.applyTemplate(user.id, segments[1]) });
+        return;
+      }
+      throw new HttpError(404, "NOT_FOUND", "Unknown template endpoint.");
+    }
+
+    throw new HttpError(404, "NOT_FOUND", "Unknown studio endpoint.");
+  }
+
+  async function handlePublicApi(request: IncomingMessage, response: ServerResponse, path: string): Promise<void> {
+    const service = requireStudio();
+    const projects = requireOwnedProjects();
+    const token = readBearer(request);
+    if (!token) throw new HttpError(401, "UNAUTHORIZED", "A StoryFrame API key is required.");
+    const key = await service.verifyApiToken(token);
+    const method = request.method ?? "GET";
+
+    if (path === "/api/public/jobs") {
+      if (method !== "POST") throw new HttpError(405, "METHOD_NOT_ALLOWED", "Use POST to create a job.");
+      if (!key.scopes.includes("jobs:write")) {
+        throw new HttpError(403, "API_SCOPE_REQUIRED", "The API key needs the jobs:write scope.");
+      }
+      const job = await service.createPublicJob(
+        ownerProjectAccess(key.ownerId),
+        key.apiKeyId,
+        await readJsonBody(request, PROJECT_LIMITS.bodyBytes),
+        key.dailyQuota,
+      );
+      sendJson(response, 201, { ok: true, job });
+      return;
+    }
+
+    const jobMatch = /^\/api\/public\/jobs\/([0-9a-f-]{36})$/i.exec(path);
+    if (jobMatch) {
+      if (method !== "GET") throw new HttpError(405, "METHOD_NOT_ALLOWED", "Use GET to read a job.");
+      if (!key.scopes.includes("jobs:read")) {
+        throw new HttpError(403, "API_SCOPE_REQUIRED", "The API key needs the jobs:read scope.");
+      }
+      sendJson(response, 200, { ok: true, job: await service.getPublicJob(key.ownerId, jobMatch[1]) });
+      return;
+    }
+
+    if (path === "/api/public/projects") {
+      if (method !== "POST") throw new HttpError(405, "METHOD_NOT_ALLOWED", "Use POST to create a project.");
+      if (!key.scopes.includes("projects:write")) {
+        throw new HttpError(403, "API_SCOPE_REQUIRED", "The API key needs the projects:write scope.");
+      }
+      const write = parseProjectWrite(await readJsonBody(request, PROJECT_LIMITS.bodyBytes));
+      const project = await projects.create(key.ownerId, write);
+      sendJson(response, 201, { ok: true, project });
+      return;
+    }
+
+    const match = /^\/api\/public\/projects\/([0-9a-f-]{36})$/i.exec(path);
+    if (match) {
+      if (method !== "GET") throw new HttpError(405, "METHOD_NOT_ALLOWED", "Use GET to read a project.");
+      if (!key.scopes.includes("projects:read")) {
+        throw new HttpError(403, "API_SCOPE_REQUIRED", "The API key needs the projects:read scope.");
+      }
+      sendJson(response, 200, { ok: true, project: await projects.get(key.ownerId, match[1]) });
+      return;
+    }
+
+    throw new HttpError(404, "NOT_FOUND", "Unknown public API endpoint.");
+  }
+
+  async function handleBilling(
+    request: IncomingMessage,
+    response: ServerResponse,
+    path: string,
+  ): Promise<void> {
+    const service = requireBilling();
+    const method = request.method ?? "GET";
+
+    if (path.startsWith("/api/billing/fake-checkout/")) {
+      const suffix = path.slice("/api/billing/fake-checkout/".length);
+      const checkoutId = suffix.replace(/\/complete$/, "");
+      if (!/^[0-9a-f-]{36}$/i.test(checkoutId)) {
+        throw new HttpError(404, "NOT_FOUND", "Unknown fake checkout session.");
+      }
+      if (suffix !== checkoutId && suffix !== `${checkoutId}/complete`) {
+        throw new HttpError(404, "NOT_FOUND", "Unknown fake checkout endpoint.");
+      }
+      if (suffix === checkoutId) {
+        if (method !== "GET") {
+          throw new HttpError(405, "METHOD_NOT_ALLOWED", "Use GET for the fake checkout page.");
+        }
+        sendJson(response, 200, {
+          ok: true,
+          provider: "fake",
+          checkoutId,
+          charged: false,
+          message:
+            "This is the local fake checkout. It never charges a card. Confirm the test purchase from the billing panel or with a signed checkout.session.completed webhook.",
+        });
+        return;
+      }
+      if (method !== "POST") {
+        throw new HttpError(405, "METHOD_NOT_ALLOWED", "Use POST to complete the fake checkout.");
+      }
+      checkOrigin(request);
+      const user = await authenticate(request);
+      sendJson(response, 200, await service.completeFakeCheckout(user.id, checkoutId));
+      return;
+    }
+
+    if (path === "/api/billing/webhook") {
+      if (method !== "POST") {
+        throw new HttpError(405, "METHOD_NOT_ALLOWED", "Use POST for billing webhooks.");
+      }
+      const rawBody = await readRawBody(request, PROJECT_LIMITS.bodyBytes);
+      const signature = request.headers["x-storyframe-signature"];
+      const result = await service.handleWebhook(
+        rawBody,
+        typeof signature === "string" ? signature : null,
+      );
+      sendJson(response, 200, { ok: true, ...result });
+      return;
+    }
+
+    checkOrigin(request);
+    const user = await authenticate(request);
+
+    if (path === "/api/billing/plans") {
+      if (method !== "GET") throw new HttpError(405, "METHOD_NOT_ALLOWED", "Use GET for plans.");
+      const state = await service.state(user.id);
+      sendJson(response, 200, { ok: true, plans: state.plans, fakeProvider: state.fakeProvider });
+      return;
+    }
+
+    if (path === "/api/billing/subscription") {
+      if (method !== "GET") {
+        throw new HttpError(405, "METHOD_NOT_ALLOWED", "Use GET for the subscription.");
+      }
+      const body: BillingStateResponse = await service.state(user.id);
+      sendJson(response, 200, body);
+      return;
+    }
+
+    if (path === "/api/billing/checkout") {
+      if (method !== "POST") throw new HttpError(405, "METHOD_NOT_ALLOWED", "Use POST for checkout.");
+      const input = parseBillingCheckoutRequest(await readJsonBody(request, PROJECT_LIMITS.bodyBytes));
+      const idempotencyKey = readIdempotencyKey(request);
+      const checkout = await service.createCheckout(user.id, input, idempotencyKey);
+      sendJson(response, checkout.replayed ? 200 : 201, checkout);
+      return;
+    }
+
+    if (path === "/api/billing/subscription/cancel") {
+      if (method !== "POST") {
+        throw new HttpError(405, "METHOD_NOT_ALLOWED", "Use POST to cancel the subscription.");
+      }
+      sendJson(response, 200, { ok: true, subscription: await service.cancel(user.id) });
+      return;
+    }
+
+    throw new HttpError(404, "NOT_FOUND", "Unknown billing endpoint.");
   }
 
   async function handleProfile(request: IncomingMessage, response: ServerResponse): Promise<void> {
@@ -2984,19 +3902,68 @@ export function createStoryframeServer(options: ServerOptions = {}): Server {
     sendJson(response, 200, { ok: true, conceptSet });
   }
 
+  async function resolveProjectAccess(
+    store: ProjectStore,
+    userId: string,
+    projectId: string,
+  ): Promise<ProjectAccess> {
+    return "accessFor" in store && typeof store.accessFor === "function"
+      ? store.accessFor(userId, projectId)
+      : { actorId: userId, ownerId: userId, role: "owner" };
+  }
+
+  async function resolveProjectAccessContext(
+    store: ProjectStore,
+    userId: string,
+    projectId: string,
+  ): Promise<ProjectAccessContext> {
+    return projectAccessContext(await resolveProjectAccess(store, userId, projectId));
+  }
+
+  /** Routes that can create a provider charge under the project owner's account. */
+  function isProjectSpendRoute(segments: string[], method: string): boolean {
+    if (method !== "POST") return false;
+    const [, resource, action] = segments;
+    if (resource === "planning" && segments.length === 2) return true;
+    if (resource === "image-generations" && segments.length === 2) return true;
+    if (resource === "narration" && (segments.length === 2 || action === "preview")) return true;
+    if (resource === "exports" && (action === "video" || action === "lipsync")) return true;
+    if (resource === "footage") {
+      // Upload reservation, completion, and transcript corrections are content
+      // writes. Transcription, proposals, and clip exports call paid providers.
+      const footageAction = segments[3];
+      return (
+        footageAction === "transcribe" ||
+        footageAction === "clip-proposals" ||
+        footageAction === "clip-exports"
+      );
+    }
+    return false;
+  }
+
+  /** POST routes that only read or estimate; they are safe for any member role. */
+  function isProjectReadOnlyPost(segments: string[], method: string): boolean {
+    if (method !== "POST") return false;
+    const [, resource, action] = segments;
+    return (
+      (resource === "export" && segments.length === 2) ||
+      (resource === "image-generations" && action === "estimate")
+    );
+  }
+
   async function handleProjects(
     request: IncomingMessage,
     response: ServerResponse,
     path: string,
   ): Promise<void> {
     checkOrigin(request);
-    const user = await authenticate(request);
+    const actor = await authenticate(request);
     const store = requireProjects();
     const method = request.method ?? "GET";
 
     if (path === "/api/projects") {
       if (method === "GET") {
-        const projects = await store.list(user.id, PROJECT_LIST_LIMIT);
+        const projects = await store.list(actor.id, PROJECT_LIST_LIMIT);
         sendJson(response, 200, { ok: true, projects });
         return;
       }
@@ -3012,7 +3979,7 @@ export function createStoryframeServer(options: ServerOptions = {}): Server {
             "A new project cannot list scene asset ids. Create the project, upload the media, then save it.",
           );
         }
-        const project = await store.create(user.id, write);
+        const project = await store.create(actor.id, write);
         sendJson(response, 201, { ok: true, project });
         return;
       }
@@ -3025,6 +3992,29 @@ export function createStoryframeServer(options: ServerOptions = {}): Server {
       throw new HttpError(404, "PROJECT_NOT_FOUND", PROJECT_NOT_FOUND_MESSAGE);
     }
 
+    // Every project-scoped route runs under the workspace owner's data scope.
+    // The session is already authenticated as actor; accessFor either returns
+    // actor for their own project or resolves an accepted membership, and
+    // throws the same 404 for an unaffiliated account. Passing that owner to
+    // every subhandler keeps media, planning, renders, audio, and child rows
+    // in the same workspace instead of splitting them across two accounts.
+    const access = await resolveProjectAccessContext(store, actor.id, projectId);
+    const user: AuthenticatedUser = { id: access.ownerId };
+
+    // Roles are checked before body parsing or any store/provider call. A
+    // reviewer can still read (and review through the Studio comment/approval
+    // endpoints), an editor can change content, and only the owner can delete
+    // the project or spend its provider credits.
+    if (method !== "GET" && method !== "HEAD" && !isProjectReadOnlyPost(segments, method)) {
+      if (segments.length === 1 && method === "DELETE") {
+        access.require("delete");
+      } else if (isProjectSpendRoute(segments, method)) {
+        access.require("spend");
+      } else {
+        access.require("edit");
+      }
+    }
+
     if (segments.length === 2 && segments[1] === "spend") {
       if (method !== "GET") {
         throw new HttpError(405, "METHOD_NOT_ALLOWED", "Use GET for this endpoint.");
@@ -3032,6 +4022,139 @@ export function createStoryframeServer(options: ServerOptions = {}): Server {
       // get() proves ownership before the spend view is queried at all.
       await store.get(user.id, projectId);
       sendJson(response, 200, { ok: true, spend: await requireSpend().get(user.id, projectId) });
+      return;
+    }
+
+    if (segments.length === 2 && segments[1] === "edit-plans") {
+      if (method !== "POST") {
+        throw new HttpError(405, "METHOD_NOT_ALLOWED", "Use POST to propose an edit plan.");
+      }
+      const input = parseEditPlanInput(await readJsonBody(request, PROJECT_LIMITS.bodyBytes));
+      const current = await store.get(user.id, projectId);
+      if (current.version !== input.version) {
+        throw new HttpError(
+          409,
+          "EDIT_PLAN_STALE",
+          "The project changed since this edit was prepared. Reload it and propose a new plan.",
+        );
+      }
+      const mediaStore = requireMediaStore();
+      const media = await mediaStore.list(user.id, projectId, config.media.listLimit);
+      const readyImageIds = new Set(
+        media.filter((item) => item.status === "ready" && item.kind === "image").map((item) => item.id),
+      );
+      for (const command of input.commands) {
+        if (command.type !== "replace_scene_image" || readyImageIds.has(command.mediaId)) continue;
+        const stored = await mediaStore.get(user.id, projectId, command.mediaId);
+        if (stored?.media.status === "ready" && stored.media.kind === "image") readyImageIds.add(command.mediaId);
+      }
+      const built = buildEditPlan({ projectId, project: current, commands: input.commands, readyImageIds });
+      const plan = await requireEditPlans().create(user.id, projectId, built.plan);
+      const body: EditPlanResponse = { ok: true, plan };
+      sendJson(response, 200, body);
+      return;
+    }
+
+    if (segments.length >= 3 && segments[1] === "edit-plans") {
+      const planId = segments[2];
+      if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(planId)) {
+        throw new HttpError(404, "EDIT_PLAN_NOT_FOUND", "No such edit plan exists for this project.");
+      }
+      const plans = requireEditPlans();
+
+      if (segments.length === 3 && method === "GET") {
+        const plan = await plans.get(user.id, projectId, planId);
+        sendJson(response, 200, { ok: true, plan });
+        return;
+      }
+
+      if (segments.length === 3 && method === "DELETE") {
+        const discarded = await plans.discard(user.id, planId);
+        if (!discarded) {
+          throw new HttpError(409, "EDIT_PLAN_ALREADY_USED", "This plan was already applied or discarded.");
+        }
+        sendJson(response, 200, { ok: true, discarded: planId });
+        return;
+      }
+
+      if (segments.length === 4 && segments[3] === "apply") {
+        if (method !== "POST") {
+          throw new HttpError(405, "METHOD_NOT_ALLOWED", "Use POST to apply a validated edit plan.");
+        }
+        const input = parseEditPlanApplyRequest(await readJsonBody(request, PROJECT_LIMITS.bodyBytes));
+        const plan = await plans.get(user.id, projectId, planId);
+        if (plan.status !== "proposed") {
+          throw new HttpError(409, "EDIT_PLAN_ALREADY_USED", "This plan was already applied or discarded.");
+        }
+        if (Date.now() > Date.parse(plan.expiresAt)) {
+          throw new HttpError(409, "EDIT_PLAN_EXPIRED", "This edit plan expired. Propose a fresh plan.");
+        }
+        const current = await store.get(user.id, projectId);
+        if (
+          current.version !== input.version ||
+          current.version !== plan.baseVersion ||
+          projectFingerprint(current.document) !== input.fingerprint ||
+          projectFingerprint(current.document) !== plan.baseFingerprint
+        ) {
+          throw new HttpError(
+            409,
+            "EDIT_PLAN_STALE",
+            "The project changed since this plan was proposed. Reload it and generate a fresh plan.",
+          );
+        }
+        const mediaStore = requireMediaStore();
+        const media = await mediaStore.list(user.id, projectId, config.media.listLimit);
+        const readyImageIds = new Set(
+          media.filter((item) => item.status === "ready" && item.kind === "image").map((item) => item.id),
+        );
+        for (const command of plan.commands) {
+          if (command.type !== "replace_scene_image" || readyImageIds.has(command.mediaId)) continue;
+          const stored = await mediaStore.get(user.id, projectId, command.mediaId);
+          if (stored?.media.status === "ready" && stored.media.kind === "image") readyImageIds.add(command.mediaId);
+        }
+        const rebuilt = buildEditPlan({ projectId, project: current, commands: plan.commands, readyImageIds });
+        if (!rebuilt.plan.canApply) {
+          throw new HttpError(409, "EDIT_PLAN_LOCKED", rebuilt.plan.blockedReasons.join(" "), rebuilt.plan);
+        }
+        // The database function applies the document and marks the plan in one
+        // transaction. It also rechecks the plan version, expiry, and base
+        // fingerprint, so a concurrent save cannot leave the two out of sync.
+        const appliedVersion = await plans.apply(
+          user.id,
+          projectId,
+          planId,
+          current.version,
+          input.fingerprint,
+          rebuilt.document,
+        );
+        const project = await store.get(user.id, projectId);
+        if (project.version !== appliedVersion) {
+          throw new HttpError(
+            503,
+            "EDIT_PLAN_STORE_CORRUPT",
+            "The project was applied, but its stored version did not match the edit plan's result.",
+          );
+        }
+        const body: EditPlanApplyResponse = {
+          ok: true,
+          planId,
+          project,
+          undoRevision: plan.undoRevision,
+        };
+        sendJson(response, 200, body);
+        return;
+      }
+
+      throw new HttpError(405, "METHOD_NOT_ALLOWED", "Use GET, DELETE, or POST …/apply for an edit plan.");
+    }
+
+    if (segments.length === 2 && segments[1] === "credits") {
+      if (method !== "GET") {
+        throw new HttpError(405, "METHOD_NOT_ALLOWED", "Use GET for this endpoint.");
+      }
+      await store.get(user.id, projectId);
+      const body: ProjectCreditResponse = { ok: true, credits: await requireCredits().get(user.id, projectId) };
+      sendJson(response, 200, body);
       return;
     }
 
@@ -3236,6 +4359,11 @@ export function createStoryframeServer(options: ServerOptions = {}): Server {
       return;
     }
 
+    if (segments.length > 1 && segments[1] === "footage") {
+      await handleFootage(request, response, user, projectId, segments.slice(2));
+      return;
+    }
+
     if (segments.length > 1 && segments[1] === "media") {
       await handleMedia(request, response, user, projectId, segments.slice(2));
       return;
@@ -3274,7 +4402,8 @@ export function createStoryframeServer(options: ServerOptions = {}): Server {
       // catalog product that named those images survives with the ids. Refuse
       // that stranding, just as deleting one referenced image is refused, so a
       // later concept can never be built from a missing product asset.
-      if (mediaStore && (await mediaStore.hasProjectTargetReferences(user.id, projectId))) {
+      const ownerId = user.id;
+      if (mediaStore && (await mediaStore.hasProjectTargetReferences(ownerId, projectId))) {
         throw new HttpError(
           409,
           "PROJECT_MEDIA_IN_USE",
@@ -3284,7 +4413,7 @@ export function createStoryframeServer(options: ServerOptions = {}): Server {
       // The rows cascade with the project, so their object keys are read first.
       // Cleanup is best effort after the delete: the alternative is a project
       // the caller cannot remove because the bucket is briefly unavailable.
-      const objectKeys = mediaStore ? await mediaStore.listObjectKeys(user.id, projectId) : [];
+      const objectKeys = mediaStore ? await mediaStore.listObjectKeys(ownerId, projectId) : [];
       await store.remove(user.id, projectId);
       if (objectKeys.length > 0 && !mediaObjects) {
         log.error("[media] PROJECT_MEDIA_OBJECTS_SKIPPED");
@@ -3765,7 +4894,7 @@ export function createStoryframeServer(options: ServerOptions = {}): Server {
   ): Promise<void> {
     const service = requireVideoExports();
     // Ownership is proven before any export or spend row is read.
-    await requireProjects().get(user.id, projectId);
+    const project = await requireProjects().get(user.id, projectId);
 
     if (rest.length === 0) {
       if (method === "GET") {
@@ -3777,6 +4906,11 @@ export function createStoryframeServer(options: ServerOptions = {}): Server {
         // A replay returns the same export and never submits (or bills) twice.
         const idempotencyKey = readIdempotencyKey(request);
         const input = parseVideoExportInput(await readJsonBody(request, PROJECT_LIMITS.bodyBytes));
+        const estimatedCredits = Math.ceil(
+          project.document.scenes.reduce((sum, scene) => sum + Math.max(0, scene.durationSeconds), 0) *
+            VIDEO_CREDITS_PER_SECOND,
+        );
+        await billing?.assertRenderAllowance(user.id, estimatedCredits);
         const result = await service.submit(user.id, projectId, input, idempotencyKey);
         sendJson(response, result.replayed ? 200 : 202, {
           ok: true,
@@ -3893,6 +5027,1028 @@ export function createStoryframeServer(options: ServerOptions = {}): Server {
     }
 
     throw new HttpError(404, "NOT_FOUND", "Unknown endpoint.");
+  }
+
+  /** Phase 12B: transcript reads, one paid transcription, and append-only corrections. */
+  function parseTranscriptCorrection(input: unknown): TranscriptCorrectionInput {
+    if (typeof input !== "object" || input === null || Array.isArray(input)) {
+      throw new HttpError(400, "TRANSCRIPT_INVALID", "Request body must be a JSON object.");
+    }
+    const record = input as Record<string, unknown>;
+    if (
+      typeof record.baseRevision !== "number" ||
+      !Number.isInteger(record.baseRevision) ||
+      record.baseRevision < 1
+    ) {
+      throw new HttpError(400, "TRANSCRIPT_INVALID", "baseRevision must be a positive integer.");
+    }
+    if (!Array.isArray(record.cues)) {
+      throw new HttpError(400, "TRANSCRIPT_INVALID", "cues must be an array.");
+    }
+    const cues = record.cues.map((candidate) => {
+      if (typeof candidate !== "object" || candidate === null || Array.isArray(candidate)) {
+        throw new HttpError(400, "TRANSCRIPT_INVALID", "Every cue must be an object.");
+      }
+      const cue = candidate as Record<string, unknown>;
+      if (typeof cue.id !== "string" || typeof cue.text !== "string") {
+        throw new HttpError(400, "TRANSCRIPT_INVALID", "Every cue needs an id and text.");
+      }
+      const speaker = cue.speaker;
+      if (speaker !== null && speaker !== undefined && typeof speaker !== "string") {
+        throw new HttpError(400, "TRANSCRIPT_INVALID", "A speaker label must be a string or null.");
+      }
+      return { id: cue.id, text: cue.text, speaker: typeof speaker === "string" ? speaker : null };
+    });
+    return { baseRevision: record.baseRevision, cues };
+  }
+
+  async function handleFootageTranscript(
+    request: IncomingMessage,
+    response: ServerResponse,
+    user: AuthenticatedUser,
+    projectId: string,
+    footageId: string,
+    action: "transcript" | "transcribe" | "corrections",
+    extra: string[],
+  ): Promise<void> {
+    if (extra.length > 0) {
+      throw new HttpError(404, "FOOTAGE_NOT_FOUND", "No transcript endpoint with that path belongs to this project.");
+    }
+    const transcripts = requireFootageTranscripts();
+    const footage = requireFootage();
+    const mediaStore = requireMediaStore();
+    const objects = requireMediaObjects();
+    const method = request.method ?? "GET";
+
+    if (action === "transcript") {
+      if (method !== "GET") {
+        throw new HttpError(405, "METHOD_NOT_ALLOWED", "Use GET to read a footage transcript.");
+      }
+      const transcript = await transcripts.get(user.id, projectId, footageId);
+      if (transcript === null) {
+        throw new HttpError(404, "TRANSCRIPT_NOT_FOUND", "No transcript exists for this footage source.");
+      }
+      sendJson(response, 200, { ok: true, transcript });
+      return;
+    }
+
+    if (action === "corrections") {
+      if (method !== "POST") {
+        throw new HttpError(405, "METHOD_NOT_ALLOWED", "Use POST to save a transcript correction.");
+      }
+      const idempotencyKey = readIdempotencyKey(request);
+      const input = parseTranscriptCorrection(
+        await readJsonBody(request, Math.max(config.media.bodyBytes, 4 * 1024 * 1024)),
+      );
+      const current = await transcripts.get(user.id, projectId, footageId);
+      if (current === null) {
+        throw new HttpError(404, "TRANSCRIPT_NOT_FOUND", "No transcript exists for this footage source.");
+      }
+      // A retry can arrive after another correction advanced the head. Build
+      // against the requested base, and let the append RPC recognize the same
+      // idempotency key before it applies its compare-and-swap.
+      const base =
+        input.baseRevision === current.currentRevision
+          ? current.current
+          : await transcripts.getRevision(user.id, current.id, input.baseRevision);
+      if (base === null) {
+        throw new HttpError(
+          409,
+          "TRANSCRIPT_REVISION_CONFLICT",
+          "This transcript changed since it was loaded. Reload it and try the correction again.",
+          { currentRevision: current.currentRevision },
+        );
+      }
+      const body = applyTranscriptCorrection(base.body, input);
+      const updated = await transcripts.appendCorrection({
+        transcriptId: current.id,
+        revisionId: randomUUID(),
+        ownerId: user.id,
+        baseRevision: input.baseRevision,
+        body,
+        contentSha256: transcriptContentSha256(body),
+        requestSha256: correctionRequestSha256(input),
+        idempotencyKey,
+      });
+      sendJson(response, 200, { ok: true, transcript: updated });
+      return;
+    }
+
+    if (method !== "POST") {
+      throw new HttpError(405, "METHOD_NOT_ALLOWED", "Use POST to transcribe a footage source.");
+    }
+    const idempotencyKey = readIdempotencyKey(request);
+    // Consume the JSON body so a client cannot leave a half-read request behind.
+    await readJsonBody(request, config.media.bodyBytes);
+
+    const existing = await transcripts.get(user.id, projectId, footageId);
+    if (existing !== null) {
+      // A previous provider call may have succeeded while its ledger settlement
+      // failed. Repair that pending row from the stored transcript before
+      // returning, without calling Deepgram again.
+      const priorUsage = await transcripts.getUsage(user.id, idempotencyKey);
+      if (priorUsage !== null && priorUsage.footageId !== footageId) {
+        throw new HttpError(409, "IDEMPOTENCY_KEY_REUSED", "This Idempotency-Key was used for a different footage source.");
+      }
+      if (priorUsage?.status === "pending") {
+        let settled = true;
+        try {
+          await transcripts.settle(user.id, priorUsage.id, {
+            status: "succeeded",
+            actualSeconds: existing.current.body.durationSeconds,
+            actualChannels: existing.current.body.channels,
+            actualCostUsd: transcriptCostUsd(
+              existing.current.body.durationSeconds,
+              existing.current.body.channels,
+            ),
+          });
+        } catch {
+          settled = false;
+          log.error("[transcript] USAGE_RECONCILE_FAILED");
+        }
+        sendJson(response, 200, { ok: true, transcript: existing, reused: true, billingSettled: settled });
+        return;
+      }
+      sendJson(response, 200, {
+        ok: true,
+        transcript: existing,
+        reused: true,
+        billingSettled: priorUsage === null || priorUsage.status === "succeeded",
+      });
+      return;
+    }
+
+    const source = await footage.get(user.id, projectId, footageId);
+    if (source === null) {
+      throw new HttpError(404, "FOOTAGE_NOT_FOUND", "No footage source with that id belongs to this project.");
+    }
+    if (!Number.isInteger(source.audioChannels) || source.audioChannels < 1) {
+      throw new HttpError(422, "FOOTAGE_CHANNELS_UNMEASURED", "This source has no measured audio channel count; re-ingest it before transcribing.");
+    }
+    if (!narrationSettings.apiKey) {
+      throw new HttpError(
+        503,
+        "TRANSCRIPTION_DISABLED",
+        "Footage transcription is disabled because DEEPGRAM_API_KEY is not configured.",
+      );
+    }
+
+    const stored = await mediaStore.get(user.id, projectId, footageId);
+    if (stored === null || stored.media.status !== "ready") {
+      throw new HttpError(409, "FOOTAGE_NOT_READY", "This footage source is not ready for transcription.");
+    }
+    const head = await requireMediaBucket(() => objects.head(stored.objectKey));
+    if (head === null || head.byteSize !== source.byteSize) {
+      throw new HttpError(409, "FOOTAGE_SOURCE_CHANGED", "The stored source no longer matches its immutable measurement.");
+    }
+
+    // The option fingerprint includes mip_opt_out=true. A reservation made
+    // before this privacy option therefore has a different hash and cannot be
+    // replayed as an opted-out request without a fresh reservation.
+    const requestHash = transcriptionRequestSha256([
+      footageId,
+      DEEPGRAM_STT_RATE_VERSION,
+      source.sha256,
+      String(source.durationSeconds),
+      String(source.audioChannels),
+      DEEPGRAM_STT_OPTION_FINGERPRINT,
+    ]);
+    const reservation = await transcripts.reserve({
+      ownerId: user.id,
+      projectId,
+      footageId,
+      idempotencyKey,
+      requestSha256: requestHash,
+      estimatedSeconds: source.durationSeconds,
+      channels: source.audioChannels,
+      estimatedCostUsd: transcriptCostUsd(source.durationSeconds, source.audioChannels),
+      dailyMinutes: config.footageTranscription.dailyMinutes,
+      dailyUsd: config.footageTranscription.dailyUsd,
+      windowSeconds: Math.max(1, Math.round(config.footageTranscription.usageWindowMs / 1000)),
+    });
+
+    if (reservation.existing) {
+      if (reservation.status === "pending") {
+        throw new HttpError(
+          409,
+          "TRANSCRIPTION_ATTEMPT_EXISTS",
+          "This footage source already has a transcription attempt in progress; wait for it to finish.",
+        );
+      }
+      if (reservation.requestSha256 !== requestHash) {
+        throw new HttpError(
+          409,
+          "IDEMPOTENCY_KEY_REUSED",
+          "This Idempotency-Key was used for a different transcription request.",
+        );
+      }
+      if (reservation.status === "succeeded") {
+        const completed = await transcripts.get(user.id, projectId, footageId);
+        if (completed !== null) {
+          sendJson(response, 200, { ok: true, transcript: completed, reused: true });
+          return;
+        }
+      }
+      throw new HttpError(
+        409,
+        "TRANSCRIPTION_ATTEMPT_EXISTS",
+        "This transcription attempt already ended without a stored transcript. Use a new Idempotency-Key only if you accept a possible duplicate charge.",
+      );
+    }
+    if (!reservation.allowed || reservation.usageId === null) {
+      throw new HttpError(
+        429,
+        "TRANSCRIPTION_LIMIT",
+        `This account has reached its rolling transcription limit (${config.footageTranscription.dailyMinutes} minutes / $${config.footageTranscription.dailyUsd.toFixed(2)}).`,
+        { minutesUsed: reservation.minutesUsed, spentUsd: reservation.spentUsd },
+      );
+    }
+
+    const usageId = reservation.usageId;
+    let playback: { url: string; expiresAt: string };
+    try {
+      playback = objects.presignGet(stored.objectKey, config.footageTranscription.sourceUrlSeconds);
+    } catch {
+      await transcripts
+        .settle(user.id, usageId, { status: "failed" })
+        .catch(() => log.error("[transcript] USAGE_SETTLE_FAILED"));
+      throw new HttpError(503, "MEDIA_STORAGE_UNAVAILABLE", "A private source URL could not be issued for transcription.");
+    }
+    let provider;
+    try {
+      provider = await transcribeDeepgram({
+        apiKey: narrationSettings.apiKey,
+        audioUrl: playback.url,
+        expectedChannels: source.audioChannels,
+        timeoutMs: config.footageTranscription.timeoutMs,
+        fetchImpl: sttFetchImpl,
+      });
+    } catch (error) {
+      await transcripts
+        .settle(user.id, usageId, { status: "failed" })
+        .catch(() => log.error("[transcript] USAGE_SETTLE_FAILED"));
+      throw error;
+    }
+
+    let transcript;
+    try {
+      transcript = await transcripts.createOriginal({
+        transcriptId: randomUUID(),
+        revisionId: randomUUID(),
+        ownerId: user.id,
+        projectId,
+        footageId,
+        sourceSha256: source.sha256,
+        body: provider.body,
+        contentSha256: transcriptContentSha256(provider.body),
+      });
+    } catch (error) {
+      const winner = await transcripts.get(user.id, projectId, footageId).catch(() => null);
+      if (winner !== null) {
+        transcript = winner;
+      } else {
+        await transcripts
+          .settle(user.id, usageId, { status: "unknown" })
+          .catch(() => log.error("[transcript] USAGE_SETTLE_FAILED"));
+        throw error;
+      }
+    }
+
+    let billingSettled = true;
+    try {
+      await transcripts.settle(user.id, usageId, {
+        status: "succeeded",
+        actualSeconds: provider.durationSeconds,
+        actualChannels: provider.channels,
+        actualCostUsd: provider.costUsd,
+        providerRequestId: provider.requestId,
+      });
+    } catch {
+      billingSettled = false;
+      log.error("[transcript] USAGE_SETTLE_FAILED");
+    }
+
+    sendJson(response, 201, { ok: true, transcript, reused: false, billingSettled });
+  }
+
+  /**
+   * Phase 12C: propose reviewable clips from the current stored transcript
+   * revision. The model sees cue ids and text only; the server derives exact
+   * source times and copies the quote after validation.
+   */
+  async function handleClipProposals(
+    request: IncomingMessage,
+    response: ServerResponse,
+    user: AuthenticatedUser,
+    projectId: string,
+    footageId: string,
+    extra: string[],
+  ): Promise<void> {
+    if (extra.length > 0) {
+      throw new HttpError(404, "CLIP_PROPOSAL_NOT_FOUND", "No clip-proposal endpoint with that path belongs to this project.");
+    }
+    const transcripts = requireFootageTranscripts();
+    const proposals = requireClipProposals();
+    const current = await transcripts.get(user.id, projectId, footageId);
+    if (current === null) {
+      throw new HttpError(404, "TRANSCRIPT_NOT_FOUND", "No transcript exists for this footage source.");
+    }
+    const method = request.method ?? "GET";
+
+    if (method === "GET") {
+      const stored = await proposals.list(user.id, projectId, footageId);
+      const stale = stored.some((proposal) => proposal.transcriptRevision !== current.currentRevision);
+      const body: ClipProposalListResponse = {
+        ok: true,
+        transcriptId: current.id,
+        transcriptRevision: current.currentRevision,
+        transcriptSha256: current.currentSha256,
+        stale,
+        proposals: stored.map((proposal) => ({
+          ...proposal,
+          warnings: withRevisionWarning(
+            proposal.warnings,
+            proposal.transcriptRevision !== current.currentRevision,
+          ),
+        })),
+      };
+      sendJson(response, 200, body);
+      return;
+    }
+
+    if (method !== "POST") {
+      throw new HttpError(405, "METHOD_NOT_ALLOWED", "Use GET or POST for footage clip proposals.");
+    }
+
+    const idempotencyKey = readIdempotencyKey(request);
+    const input = parseClipProposalStart(await readJsonBody(request, PLANNING_BODY_BYTES));
+    if (input.baseRevision !== current.currentRevision) {
+      throw new HttpError(
+        409,
+        "TRANSCRIPT_REVISION_CONFLICT",
+        "The transcript changed since it was loaded. Reload it and try the clip proposal again.",
+        { currentRevision: current.currentRevision },
+      );
+    }
+
+    const route = findPlanningRoute(config.planning.routes, "transcript-analysis");
+    if (!route || !route.available || !route.requestId) {
+      throw new HttpError(
+        503,
+        "CLIP_PROPOSAL_ROUTE_UNAVAILABLE",
+        route?.reason ?? "No model is configured for the transcript-analysis route.",
+      );
+    }
+    if (!config.apiKey) {
+      throw new HttpError(
+        503,
+        "PROVIDER_NOT_CONFIGURED",
+        "OLLAMA_API_KEY is not configured on the server. Add it to the server environment and restart.",
+      );
+    }
+
+    const prompt = buildClipProposalPrompt({
+      transcript: current.current.body,
+      revision: current.current.revision,
+      transcriptSha256: current.current.contentSha256,
+      instruction: input.instruction ?? "",
+      inputLimitChars: route.inputLimitChars,
+    });
+    const requestHash = hashRequest(
+      `${route.requestId}:clip-proposals:${current.id}:${current.currentRevision}`,
+      prompt,
+    );
+    const usageLedger = requireLedger();
+    await assertNoOtherProjectAttempt(usageLedger, user.id, projectId, idempotencyKey);
+
+    beginProviderRequest(user.id);
+    try {
+      let reservation: ReservationResult;
+      try {
+        reservation = await usageLedger.reserve({
+          userId: user.id,
+          idempotencyKey,
+          requestHash,
+          modelId: route.modelId ?? "unknown",
+          configuredModel: route.requestId,
+          projectId,
+        });
+      } catch (error) {
+        if (error instanceof UsageLedgerError) {
+          throw new HttpError(
+            503,
+            "LEDGER_UNAVAILABLE",
+            "The usage ledger is not ready. Apply the ai_usage migrations and check SUPABASE_SERVICE_ROLE_KEY.",
+          );
+        }
+        throw error;
+      }
+
+      if (reservation.state === "existing") {
+        try {
+          await replayReservation(usageLedger, user, idempotencyKey, requestHash, response, reservation.usage);
+        } catch (error) {
+          if (error instanceof UsageLedgerError) {
+            throw new HttpError(503, "LEDGER_UNAVAILABLE", "The usage ledger is temporarily unavailable.");
+          }
+          throw error;
+        }
+        return;
+      }
+      if (reservation.state === "project_busy") {
+        throw new HttpError(
+          409,
+          "CLIP_PROPOSAL_ATTEMPT_IN_FLIGHT",
+          "Another AI attempt for this project is already in progress. Wait for it to finish or for its lease to expire.",
+        );
+      }
+
+      const startedAt = now();
+      let generation;
+      try {
+        generation = await generateClipProposals({
+          requestId: route.requestId,
+          apiKey: config.apiKey,
+          prompt,
+          timeoutMs: config.providerTimeoutMs,
+          maxOutputTokens: Math.max(1000, route.outputTokenLimit),
+          fetchImpl,
+          transcript: current.current.body,
+        });
+        await recordModelOutcome(route.modelId ?? "unknown", "success");
+      } catch (error) {
+        const providerError = error instanceof ProviderError ? error : null;
+        const invalid = error instanceof ClipProposalInvalidError ? error : null;
+        const code = providerError?.code ?? (error instanceof ApiError ? error.code : "INTERNAL_ERROR");
+        const message = error instanceof Error ? error.message : "Unexpected server error.";
+        const status = providerError?.status ?? (error instanceof ApiError ? error.status : 500);
+        await recordModelOutcome(route.modelId ?? "unknown", "failure", code);
+        await recordOutcome(usageLedger, user.id, reservation.id, {
+          status: "error",
+          returnedModel: invalid?.returnedModel ?? null,
+          promptEvalCount: invalid?.usage.promptEvalCount ?? null,
+          evalCount: invalid?.usage.evalCount ?? null,
+          latencyMs: invalid?.latencyMs ?? Math.max(0, now() - startedAt),
+          errorCode: code,
+          upstreamStatus: providerError?.upstreamStatus ?? null,
+          responseStatus: status,
+          responseBody: failure(code, message, providerError?.upstreamStatus),
+        });
+        throw error;
+      }
+
+      // A correction may have landed while the model was running. The
+      // proposal remains valid against the revision it cites; tell the
+      // reviewer that the head has moved rather than silently mixing versions.
+      let headRevision = current.currentRevision;
+      try {
+        const after = await transcripts.get(user.id, projectId, footageId);
+        if (after !== null) headRevision = after.currentRevision;
+      } catch {
+        // A failed freshness read must not discard a reply the provider charged for.
+      }
+      const stale = headRevision !== current.currentRevision;
+
+      let stored;
+      try {
+        stored = await proposals.createBatch(user.id, {
+          projectId,
+          footageId,
+          transcriptId: current.id,
+          transcriptRevision: current.current.revision,
+          transcriptSha256: current.current.contentSha256,
+          modelId: route.modelId ?? "unknown",
+          proposals: generation.proposals,
+        });
+      } catch (error) {
+        await recordOutcome(usageLedger, user.id, reservation.id, {
+          status: "error",
+          returnedModel: generation.returnedModel,
+          promptEvalCount: generation.usage.promptEvalCount,
+          evalCount: generation.usage.evalCount,
+          latencyMs: generation.latencyMs,
+          errorCode: "PROPOSAL_WRITE_FAILED",
+          responseStatus: 500,
+          responseBody: failure(
+            "PROPOSAL_WRITE_FAILED",
+            error instanceof Error ? error.message : "The clip proposal could not be stored.",
+          ),
+        });
+        throw error;
+      }
+
+      const successBody: ClipProposalResponse = {
+        ok: true,
+        transcriptId: current.id,
+        transcriptRevision: current.currentRevision,
+        transcriptSha256: current.currentSha256,
+        stale,
+        repairAttempted: generation.repairAttempted,
+        proposals: stored.map((proposal) => ({
+          ...proposal,
+          warnings: withRevisionWarning(proposal.warnings, stale),
+        })),
+      };
+      const recorded = await recordOutcome(usageLedger, user.id, reservation.id, {
+        status: "success",
+        returnedModel: generation.returnedModel,
+        promptEvalCount: generation.usage.promptEvalCount,
+        evalCount: generation.usage.evalCount,
+        latencyMs: generation.latencyMs,
+        responseStatus: 201,
+        responseBody: successBody,
+      });
+      sendJson(response, 201, successBody, recorded ? undefined : { "X-Storyframe-Usage": "unrecorded" });
+    } finally {
+      endProviderRequest(user.id);
+    }
+  }
+
+  /**
+   * Phase 12D/12E: export reviewed cue ranges as real captioned clips.
+   *
+   * A clip is planned from the stored transcript revision and proposal first;
+   * only the resulting plan reaches the durable export service. The batch is
+   * bounded to three proposals and submits them sequentially so an account
+   * cannot fan out paid renders.
+   */
+  async function handleClipExports(
+    request: IncomingMessage,
+    response: ServerResponse,
+    user: AuthenticatedUser,
+    projectId: string,
+    footageId: string,
+    extra: string[],
+  ): Promise<void> {
+    const method = request.method ?? "GET";
+    const project = await requireProjects().get(user.id, projectId);
+    const source = await requireFootage().get(user.id, projectId, footageId);
+    const transcript = await requireFootageTranscripts().get(user.id, projectId, footageId);
+    if (source === null) {
+      throw new HttpError(404, "FOOTAGE_NOT_FOUND", "No footage source with that id belongs to this project.");
+    }
+    const confirmedSource = source;
+    if (transcript === null) {
+      throw new HttpError(404, "TRANSCRIPT_NOT_FOUND", "No transcript exists for this footage source.");
+    }
+    const confirmedTranscript = transcript;
+    const proposals = requireClipProposals();
+    const exports = requireClipExports();
+
+    async function planFor(
+      proposalId: string,
+      input: { baseTranscriptRevision: number; startCueId?: string; endCueId?: string; framing?: string; captions?: boolean },
+    ) {
+      const proposal = await proposals.get(user.id, projectId, footageId, proposalId);
+      if (proposal === null) {
+        throw new HttpError(
+          404,
+          "CLIP_PROPOSAL_NOT_FOUND",
+          "No clip proposal with that id belongs to this footage source.",
+        );
+      }
+      return planClipExport({
+        projectRevision: project.version,
+        source: confirmedSource,
+        proposal,
+        transcript: confirmedTranscript,
+        request: {
+          proposalId,
+          baseTranscriptRevision: input.baseTranscriptRevision,
+          ...(input.startCueId ? { startCueId: input.startCueId } : {}),
+          ...(input.endCueId ? { endCueId: input.endCueId } : {}),
+          framing: (input.framing ?? "source") as ClipExportFraming,
+          captions: input.captions ?? true,
+        },
+      });
+    }
+
+    if (extra.length === 0) {
+      if (method === "GET") {
+        const body: ClipExportListResponse = {
+          ok: true,
+          exports: await exports.list(user.id, projectId, footageId),
+        };
+        sendJson(response, 200, body);
+        return;
+      }
+      if (method !== "POST") {
+        throw new HttpError(405, "METHOD_NOT_ALLOWED", "Use GET or POST for footage clip exports.");
+      }
+      const key = readIdempotencyKey(request);
+      const input = parseClipExportInput(await readJsonBody(request, PLANNING_BODY_BYTES));
+      const plan = await planFor(input.proposalId, input);
+      await billing?.assertRenderAllowance(user.id, Math.ceil(plan.durationSeconds));
+      const result = await exports.submit(user.id, projectId, plan, key);
+      const body: ClipExportResponse = {
+        ok: true,
+        export: result.record,
+        replayed: result.replayed,
+        usage: result.usage,
+      };
+      sendJson(response, result.replayed ? 200 : 201, body);
+      return;
+    }
+
+    if (extra.length === 1 && extra[0] === "batch") {
+      if (method !== "POST") {
+        throw new HttpError(405, "METHOD_NOT_ALLOWED", "Use POST for a footage clip-export batch.");
+      }
+      const key = readIdempotencyKey(request);
+      const input = parseClipExportBatchInput(await readJsonBody(request, PLANNING_BODY_BYTES));
+      await billing?.assertBatchSize(user.id, input.proposalIds.length);
+      const plans: Awaited<ReturnType<typeof planFor>>[] = [];
+      const failures: ClipExportBatchResult[] = [];
+      let firstError: unknown = null;
+      for (const proposalId of input.proposalIds) {
+        try {
+          plans.push(
+            await planFor(proposalId, {
+              baseTranscriptRevision: input.baseTranscriptRevision,
+              framing: input.framing,
+              captions: input.captions,
+            }),
+          );
+        } catch (error) {
+          firstError ??= error;
+          failures.push({
+            proposalId,
+            error: {
+              code: error instanceof ApiError ? error.code : "CLIP_EXPORT_PLAN_FAILED",
+              message: error instanceof Error ? error.message : "The clip could not be planned.",
+            },
+          });
+        }
+      }
+      if (plans.length === 0) throw firstError ?? new HttpError(422, "CLIP_EXPORT_PLAN_FAILED", "No clip could be planned.");
+      await billing?.assertRenderAllowance(
+        user.id,
+        plans.reduce((sum, plan) => sum + Math.ceil(plan.durationSeconds), 0),
+      );
+
+      const results: ClipExportBatchResult[] = [...failures];
+      for (const [index, plan] of plans.entries()) {
+        try {
+          const result = await exports.submit(
+            user.id,
+            projectId,
+            plan,
+            `${key.slice(0, 150)}:batch:${index}`,
+          );
+          results.push({ proposalId: plan.proposal.id, export: result.record });
+        } catch (error) {
+          results.push({
+            proposalId: plan.proposal.id,
+            error: {
+              code: error instanceof ApiError ? error.code : "CLIP_EXPORT_FAILED",
+              message: error instanceof Error ? error.message : "The clip export could not be submitted.",
+            },
+          });
+        }
+      }
+      const body: ClipExportBatchResponse = {
+        ok: true,
+        results,
+        usage: await exports.usage(user.id),
+      };
+      sendJson(response, 201, body);
+      return;
+    }
+
+    const exportId = extra[0];
+    if (!exportId || !isChildId(exportId)) {
+      throw new HttpError(404, "CLIP_EXPORT_NOT_FOUND", "No clip export with that id belongs to this project.");
+    }
+
+    if (extra.length === 1) {
+      if (method === "DELETE") {
+        await exports.remove(user.id, projectId, exportId);
+        sendJson(response, 200, { ok: true, deletedId: exportId });
+        return;
+      }
+      if (method !== "GET") {
+        throw new HttpError(405, "METHOD_NOT_ALLOWED", "Use GET or DELETE for a footage clip export.");
+      }
+      const detail = await exports.get(user.id, projectId, exportId);
+      const body: ClipExportDetailResponse = {
+        ok: true,
+        export: detail.record,
+        media: detail.media,
+        manifest: detail.manifest,
+        captionsSrt: detail.captionsSrt,
+      };
+      sendJson(response, 200, body);
+      return;
+    }
+
+    if (extra.length === 2 && extra[1] === "playback" && method === "GET") {
+      const playback = await exports.playback(user.id, projectId, exportId);
+      const body: ClipExportPlaybackResponse = { ok: true, ...playback };
+      sendJson(response, 200, body);
+      return;
+    }
+
+    if (extra.length === 2 && extra[1] === "captions.srt" && method === "GET") {
+      const detail = await exports.get(user.id, projectId, exportId);
+      if (detail.captionsSrt === null) {
+        throw new HttpError(404, "CLIP_CAPTIONS_NOT_FOUND", "This clip was exported without captions.");
+      }
+      response.writeHead(200, {
+        "Content-Type": "application/x-subrip; charset=utf-8",
+        "Content-Disposition": `attachment; filename="clip-${exportId}.srt"`,
+        "Cache-Control": "no-store",
+        "X-Content-Type-Options": "nosniff",
+      });
+      response.end(detail.captionsSrt);
+      return;
+    }
+
+    if (extra.length === 2 && extra[1] === "manifest.json" && method === "GET") {
+      const detail = await exports.get(user.id, projectId, exportId);
+      response.writeHead(200, {
+        "Content-Type": "application/json; charset=utf-8",
+        "Content-Disposition": `attachment; filename="clip-${exportId}-manifest.json"`,
+        "Cache-Control": "no-store",
+        "X-Content-Type-Options": "nosniff",
+      });
+      response.end(JSON.stringify(detail.manifest, null, 2));
+      return;
+    }
+
+    throw new HttpError(404, "CLIP_EXPORT_NOT_FOUND", "No clip-export endpoint with that path belongs to this project.");
+  }
+
+  /**
+   * Phase 12A: one immutable source per upload.
+   *
+   * The browser's existing upload capability only addresses the staging key.
+   * Completion measures the object, hashes it, proves a byte-range read, copies
+   * it to a fixed key, and writes a source row that migration 29 refuses to
+   * update. A replayed upload URL can replace staging bytes, never the source.
+   */
+  async function handleFootage(
+    request: IncomingMessage,
+    response: ServerResponse,
+    user: AuthenticatedUser,
+    projectId: string,
+    rest: string[],
+  ): Promise<void> {
+    const method = request.method ?? "GET";
+
+    // Ownership is proven before a footage row or object is touched.
+    await requireProjects().get(user.id, projectId);
+
+    if (rest.length === 0) {
+      const store = requireFootage();
+      const mediaStore = requireMediaStore();
+      const objects = requireMediaObjects();
+      if (method === "GET") {
+        const footage = await store.list(user.id, projectId, config.media.listLimit);
+        sendJson(response, 200, { ok: true, footage });
+        return;
+      }
+      if (method === "POST") {
+        const write = parseFootageInitiate(
+          await readJsonBody(request, config.media.bodyBytes),
+          config.footage,
+        );
+        const used = await mediaStore.usedBytes(user.id);
+        if (used + write.byteSize > config.media.ownerStorageBytes) {
+          throw new HttpError(
+            413,
+            "MEDIA_STORAGE_LIMIT",
+            `This account's media storage limit is ${config.media.ownerStorageBytes} bytes.`,
+          );
+        }
+
+        const footageId = newMediaId();
+        const objectKey = mediaObjectKey(user.id, footageId);
+        const upload = objects.presignPut(objectKey, config.media.uploadUrlSeconds);
+        const uploadExpiresAt = new Date(
+          now() + Math.min(config.media.uploadTtlMs, config.media.uploadUrlSeconds * 1000),
+        ).toISOString();
+
+        const media = await mediaStore.createPending(user.id, projectId, {
+          id: footageId,
+          kind: "video",
+          contentType: write.contentType,
+          byteSize: write.byteSize,
+          sceneKey: null,
+          objectKey,
+          uploadExpiresAt,
+        });
+
+        sendJson(response, 201, {
+          ok: true,
+          footageId,
+          media,
+          upload: {
+            url: upload.url,
+            method: "PUT",
+            headers: { "Content-Type": write.contentType },
+            expiresAt: upload.expiresAt,
+          },
+          limits: footageLimitsView(config.footage),
+        });
+        return;
+      }
+      throw new HttpError(405, "METHOD_NOT_ALLOWED", "Use GET or POST for project footage.");
+    }
+
+    const [footageId, action, ...extra] = rest;
+    if (!isChildId(footageId)) {
+      throw new HttpError(404, "FOOTAGE_NOT_FOUND", "No footage source with that id belongs to this project.");
+    }
+    if (action === "transcript" || action === "transcribe" || action === "corrections") {
+      await handleFootageTranscript(request, response, user, projectId, footageId, action, extra);
+      return;
+    }
+    if (action === "clip-proposals") {
+      await handleClipProposals(request, response, user, projectId, footageId, extra);
+      return;
+    }
+    if (action === "clip-exports") {
+      await handleClipExports(request, response, user, projectId, footageId, extra);
+      return;
+    }
+    if (action !== "complete" || extra.length > 0) {
+      throw new HttpError(404, "FOOTAGE_NOT_FOUND", "No footage source with that id belongs to this project.");
+    }
+    if (method !== "POST") {
+      throw new HttpError(405, "METHOD_NOT_ALLOWED", "Use POST to complete a footage upload.");
+    }
+
+    const store = requireFootage();
+    const mediaStore = requireMediaStore();
+    const objects = requireMediaObjects();
+
+    // Completion is idempotent: the measured source is returned on a retry.
+    const existing = await store.get(user.id, projectId, footageId);
+    if (existing) {
+      sendJson(response, 200, { ok: true, footage: existing, reused: true });
+      return;
+    }
+
+    const stored = await mediaStore.get(user.id, projectId, footageId);
+    if (!stored || stored.media.kind !== "video") {
+      throw new HttpError(404, "FOOTAGE_NOT_FOUND", "No footage source with that id belongs to this project.");
+    }
+    if (stored.media.status === "deleted") {
+      throw new HttpError(409, "MEDIA_DELETED", "This footage upload was deleted; start a new upload.");
+    }
+    if (stored.media.status === "ready") {
+      throw new HttpError(
+        409,
+        "FOOTAGE_STATE_CHANGED",
+        "This media is ready without a footage source; start a new upload.",
+      );
+    }
+    const stagingKey = stored.objectKey;
+    const discard = () => discardMedia(mediaStore, objects, user.id, projectId, footageId, stagingKey);
+    if (stored.media.uploadExpiresAt !== null && Date.parse(stored.media.uploadExpiresAt) <= now()) {
+      await discard();
+      throw new HttpError(409, "MEDIA_UPLOAD_EXPIRED", "This upload window has expired; start a new upload.");
+    }
+
+    const { filename } = parseFootageComplete(await readJsonBody(request, config.media.bodyBytes));
+    const head = await requireMediaBucket(() => objects.head(stagingKey));
+    if (head === null) {
+      throw new HttpError(409, "MEDIA_OBJECT_MISSING", "The uploaded object was not found in the bucket.");
+    }
+    if (head.byteSize === 0) {
+      await discard();
+      throw new HttpError(422, "FOOTAGE_EMPTY", "The uploaded object is empty.");
+    }
+    if (head.byteSize > stored.media.byteSize) {
+      await discard();
+      throw new HttpError(409, "MEDIA_SIZE_MISMATCH", "The uploaded object is larger than the declared size.");
+    }
+    if (head.byteSize > config.footage.maxBytes) {
+      await discard();
+      throw new HttpError(413, "FOOTAGE_TOO_LARGE", `Footage uploads are limited to ${config.footage.maxBytes} bytes.`);
+    }
+
+    const leading = await requireMediaBucket(() => objects.readRange(stagingKey, config.media.sniffBytes));
+    if (leading === null) {
+      throw new HttpError(409, "MEDIA_OBJECT_MISSING", "The uploaded object was not found in the bucket.");
+    }
+    const detected = detectMediaType(leading);
+    if (!detected || detected.kind !== "video" || !isFootageContentType(detected.contentType)) {
+      await discard();
+      throw new HttpError(422, "FOOTAGE_TYPE_MISMATCH", "The uploaded file is not an MP4 or MOV video.");
+    }
+
+    let measurement: FootageMeasurement;
+    try {
+      measurement = await measureFootage(objects, stagingKey, head.byteSize, config.footage);
+    } catch (error) {
+      // A file that cannot be measured will not become measurable on a retry;
+      // transient bucket failures leave the pending row for another attempt.
+      if (
+        error instanceof ApiError &&
+        (error.code === "FOOTAGE_UNREADABLE" ||
+          error.code === "FOOTAGE_TOO_LONG" ||
+          error.code === "FOOTAGE_INCOMPATIBLE")
+      ) {
+        await discard();
+      }
+      throw error;
+    }
+
+    const duplicate = await store.findBySha(user.id, projectId, measurement.sha256);
+    if (duplicate) {
+      await discard();
+      sendJson(response, 200, { ok: true, footage: duplicate, reused: true });
+      return;
+    }
+
+    const finalKey = footageObjectKey(user.id, footageId);
+    try {
+      await objects.copy(stagingKey, finalKey);
+    } catch {
+      throw new HttpError(
+        502,
+        "MEDIA_STORAGE_UNAVAILABLE",
+        "Private storage could not preserve the original footage.",
+      );
+    }
+    // Confirm the preserved key holds the same number of bytes the fingerprint
+    // covered, rather than trusting the copy silently.
+    const copied = await objects.head(finalKey).catch(() => null);
+    if (copied === null || copied.byteSize !== head.byteSize) {
+      await objects.delete(finalKey).catch(() => log.error("[footage] FINAL_OBJECT_DELETE_FAILED"));
+      throw new HttpError(
+        502,
+        "MEDIA_STORAGE_UNAVAILABLE",
+        "Private storage did not preserve the original footage.",
+      );
+    }
+
+    let source: FootageSource;
+    try {
+      source = await store.insert({
+        id: footageId,
+        ownerId: user.id,
+        projectId,
+        filename,
+        contentType: detected.contentType as FootageContentType,
+        byteSize: head.byteSize,
+        sha256: measurement.sha256,
+        durationSeconds: measurement.durationSeconds,
+        width: measurement.width,
+        height: measurement.height,
+        frameRate: measurement.frameRate,
+        videoCodec: measurement.videoCodec,
+        audioChannels: measurement.audioChannels,
+        rangeVerifiedAt: new Date(now()).toISOString(),
+        rangeCheckOffset: measurement.rangeCheckOffset,
+        rangeCheckBytes: measurement.rangeCheckBytes,
+      });
+    } catch (error) {
+      await objects.delete(finalKey).catch(() => log.error("[footage] FINAL_OBJECT_DELETE_FAILED"));
+      if (error instanceof ApiError && error.code === "FOOTAGE_DUPLICATE") {
+        // A parallel completion stored the same bytes first; reuse that source.
+        const winner = await store.findBySha(user.id, projectId, measurement.sha256);
+        if (winner) {
+          await discard();
+          sendJson(response, 200, { ok: true, footage: winner, reused: true });
+          return;
+        }
+      }
+      throw error;
+    }
+
+    try {
+      const marked = await mediaStore.markReady(user.id, projectId, footageId, {
+        contentType: detected.contentType,
+        byteSize: head.byteSize,
+        objectKey: finalKey,
+      });
+      if (!marked) {
+        throw new HttpError(409, "MEDIA_STATE_CHANGED", "This footage changed while it was being completed.");
+      }
+      // `other` is the existing polymorphic kind; the prefix keeps footage
+      // references distinguishable from catalog references.
+      await mediaStore.addReference(user.id, projectId, footageId, {
+        refKind: "other",
+        refId: footageReferenceId(footageId),
+      });
+    } catch (error) {
+      await store
+        .remove(user.id, projectId, footageId)
+        .catch(() => log.error("[footage] SOURCE_ROLLBACK_FAILED"));
+      await objects.delete(finalKey).catch(() => log.error("[footage] FINAL_OBJECT_DELETE_FAILED"));
+      await discard();
+      throw error;
+    }
+
+    try {
+      await objects.delete(stagingKey);
+    } catch {
+      log.error("[footage] STAGING_DELETE_FAILED");
+    }
+
+    sendJson(response, 201, { ok: true, footage: source, reused: false });
   }
 
   async function handleMedia(

@@ -1,4 +1,4 @@
-# StoryFrame — Phase 11 implemented; Phase 14 slices 1–3 landed
+# StoryFrame — Phase 12D/12E and Phase 13 local; Phase 14 slices 1–4 landed
 
 This repository state keeps the Phase 2 pieces — a **server-verified Supabase session boundary**, a **durable,
 idempotent usage ledger**, and the **project data model** with owner-scoped access — and the Phase 3 **private media
@@ -17,8 +17,20 @@ into an approved project revision the existing video export can render. Phase 14
 read-only project spend totals over the existing ledgers plus an effective-dated provider rate card and provider/model
 cost provenance; the image ledger now survives project deletion so its cost history keeps counting toward the account
 guard. Slice 3 adds project-attributable R2 Standard storage and Class A/B operation accounting at verified rates, with
-server-written estimate provenance and the account-level free allowance reported separately. See [the roadmap and merge
-gates](../ROADMAP.md) for the remaining phases.
+server-written estimate provenance and the account-level free allowance reported separately. Phase 12A adds immutable
+footage ingest: measured MP4 metadata, a stored SHA-256 fingerprint, a verified byte-range read, a real-footage
+compatibility gate, and a server-owned copy that a replayed upload URL cannot overwrite. A browser **Footage** tab now
+requests a fresh presigned playback URL, steps frames, jumps to time, seeks from timestamped transcript cue hooks, and
+records local in/out marks for review. Phase 12B adds a separate Deepgram Nova-3 pre-recorded STT adapter, an
+append-only original/correction transcript revision model with source fingerprints and cue timestamps, a minute-based
+reservation/settlement ledger, and transcript editing in the **Footage** tab. Phase 12C adds reviewable clip proposals
+through Ollama: the model chooses cue ids, the server derives exact source ranges and copies the quote from the pinned
+transcript revision, and deterministic context warnings flag cuts that start or end mid-thought, cross a speaker, or
+sit beside silence. Phase 12D/12E turn reviewed ranges into private MP4 exports with burned-in captions, bounded
+single or three-clip batches, and durable sweep/credit accounting. Phase 13 adds validated, allowlisted scoped edit
+plans with lock conflicts, provider/cost previews, a fingerprint recheck, and one-revision undo. Phase 14
+slice 4 adds a separate customer/promotional credit ledger and credit summary view, never folded into provider spend. See [the roadmap and
+merge gates](../ROADMAP.md) for the remaining phases.
 
 The account screens use real Supabase email/password sign-in, sign-up, and password recovery, and the signed-in
 workspace handles projects, media, planning, and exports. The Phase 1–2 connection-test screen remains a development
@@ -90,6 +102,9 @@ npm run verify:media-live # opt-in: two disposable accounts, real upload + playb
 npm run verify:stock-live # opt-in: real Pexels/Pixabay image and video searches through the adapters
 npm run verify:stock-routes-live # opt-in: hosted stock cache + media import/playback/delete through the routes
 npm run verify:r2-live    # opt-in: real R2 presign/upload/read/delete check (no bucket is created)
+npm run verify:transcription-live -- --source /absolute/path/to/real.mp4 # read-only Deepgram STT preflight; add --approve only for an approved paid run
+npm run verify:clip-edit-live # read-only preflight: migrations, source/proposal, exact JSON2Video call + credits, edit plan
+npm run verify:clip-edit-live -- --approve # opt-in: one real JSON2Video clip plus one edit-plan apply
 npm run verify:sql        # apply every migration to in-memory PostgreSQL and assert RLS, triggers, cascades
 npm run audit:media       # read-only bucket-vs-database orphan audit (needs hosted Supabase + R2 values)
 npm run start:server      # server without watch
@@ -99,6 +114,39 @@ npm start                 # production start, after npm run build
 `verify:stock-routes-live` also needs `R2_BUCKET_NAME` alongside the Supabase and provider values; the configured
 bucket is `story-frame`. Without R2 it still checks search, the durable cache, and the media list, and skips the
 import, playback, and delete checks.
+
+### Clip-export and edit-plan live acceptance
+
+`verify:clip-edit-live` is an opt-in check for an already-deployed server and hosted Supabase. The default run is
+read-only and uses only GET requests: no route POST, no RPC, and no provider call. It verifies the Phase 12–14
+schema, reads the supplied project, footage, transcript, and proposal through the owner's routes, plans the exact clip
+with the same pure planner the server uses, and prints the one JSON2Video call and credit estimate. It creates no rows
+and makes no provider call. Add `--approve` only after reviewing that output; the approved run submits exactly that one
+movie, polls it to `ready`/`failed`, then creates and applies one narration-only edit plan. The edit-plan apply is also the transaction test: project version and the
+single appended revision must advance together, and a replay must return `409`.
+
+The deployed target must have migrations 29–34 applied, `JSON2VIDEO_API_KEY` and the R2 credentials configured, and
+enough remaining daily video credits for the printed estimate. The dry-run checks the Phase 12–14 tables and columns;
+the `apply_edit_plan` function itself is exercised only on the approved apply. The local shell needs:
+
+```bash
+SUPABASE_URL=https://<project>.supabase.co
+SUPABASE_SERVICE_ROLE_KEY=<service-role-key>       # readiness reads only; never printed
+STORYFRAME_LIVE_URL=https://<storyframe-host>      # https, or localhost for a local server
+STORYFRAME_LIVE_TOKEN=<owner access token>         # never printed
+STORYFRAME_LIVE_PROJECT_ID=<project uuid>
+STORYFRAME_LIVE_FOOTAGE_ID=<footage uuid>
+STORYFRAME_LIVE_PROPOSAL_ID=<ready clip proposal uuid>
+# optional
+STORYFRAME_LIVE_MAX_CREDITS=10                    # refuse the run above this estimate
+STORYFRAME_LIVE_TIMEOUT_MS=900000                 # clip poll deadline
+```
+
+The project, footage, transcript, and proposal must already exist and belong to the token's account; the harness
+does not upload footage, transcribe, or generate proposals. That keeps the preflight independent of Deepgram and
+the language model. The edit-plan command only rewrites the first scene's narration, so it must not be locked; the
+preflight refuses before `--approve` if it is. The approved run changes that project document by one revision and
+spends provider credit for one clip.
 
 For an external preview hostname, allow it explicitly instead of using a blanket allowlist:
 
@@ -133,9 +181,9 @@ NODE_ENV=production HOST=0.0.0.0 PORT=8080 npm start
   probed), warning about provider keys whose feature stays disabled; then it fetches `/` and asserts the page references
   a built bundle and that the bundle is served, `/api/health` and asserts the instance is ready (naming any false flag),
   and an unknown `/api` path that must be the JSON `404`. With the Supabase values set it also reads
-  `render_snapshots.variant_index` and `provider_jobs.variant_index` with the service role, so a missing Phase 11
-  migration fails the deploy check instead of the first video export. Exit `0` all passed, `1` something failed, `2` no
-  usable origin.
+  `render_snapshots.variant_index`, `provider_jobs.variant_index`, and `footage_clip_proposals.transcript_revision`
+  with the service role, so a missing Phase 11 or Phase 12C migration fails the deploy check instead of the first
+  affected request. Exit `0` all passed, `1` something failed, `2` no usable origin.
 - [`render.yaml`](render.yaml) declares one always-on web service: `npm ci --include=dev && npm run build`, `npm start`,
   `healthCheckPath: /api/health`, `HOST=0.0.0.0`, `NODE_ENV=production`, `autoDeployTrigger: checksPass` so a deploy waits
   for CI, and every credential as `sync: false` so it is entered in the dashboard. The instance has to stay awake on a
@@ -221,7 +269,8 @@ in the dashboard and never committed.
 | Supabase (auth, ledger, projects) | `SUPABASE_URL`, `SUPABASE_PUBLISHABLE_KEY`, `SUPABASE_SERVICE_ROLE_KEY` |
 | Private media bucket | `R2_ENDPOINT`, `R2_BUCKET_NAME`, `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY` |
 | Planning and the AI connection test | `OLLAMA_API_KEY` |
-| Narration | `DEEPGRAM_API_KEY` |
+| Narration and transcription | `DEEPGRAM_API_KEY` (Aura-2 TTS and the separate Nova-3 STT adapter) |
+| Footage transcription bounds | `FOOTAGE_TRANSCRIPTION_TIMEOUT_MS`, `FOOTAGE_TRANSCRIPTION_DAILY_MINUTES`, `FOOTAGE_TRANSCRIPTION_DAILY_USD` |
 | Video export | `JSON2VIDEO_API_KEY` |
 | Lip sync | `EVERYPIXEL_CLIENT_ID`, `EVERYPIXEL_SECRET_ID` |
 | Stock search | `PEXELS_API_KEY`, `PIXABAY_API_KEY` |
@@ -257,9 +306,10 @@ NODE_ENV=production PORT=8788 HOST=0.0.0.0 \
 APP_ORIGIN=http://127.0.0.1:8788 npm run preflight:deploy -- http://127.0.0.1:8788
 ```
 
-Exit `0` with 22/22 means the probe itself works — the client and its bundle are served, `/api/health` is ready, an
-unknown `/api` path is the JSON `404`, and both video-export schema columns plus all six spend/R2 views are readable.
-The eight schema checks fail, and the command exits `1`, until migrations 24, 25, 27, and 28 are applied. The startup line already
+Exit `0` with 23/23 means the probe itself works — the client and its bundle are served, `/api/health` is ready, an
+unknown `/api` path is the JSON `404`, and the video-export, footage, transcript, and clip-proposal schema columns plus
+all seven spend/R2/credit views are readable.
+The schema checks fail, and the command exits `1`, until migrations 24, 25, 27, 28, and 31 are applied. The startup line already
 shows the three caps, so the evidence you will rely on in step 4 has been seen once before it matters. This step cannot speak for the host: `dist/` here is built by the
 command above, and every value it checks comes from this shell or this `.env`. Stop the server (`Ctrl-C`, or kill its
 PID) before moving on.
@@ -388,7 +438,7 @@ that applies the new plan. Add the paid provider keys only once the instance is 
 report `serviceDetails.plan: "starter"`. *Build Pipeline* has its own Starter tier and can read Starter while the
 instance is still `free`. Wait for the deploy the switch triggers to reach `live`; its startup line must show the same
 three caps as `render.yaml` (`video.maxBytes=67108864`, `lipsync.maxInputBytes=16777216`,
-`lipsync.maxOutputBytes=67108864`). Re-run step 4 unchanged: 22/22 `PASS`, exit `0`, then `/api/health` `200` with
+`lipsync.maxOutputBytes=67108864`). Re-run step 4 unchanged: 23/23 `PASS`, exit `0`, then `/api/health` `200` with
 `auth`, `ledger`, and `storage` true. To prove the instance stays awake, note the time of a successful health request,
 leave the service idle for at least 20 minutes, and request `/api/health` again: it should answer without the ~1 minute
 boot, the logs should show no new startup banner, and *Events* should show no spin-down. A pending image or render
@@ -481,6 +531,14 @@ these tables. Apply them in filename order:
 26. `20261128091000_preserve_image_usage_on_project_delete.sql` (preserve image spend when a project is deleted)
 27. `20261128100000_add_provider_rate_card_and_spend_provenance.sql` (Phase 14 slice 2: effective-dated rate card and provider/model spend provenance)
 28. `20261128110000_add_project_r2_accounting.sql` (Phase 14 slice 3: verified R2 rates, append-only operation ledger, and project storage/operation views)
+29. `20261128120000_add_footage_sources.sql` (Phase 12A: immutable footage sources, measured metadata, and range proof)
+30. `20261128130000_add_footage_transcripts.sql` (additive Phase 12B: nullable legacy `audio_channels`, original/correction transcript revisions, minute rate, and idempotent transcription ledger)
+31. `20261128140000_add_footage_clip_proposals.sql` (Phase 12C: transcript-revision-pinned clip proposals with exact cue ranges and server-owned warnings)
+32. `20261128150000_add_footage_clip_exports.sql` (Phase 12D/12E: `footage-clip` render/job kinds, source-range/framing/caption/manifest columns, and one pending export per proposal)
+33. `20261128160000_add_edit_plans.sql` (Phase 13: durable validated plan rows pinned to a base project version/fingerprint; browser access revoked)
+34. `20261128170000_add_account_credits.sql` (Phase 14: customer/promotional/adjustment credit ledger and a project credit summary view, separate from provider spend)
+35. `20261128180000_create_billing.sql` (Phase 15: server-owned subscriptions, fake/provider checkout sessions, and unique webhook event ids)
+36. `20261128190000_create_studio_records.sql` (Phases 16–D1: server-owned records for backups, teams and workspace memberships, brands, formats, languages, publishing, API keys, templates, and discovery)
 
 Run the compatibility check first. It must return no rows:
 
@@ -494,7 +552,11 @@ where table_schema = 'public'
     'provider_jobs', 'render_snapshots', 'profiles', 'model_health', 'stock_search_cache',
     'image_generations', 'narration_tracks', 'narration_usage', 'video_usage',
     'lipsync_exports', 'lipsync_usage', 'job_leases',
-    'products', 'campaigns', 'product_ad_concepts', 'provider_rate_card'
+    'products', 'campaigns', 'product_ad_concepts', 'provider_rate_card',
+    'footage_sources', 'footage_transcripts', 'footage_transcript_revisions',
+    'footage_transcription_usage', 'footage_clip_proposals', 'edit_plans',
+    'account_credit_ledger', 'billing_subscriptions', 'billing_checkout_sessions',
+    'billing_events', 'studio_records'
   );
 ```
 
@@ -524,7 +586,7 @@ service-role read of `product_ad_concepts` returning `200 []`. The twenty-fourth
 `20261127130000_allow_ad_concept_variants.sql`, is **not applied**: a PostgREST read of
 `render_snapshots.variant_index` returns `400` with code `42703`. Apply it before deploying this code; until then a
 deployment running it answers `503 VIDEO_SCHEMA_OUTDATED` for every new video export, and `npm run preflight:deploy`
-fails its two column checks plus its six spend/R2 view checks. The twenty-fifth,
+fails its column checks plus its seven spend/R2/credit view checks. The twenty-fifth,
 `20261128090000_create_project_spend_views.sql`, is also **not applied**; until it is,
 `GET /api/projects/:id/spend` answers `503 SPEND_UNAVAILABLE`, while existing paid routes are unaffected. The
 twenty-sixth, `20261128091000_preserve_image_usage_on_project_delete.sql`, is **not applied** either; until it is,
@@ -533,8 +595,14 @@ deleting a project still deletes its image cost rows. The twenty-seventh,
 cannot read `project_spend_breakdown` and the preflight breakdown check fails. The twenty-eighth,
 `20261128110000_add_project_r2_accounting.sql`, is also **not applied**; until it is, the spend route cannot read
 `project_r2_storage` or `project_r2_operations`, so R2 accounting fails the request and the two R2 preflight checks
-fail. Media upload and playback keep working because their R2 ledger writes are best-effort. `npm run verify:sql`
-proves all twenty-eight files locally first and now reports 183/183; after applying the first two Phase 9 migrations a PostgREST probe returned `200` for
+fail. Media upload and playback keep working because their R2 ledger writes are best-effort. The twenty-ninth,
+`20261128120000_add_footage_sources.sql`, is also **not applied**; until it is, footage ingest answers
+`503 FOOTAGE_STORE_UNAVAILABLE` while the existing media routes are unaffected. The thirtieth,
+`20261128130000_add_footage_transcripts.sql`, is **not applied**; until it is, transcript reads/transcription/corrections
+answer `503 TRANSCRIPT_STORE_UNAVAILABLE`, while 12A footage ingest and playback remain unaffected. The thirty-first,
+`20261128140000_add_footage_clip_proposals.sql`, is also **not applied**; until it is, proposal reads/generation answer
+`503 CLIP_PROPOSAL_STORE_UNAVAILABLE`, while transcript routes remain unaffected. `npm run verify:sql` proves all
+thirty-six files locally first and now reports 248/248; the 12B prerequisite checks cover the migration boundary, additive channel column, nullable legacy state, zero/over-limit rejection, immutable revisions, replay/key-reuse behavior, and the pending-attempt guard. The 12C checks cover the revision-pinned row, exact range, warning-array, authenticated-read denial, and append-only grants. The 12D/12E checks cover the new kinds, one-pending-per-proposal rule, 90-second range cap, required manifest, and service-only grants. The Phase 13 checks cover base-version/fingerprint validation, cascade cleanup, browser denial, and the atomic apply function: one revision, applied status at the returned version, stale-project rollback, double-apply refusal, expiry, and missing-plan/browser denials. The credit checks cover the separate customer/promotional/provider-unit totals, reconciliation counts, idempotency, zero rejection, browser denial, and project-delete preservation. The Phase 15 checks cover one subscription per owner, unique provider ids and checkout idempotency keys, unique provider event ids, and browser denial for all three billing tables. The thirty-fifth migration, `20261128180000_create_billing.sql`, is **not applied**; until it is, billing routes answer `503 BILLING_STORE_UNAVAILABLE` while existing project and render routes keep their legacy guards. The studio checks cover owner/kind/key uniqueness, the kind allowlist, global API-key and invitation digest uniqueness, and browser denial; the thirty-sixth migration, `20261128190000_create_studio_records.sql`, is **not applied**, so the Studio, discovery, backup, publishing, and public API routes answer `503 STUDIO_STORE_UNAVAILABLE`. After applying the first two Phase 9 migrations a PostgREST probe returned `200` for
 `render_snapshots.kind`, `render_snapshots.media_id`, and `video_usage`.** The Phase 6 catalog was
 checked directly after applying it: `media_metadata.provenance` and its object constraint exist,
 `media_metadata_ready_stock_import_key` is a partial unique index on the owner, project, provider, asset id, and
@@ -635,9 +703,10 @@ needs the Supabase dashboard; the service-role key cannot edit URL configuration
 | `IMAGE_DAILY_IMAGES_PER_USER`, `IMAGE_DAILY_USD_PER_USER` | Per-account spending guard over a rolling 24 hours: recorded attempts and their estimated USD (defaults 20 images and $1.00). Either value set to `0` disables that dimension. Leonardo attempts count toward images but not USD because its rate is unpublished. |
 | `IMAGE_PENDING_ABANDON_AFTER_MS`, `IMAGE_PENDING_SWEEP_INTERVAL_MS` | A pending generation older than the abandon window (default 15 minutes, minimum 1 minute) is settled as `IMAGE_GENERATION_ABANDONED` instead of blocking new images. The background sweep runs on the interval (default 60 seconds; `0` disables it, while generation requests still settle stale rows opportunistically); each pass also resumes a pending job older than `IMAGE_GENERATION_TIMEOUT_MS`, the request's own poll window. |
 | `STOCK_IMPORT_TIMEOUT_MS`, `STOCK_IMPORT_REDIRECTS` | Import download timeout and redirect bound (defaults 30000 ms, 3 hops). |
-| `DEEPGRAM_API_KEY` | Deepgram Aura-2 text-to-speech key. Read only in the Node process, sent as `Authorization: Token`, and never stored in a narration row or returned to the browser. |
+| `DEEPGRAM_API_KEY` | Deepgram Aura-2 text-to-speech and Nova-3 pre-recorded transcription key. Read only in the Node process, sent as `Authorization: Token`, and never stored in a narration/transcript row or returned to the browser. |
 | `NARRATION_TIMEOUT_MS`, `NARRATION_MAX_AUDIO_BYTES` | Deepgram request timeout and generated-audio size bound (defaults 60000 ms and 25 MiB). Deepgram accepts at most 2,000 characters per Aura-2 request. |
 | `NARRATION_DAILY_CHARS_PER_USER`, `NARRATION_DAILY_USD_PER_USER` | Per-account Deepgram spending guard over a rolling 24 hours. Every preview and generation attempt, including a failed provider call, is recorded before it is billed; the next request is refused with `429 NARRATION_SPEND_LIMIT` when it would exceed either limit (defaults 100,000 characters and $3.00). `0` disables that dimension. |
+| `FOOTAGE_TRANSCRIPTION_TIMEOUT_MS`, `FOOTAGE_TRANSCRIPTION_DAILY_MINUTES`, `FOOTAGE_TRANSCRIPTION_DAILY_USD` | Separate Nova-3 STT call timeout (default 300000 ms), and rolling 24-hour per-account guard (defaults 60 processed minutes and $1.00). The private source URL is signed for this timeout plus 60 seconds (360 seconds at the default). Both limits count every reserved attempt, including failed or unknown outcomes; `0` disables that dimension. |
 | `JSON2VIDEO_API_KEY` | JSON2Video key, sent only as `x-api-key` from the Node process. Without it every export is refused `503 VIDEO_PROVIDER_DISABLED` before a row or a reservation is written. |
 | `VIDEO_RESOLUTION` | Documented provider preset (default `full-hd`, 1920×1080 at 25 fps). `custom` is refused because the project document carries no canvas size. |
 | `VIDEO_TIMEOUT_MS`, `VIDEO_SWEEP_INTERVAL_MS` | Submit/poll timeout (default 30000; 5000–120000) and the sweep cadence, which is the only clock that advances a render (default 60000; 0–600000). `0` disables the timer and leaves an export to the next deploy. |
@@ -882,6 +951,24 @@ queueing, retries, and rendering, and is refreshed for a retry rather than persi
 
 | Route | Purpose |
 | --- | --- |
+| `GET /api/projects/:id/footage` | List measured footage sources, newest first. |
+| `POST /api/projects/:id/footage` | Reserve a video upload from `{ contentType, byteSize }`. Returns a `footageId`, a presigned `PUT` ticket, and the duration/size caps. |
+| `POST /api/projects/:id/footage/:footageId/complete` | Measure, fingerprint, range-check, and finalize an immutable source from `{ filename }`. Idempotent; identical bytes reuse the existing source. |
+| `GET /api/projects/:id/footage/:footageId/transcript` | Read the current transcript revision, or `404 TRANSCRIPT_NOT_FOUND`. |
+| `POST /api/projects/:id/footage/:footageId/transcribe` | Reserve the billable attempt and transcribe the source once. Requires `Idempotency-Key`; a completed source is returned instead of calling Deepgram again, and a different key while the same source is pending returns `409 TRANSCRIPTION_ATTEMPT_EXISTS`. |
+| `POST /api/projects/:id/footage/:footageId/corrections` | Append a full correction snapshot from `{ baseRevision, cues: [{ id, text, speaker }] }`. Requires `Idempotency-Key`; a stale base returns `409 TRANSCRIPT_REVISION_CONFLICT`, and a reused key with a different body returns `409 IDEMPOTENCY_KEY_REUSED`. |
+| `GET /api/projects/:id/footage/:footageId/clip-proposals` | List reviewable clip proposals pinned to transcript revisions. Exact cue times, quotes, and deterministic context warnings are returned. |
+| `POST /api/projects/:id/footage/:footageId/clip-proposals` | Generate 1–6 proposals from `{ baseRevision, instruction? }` with Ollama. Requires `Idempotency-Key`; only cue ids are accepted from the model, and the server derives exact ranges/quotes. |
+| `GET /api/projects/:id/footage/:footageId/clip-exports` | List durable clip exports and their status. |
+| `POST /api/projects/:id/footage/:footageId/clip-exports` | Export one reviewed proposal from `{ proposalId, baseTranscriptRevision, startCueId?, endCueId?, framing?, captions? }`. Requires `Idempotency-Key`. |
+| `POST /api/projects/:id/footage/:footageId/clip-exports/batch` | Export 1–3 proposal ids sequentially. Requires `Idempotency-Key`; each result is returned independently. |
+| `GET`/`DELETE /api/projects/:id/footage/:footageId/clip-exports/:exportId` | Read one export or delete a settled export and its private output. |
+| `GET …/clip-exports/:exportId/playback` | Fresh presigned playback URL for a ready clip. |
+| `GET …/clip-exports/:exportId/captions.srt` / `manifest.json` | Download the exact clip-relative SRT and source manifest. |
+| `POST /api/projects/:id/edit-plans` | Validate an allowlisted command list against the saved version and return a plan without mutating the project. |
+| `GET`/`DELETE /api/projects/:id/edit-plans/:planId` | Read or discard a proposed plan. |
+| `POST /api/projects/:id/edit-plans/:planId/apply` | Recompute the plan, reject stale/locked plans, and save exactly one project revision. |
+| `GET /api/projects/:id/credits` | Read settled/pending customer credits, promotional USD, provider-credit units, adjustments, and reconciliation counts. |
 | `GET /api/projects/:id/media` | List the project's media with status and reference count. |
 | `POST /api/projects/:id/media` | Reserve an upload from `{ kind, contentType, byteSize, sceneKey? }`. Returns the media row and a presigned `PUT` ticket. |
 | `POST /api/projects/:id/media/:mediaId/complete` | Verify the stored object and mark the media `ready`. |
@@ -905,6 +992,25 @@ uploads bytes straight to R2, then calls `complete`. Completion does not trust t
 Media ids are server-generated UUIDs. A per-account quota (`MEDIA_OWNER_STORAGE_BYTES`) is checked before a reservation
 is written. All media routes need the verified session and an owned project; another account's project answers exactly
 like a missing one (`404`).
+
+### Footage ingest (Phase 12A)
+
+`POST /api/projects/:id/footage` reserves a video upload under the explicit `MEDIA_VIDEO_MAX_BYTES` cap and the
+`FOOTAGE_MAX_SECONDS` ceiling (600 s by default). Completion measures the stored object through ranged MP4 box reads:
+actual duration, dimensions, average frame rate, and codec, plus audio presence, display rotation, frame-rate
+stability, and HDR color. Fragmented files, a missing video track, unknown durations, and anything past the ceiling are
+refused (`422 FOOTAGE_UNREADABLE` / `FOOTAGE_TOO_LONG`). A compatibility gate refuses HEVC/H.265, variable frame rate,
+non-zero rotation, HDR transfers (in `colr` or the H.264 SPS VUI), and sources with no audio track or an empty audio
+track (`422 FOOTAGE_INCOMPATIBLE`): clip export renders a fixed 25 fps H.264/SDR movie, so those inputs need an
+approved normalization step first.
+
+Completion then streams the whole object through SHA-256 and re-reads the final 64 KiB as a byte range, requiring a
+`206` response with byte-identical data (`502 FOOTAGE_RANGE_CHECK_FAILED` otherwise). Only then does it copy the upload
+server-side to `footage/<owner>/<id>/source`, point the media row at that copy, and insert one `footage_sources` row.
+Migration 29 grants no update privilege and its trigger refuses updates, so a replayed upload capability can replace
+only the staging key, never the bytes the fingerprint describes. Identical bytes in one project reuse the first source;
+an `other` reference with the `footage:<id>` prefix keeps the original out of retention. The source id is the media id, so
+playback uses the normal `GET /api/projects/:id/media/:mediaId/url` route.
 
 Browser uploads and playback are cross-origin requests to the bucket, so the bucket needs an exact-origin CORS rule.
 [`cors.json`](cors.json) holds the narrow rule applied to `story-frame` on 2026-11-24: `GET`/`PUT`/`HEAD`, the
@@ -934,6 +1040,308 @@ presigned upload from the origin in `cors.json`, so a bucket rule left on an old
 surfacing as a 403 in the browser. Measured with a stale origin: `403`, no allow-origin, and the suites dropped to
 `7/8`, `37/38`, and `34/35`. `verify:image-live` and `verify:stock-routes-live` are deliberately left out: their bytes
 reach R2 from the server (provider image generation and stock import), so there is no browser upload to preflight.
+
+### Footage review player (Phase 12A)
+
+The editor's **Footage** tab lists the project's measured, immutable sources through `GET /api/projects/:id/footage`.
+Selecting one requests a fresh presigned URL through `GET /api/projects/:id/media/:mediaId/url`; the panel shows the
+link expiry and can refresh it. `FootageReviewPlayer` adds the review controls:
+
+- frame stepping at the measured average frame rate (`1 / frameRate`), clamped to the source;
+- a jump field accepting seconds, `m:ss`, or `h:mm:ss`, with values past the measured duration refused;
+- optional timestamped transcript cues. A cue click seeks through the same clamped seek path. With no cues, the player
+  says so and never invents a transcript; Phase 12B supplies the current revision's cues from the server;
+- local in/out marks with a range readout and clear. Marks are review state only; this does not mutate the immutable
+  source or add a migration.
+
+`tests/footage-panel.test.tsx` covers the list and presigned-URL requests, empty state, frame stepping, time jumps,
+transcript cue seeking, and in/out validation in jsdom. It also mounts `ProjectEditor` and switches to the Footage tab,
+so the tab-to-panel-to-player integration is exercised instead of only rendering the panel directly. jsdom does not play
+media, so the following browser check is the seek verification; it is recorded only because it actually ran.
+
+**Seek verification (2026-11-28): PASS against a live R2 presigned URL.** A temporary Vite harness mounted the actual
+`FootageReviewPlayer` in Chromium against a **47,366-byte, 320×240, 2 s, 25 fps H.264/AAC MP4** uploaded
+through the deployed app's generic media flow: `POST /api/projects/:id/media` → direct presigned `PUT` → complete. The
+player received a real signed R2 playback URL with a 300-second expiry. Chromium requested it as a media resource and
+R2 returned `206` for `bytes 0-47365/47366` with `video/mp4`. The browser reported `readyState 4`, `networkState 1`,
+`duration 2`, no media error, and seekable range `[0, 2]`.
+
+Observed `currentTime` values: initial `0`; **Next frame** `0.040` (frame 2/50); **Jump to time** `1.200`; transcript
+cue `1.250`; **Mark in** `1.250`; **Jump to time** `1.800`; **Mark out** `1.800`; range `0:00.550`. The disposable
+project and account were deleted, and the project/media row counts were zero afterward. The object cleanup went through
+the project-delete path; the bucket was not listed independently for this run.
+
+**Scope of this check.** The hosted database does not have `public.footage_sources` (migration 29 is not applied), so
+the real Footage tab/API was not exercised; the harness mounted the actual player component. The harness origin is not
+listed in `cors.json`, and the `<video>` element loaded the URL as a no-CORS media request. This proves live R2
+playback and seeking, not a CORS-gated `fetch` or browser upload. The jsdom test above still covers the signed-route
+request and payload.
+
+### Transcription and corrections (Phase 12B)
+
+`POST /api/projects/:id/footage/:footageId/transcribe` uses a **separate** Deepgram adapter, not the Aura-2 narration
+adapter. It calls `POST https://api.deepgram.com/v1/listen` with `Token` authentication, `model=nova-3`, English,
+`smart_format=true`, `punctuate=true`, `filler_words=true`, `utterances=true`, `paragraphs=true`,
+`diarize_model=latest`, and `mip_opt_out=true`. The source is a short-lived presigned URL signed for the provider timeout
+plus a 60-second margin (360 seconds at the 300-second default); the browser never receives the Deepgram key or the
+source URL.
+
+The published Nova-3 monolingual pre-recorded pay-as-you-go **promo rate** was **$0.0043 per processed minute**, rechecked
+on 2026-11-28. The price is unchanged from the original check, so the rate-card version remains
+`deepgram-nova-3-prerecorded-2026-11-28`; no new effective-dated row is needed. Deepgram bills processed seconds rather
+than whole blocks and multiplies by channels, so StoryFrame uses:
+
+```text
+billableSeconds = providerDurationSeconds × providerChannels
+costUsd         = billableSeconds / 60 × 0.0043
+```
+
+The rate row is `deepgram / nova-3 / minute / $0.0043` with version `deepgram-nova-3-prerecorded-2026-11-28`. The
+pricing page still labels the speech-to-text section “Promo pricing”, so re-verify the rate before a live acceptance run.
+A 10-minute stereo source therefore costs about **$0.086** before any promotional or account credit.
+
+**MIP and retention.** Deepgram’s current policy puts API requests into the Model Improvement Program and retains them
+by default. The account’s project list returned **`mip_opt_out: false`** on 2026-11-28, so the account remains MIP
+opt-in and StoryFrame does not change that project setting. Instead, every Nova-3 STT request sends
+`mip_opt_out=true`, opting that individual request out of model improvement. Deepgram’s **2026-03-05 changelog** says
+MIP opt-in/out has **no impact on listed pricing**, so the $0.0043 rate and `deepgram-nova-3-prerecorded-2026-11-28`
+rate-card version are unchanged.
+
+The resulting retention behavior is request-level: opted-out audio and transcript receive processing-time retention
+only, while request metadata and usage logs are still retained for 90 days. This is not a project-wide opt-out, and an
+enterprise contract could differ. The adapter always includes the parameter, so a deployment cannot accidentally
+fall back to the default training/retention path for transcription.
+
+**Revision model.** `footage_transcripts` is one head per source with the source SHA-256, current revision number, and
+current body hash. `footage_transcript_revisions` stores full snapshots: revision 1 is the immutable provider original;
+each correction is an append with `parent_revision`, a stable cue-id set, unchanged cue start/end times, editable text
+and speaker labels, `request_sha256`, and `words: []`. Cues are returned in the original order even if the request
+reorders them. The original provider word timings stay in revision 1; a corrected revision does not claim word-level
+alignment after text changes. Updates to revision rows
+are refused by trigger, while project/user cascades can still remove them.
+
+**Idempotent billing.** The server reserves a `footage_transcription_usage` row under a per-owner advisory lock before
+calling Deepgram. The row is keyed by the verified owner and `Idempotency-Key`; the same key returns the existing
+attempt rather than charging again, and the request hash covers the footage id, rate version, source fingerprint,
+duration/channels, and exact provider options, including `mip_opt_out=true`. A pre-change idempotency key therefore
+has a different hash and is not replayed as an opted-out attempt. A different key cannot start a second attempt while
+the same source is pending, and a reused key with a different request hash is refused. Rolling limits are
+`FOOTAGE_TRANSCRIPTION_DAILY_MINUTES` (default 60) and `FOOTAGE_TRANSCRIPTION_DAILY_USD` (default $1.00). A failed
+provider attempt remains counted, and an outcome that could not be stored is settled `unknown` rather than retried
+automatically. Settlement uses Deepgram's reported duration and channel count, not the pre-call estimate. A correction
+replay is recognized by its own request hash before the database compares the base revision, so a lost response does
+not turn into a revision conflict or a duplicate snapshot.
+
+**Audio-channel prerequisite decision.** Migration 29 remains the immutable Phase 12A source contract. Migration 30 is the additive 12B migration and adds `footage_sources.audio_channels`, so an environment that already applied 29 can roll forward without rewriting a prior migration. New ingest always writes the measured channel count and the database accepts only `1`–`32`; `0` and `33` are refused. Null is reserved for a legacy row that predates the field. There is **no automatic backfill**: SQL cannot infer audio channels from an MP4, and 12A rows refuse `UPDATE`. The server maps a missing value to `0`, shows “channels unmeasured”, and refuses transcription with `422 FOOTAGE_CHANNELS_UNMEASURED` before reserving credit or calling Deepgram. The Footage tab disables **Transcribe footage** for that source. The operational recovery is a controlled re-ingest of the source; because the current API has no source-delete/re-measure endpoint and identical bytes are unique per project, that currently requires removing the old source through the project lifecycle (or a deliberate operator repair). No silent channel guess or UPDATE is performed. `verify:sql` asserts the nullable legacy state, the measured row, and the `0`/`33` rejections.
+
+**Browser/API evidence.** `tests/footage.test.ts` covers a real MP4 fixture through transcription with a fake provider:
+the request reserves once, returns two speaker-labelled cues and four word timings, settles **12 s × 2 channels =
+$0.00172**, reuses the transcript without a second provider call, appends a correction as revision 2 with word
+alignment removed, replays the same correction key after the head advanced without adding a revision, refuses a
+reused key with a different body, and refuses a stale base revision. It also refuses a second key while the source
+is pending and records no provider call. `tests/footage-panel.test.tsx` covers the review controls. This is
+offline evidence only: no Deepgram STT call or hosted transcript row has been made here, and the live R2-presign browser
+path remains **UNVERIFIED**. Migration 30 is local/unapplied, so the route is unavailable on the current hosted schema.
+
+**Live acceptance harness (prepared, not run).** The opt-in command is
+`npm run verify:transcription-live -- --source /absolute/path/to/real.mp4` (or `.mov`). The default is a read-only
+preflight: it validates the source locally, checks that the required environment names are present, reads the hosted
+schema through the service role, and prints every missing prerequisite. It creates no user or project, uploads
+nothing, and makes no Deepgram request; it does not validate the R2 or Deepgram credentials themselves. Add `--approve` only when
+the run is approved: the same preflight must pass first, then the harness creates one disposable user/project, uploads
+the source through the real footage route, makes exactly one Deepgram request, checks the `mip_opt_out=true` outbound
+query and the persisted revision/ledger, verifies one correction, and removes the project, user, and source objects.
+
+Exact prerequisites:
+
+1. Apply hosted migrations **29 and 30** in order through the normal Supabase migration path; the harness never
+   applies migrations. Migration 30 is the gate: the preflight checks `footage_sources.audio_channels`,
+   `footage_transcripts`, `footage_transcript_revisions`, `footage_transcription_usage`, and the
+   `deepgram / nova-3 / minute / $0.0043` rate row. Until they are applied, both modes exit `2` before the server
+   starts or any provider call is attempted.
+2. Set `SUPABASE_URL`, `SUPABASE_PUBLISHABLE_KEY` (or `SUPABASE_ANON_KEY`), `SUPABASE_SERVICE_ROLE_KEY`, the four R2
+   values (`R2_ENDPOINT` / `CLOUDFLARE_S3_ENDPOINT_URL`, `R2_BUCKET_NAME` / `CLOUDFLARE_R2_BUCKET_NAME`,
+   `R2_ACCESS_KEY_ID` / `CLOUDFLARE_ACCESS_ID`, and `R2_SECRET_ACCESS_KEY` / `CLOUDFLARE_SECRET_ACCESS_KEY`), and
+   `DEEPGRAM_API_KEY` in the shell or `storyframe/.env`. The `R2_BUCKET_NAME` bucket must already
+   exist and the credentials must allow PUT/HEAD/GET/DELETE for the harness to complete.
+3. Provide a real source with an **H.264 video track** (`avc1`/`avc3`), **SDR**, **constant frame rate**, **no display
+   rotation**, and **an audio track with 1–32 measured channels**. It must be MP4 or MOV, contain actual speech,
+   be longer than 0 seconds, no longer than `FOOTAGE_MAX_SECONDS` (600 unless configured lower), and fit the configured
+   footage byte cap. The local probe cannot prove the file contains speech; that is verified only by the approved
+   provider call.
+4. No Deepgram console MIP toggle is required. The account remains MIP opt-in; this adapter sends
+   `mip_opt_out=true` on every STT request without changing the project setting or the listed price.
+5. The run must fit the configured `FOOTAGE_TRANSCRIPTION_DAILY_MINUTES` and `FOOTAGE_TRANSCRIPTION_DAILY_USD` caps
+   (defaults 60 minutes and $1 per rolling 24 hours); the fresh disposable user starts with no prior usage.
+6. The approved call is billed once at `processed seconds × channels / 60 × $0.0043`; the preflight prints its estimate.
+
+The harness is **prepared but not run**. No live Deepgram request or hosted migration was made in this pass.
+
+### Clip proposals (Phase 12C)
+
+`GET /api/projects/:id/footage/:footageId/clip-proposals` lists saved proposals for the source, each pinned to the
+transcript revision it cites and marked stale when the head has moved. `POST` with `{ baseRevision, instruction? }`
+asks the configured `transcript-analysis` Ollama route for new ones. The
+route is owner-scoped and requires the project and transcript first. Generation uses the existing `ai_usage`
+reservation path: one `Idempotency-Key` owns one provider attempt, a replay returns the stored response, and a stale
+`baseRevision` is refused before any call. A correction that lands during the call leaves the proposal pinned to its
+original revision and marks the response stale.
+
+**Model contract.** The prompt supplies cue ids, timestamps, speaker labels, and text. The model may return only
+`proposals`, each with `startCueId`, `endCueId`, `heading`, and `rationale`. It is explicitly forbidden from returning
+a `quote`, seconds, warnings, or a virality/performance claim. The server resolves the cue ids, derives the exact
+`startSeconds`/`endSeconds` from the first and last cues, and copies the selected cue text into `quote`; invented
+spoken words never reach storage. Unknown cue ids, reversed/duplicate ranges, unknown JSON fields, ranges past the
+transcript, and virality words such as “viral”, “guaranteed”, “engagement”, or “algorithm” fail validation. One
+disclosed repair is allowed, then the request is refused with `422 CLIP_PROPOSAL_INVALID`.
+
+**Context warnings.** Warnings are deterministic and advisory, not a quality or virality score:
+`STARTS_MID_SENTENCE`, `ENDS_MID_SENTENCE`, `SPEAKER_CHANGE_AT_START`, `SPEAKER_CHANGE_AT_END`,
+`SILENCE_AT_START`, `SILENCE_AT_END`, `MULTIPLE_SPEAKERS`, `SHORT_CLIP`, `LONG_CLIP`, and
+`TRANSCRIPT_REVISION_CHANGED`. The last one is added when a later correction exists; the stored proposal's quote and
+range still belong to the revision it cites. The **Footage** tab renders the exact range, quote, rationale, model, and
+warning list with an explicit “review suggestions, not edits” note.
+
+`footage_clip_proposals` is append-only from the service role, has no browser grants, and is pinned by a composite
+foreign key to `footage_transcript_revisions (transcript_id, revision)`. Migration 31 is **local/unapplied**. This is
+offline evidence only: no live Ollama call, hosted clip-proposal row, or hosted Footage-tab generation was exercised.
+
+### Clip export and batch (Phase 12D–12E)
+
+A clip export starts from one reviewed 12C proposal, never from free-form seconds. The client may adjust only the first
+and last cue ids inside the proposal's cue range; the server re-derives the exact `startSeconds`/`endSeconds`, the quote,
+the clip-relative captions, and the source fingerprint. A stale proposal transcript revision is refused before a
+provider call. The source remains the original footage object; the output is a new private MP4 copied into the media
+bucket and referenced as `clip:<exportId>` so project/media retention cannot delete it early.
+
+JSON2Video receives one `video` element with the documented `seek` offset and positive `duration` (plus `resize: cover`,
+no `muted` flag so the source audio survives), and one movie-level `subtitles` element carrying the SRT built from the
+selected cues. This relies on the documented trim behavior; no claim is made that JSON2Video trim is frame-exact, and
+no live provider render was made in this pass. Captions are burned in; the SRT is also downloadable and hashed in the
+manifest alongside the proposal, transcript revision, source SHA-256, cue ids, framing, and provider estimate.
+
+Exports reuse `render_snapshots`/`provider_jobs`/`video_usage` with kind `footage-clip`, preserving the rolling credit
+window and the durable sweep. One pending export per proposal is allowed; a failed row may be retried with a new
+idempotency key. A batch is capped at three proposals and submits sequentially, so one failure does not hide the
+successful clips. Framing maps to provider presets (`vertical` → story, `square` → squared, `horizontal`/`source` →
+horizontal full-HD) without stretching. Migration 32 is **local/unapplied**; a real render and caption check remain
+blocked on applying migrations 29–32 and approving a live source.
+
+### Scoped edit plans (Phase 13)
+
+`POST /api/projects/:id/edit-plans` accepts at most 12 allowlisted commands—rewrite the hook, change one scene's
+narration while preserving visuals, rewrite one scene, adjust one duration, replace one scene image with a ready owned
+image, or change an ad CTA. The server builds a plan against the exact saved version and document fingerprint and
+returns the affected and preserved components, lock conflicts, timing deltas, provider jobs, and estimated narration
+USD/video credits. Nothing is written by this call.
+
+Applying recomputes the plan from the stored commands against the current project. A changed version/fingerprint,
+expired plan, unknown image, or lock conflict is refused before the save. The `apply_edit_plan` database function then
+locks the plan, rechecks its base version/fingerprint and expiry, updates the project conditionally, and marks the plan
+applied in one transaction. It appends exactly one normal project revision, so the prior revision is the bounded undo
+point (the Settings tab's existing restore path); a failure cannot leave the project saved while the plan still looks
+proposed. Plans are stored in `edit_plans`; the browser has no table or function access, and a model may only propose the
+same allowlisted command list—never a SQL or arbitrary document write. Migration 33 is **local/unapplied**. No natural-language edit model was connected in
+this pass; the API and UI accept validated structured commands.
+
+### Credit accounting (Phase 14 remainder)
+
+`account_credit_ledger` separates customer USD credit, donated provider credit, and
+adjustments from provider spend, and records every state from `estimated` through
+`reconciled` (`void` is terminal). `GET /api/projects/:id/credits` reads the
+`project_credit_summary` view: settled customer/promotional USD, pending customer
+USD, unconverted provider-credit units, adjustments, and unreconciled/reconciled
+event counts. A project delete clears the ledger's project link but preserves the
+credit history; a user delete removes it. Provider units are never converted to
+dollars without a verified rate. Payment-provider grants and spend-against-credit
+remain Phase 15 work and are not faked here. Migration 34 is **local/unapplied**.
+
+### Subscriptions and fake billing (Phase 15)
+
+Plans are server-side configuration: Creator, Pro, and Studio carry the provisional
+prices and allowances listed in `server/billing-plans.ts`, and the whole catalog can
+be replaced with `BILLING_PLANS_JSON` (invalid configuration fails startup rather
+than guessing an entitlement). The local provider is explicitly named **fake**,
+never charges a card, and is enabled only by `BILLING_FAKE_PROVIDER=true` plus a
+random `BILLING_WEBHOOK_SECRET`. `GET /api/billing/plans` and
+`GET /api/billing/subscription` return the public plan/subscription projection;
+`POST /api/billing/checkout` requires an `Idempotency-Key` and returns the exact
+amount before work starts.
+
+A test purchase is completed through the server-side fake provider path or a
+signed `checkout.session.completed` webhook; the browser's success response never
+grants entitlements. `billing_events.provider_event_id` is unique and the service
+checks the processed marker before applying an event, so provider retries are
+idempotent. `invoice.payment_failed` moves the subscription to `past_due` and
+render/export guards answer `402`; cancellation marks the period end without
+immediate revocation; `customer.subscription.deleted` ends the entitlement. Render
+credits are counted from `video_usage` since the subscription period start and
+exports/batches are refused when the allowance would be crossed. There are no
+automatic overage charges. Migration 35 is **local/unapplied**; real provider
+approval, live prices, and the final included allowances are still pending.
+
+### Fake Studio expansion (Phases 16, 19–21, D1–D5)
+
+`studio_records` is one owner-scoped, server-only record table for the remaining
+fake slices. All external adapters are local and named `fake`:
+
+- **16A backups:** `GET /api/studio/projects/:id/backup` exports a schema-1 bundle
+  with the project document, every referenced scene/logo media file's bytes as
+  base64 plus its content type, size, and SHA-256, and `mediaBytesIncluded` true
+  when all references were readable. Import validates the project checksum and
+  each media hash/size, restores the bytes as new ready media under the new
+  project, remaps scene asset ids and the product logo, and never overwrites an
+  existing project. The JSON envelope is bounded at 32 MiB; the normal per-media
+  limits still apply on restore.
+- **16B teams/review:** expiring invitations, roles, revocation, project comments,
+  and approvals bound to the exact document fingerprint. `POST /api/studio/team/accept`
+  consumes an invitation token and writes both the workspace member record and
+  the invitee's workspace membership. Project reads, writes, revisions, media,
+  child resources, planning/status, narration, spend views, exports, backups,
+  and the project list then resolve through the workspace owner. Access
+  requires the authoritative `team_member` row to be active, so a revoked
+  member loses access immediately even if the `workspace_member` cleanup
+  delete fails; revoking also invalidates pending invitations for that
+  member's email, including tokens left behind by failed cleanup. Retrying
+  the revoke finishes the cleanup, and a fresh invitation revives the member
+  and is consumed on acceptance. Role checks run before body parsing:
+  reviewers are read-only but may comment and approve, editors can change
+  content, and only the owner can delete a project or start a provider-spending
+  operation (planning, image generation, narration generation, footage
+  transcription/clip proposals, and video/lip-sync exports). The same access
+  context gates Studio project endpoints; shared-project publications and
+  template creation require edit, and publication confirmation re-resolves the
+  role before publishing. Browser sessions still cannot read `studio_records`.
+- **16C brands:** reusable fonts, colors, text styles, voice, pacing, intro, and
+  outro recipes, with no private media embedded.
+- **16D formats:** vertical/square/horizontal plans with intentional center-crop
+  metadata, per-format text limits, and product-visibility warnings; never a
+  stretch.
+- **19 languages:** fake translation variants preserve the original, carry a
+  glossary, report word-based timing, and warn when translated timing is longer
+  than the original scene. No real translation or voice provider is called.
+- **20 publishing/analytics:** fake account connection, an exact draft preview,
+  explicit `confirmed: true` plus the current project fingerprint before posting,
+  stale-draft refusal, and demo analytics with definitions and windows. Nothing
+  auto-publishes after rendering.
+- **21 API/templates:** one-time API tokens are stored only as SHA-256 digests;
+  scoped `POST /api/public/projects` and `GET /api/public/projects/:id` work for an
+  external client, and revoking the key rejects it. Public keys are strictly
+  owner-scoped: they never resolve workspace membership, so a member's key
+  cannot read or create a job against a project shared with them.
+  `POST /api/public/jobs` is
+  idempotent, enforces the key's daily quota, returns only a clearly labeled fake
+  result, and queues a signed `job.succeeded` payload when the key has a webhook
+  URL; templates strip asset ids and product media, then create independent
+  projects with new scene ids.
+- **D1–D5 discovery:** preferences, six demo evidence-backed idea cards, save,
+  dismiss, replace, feedback, new-batch refresh, and conversion into an editable
+  story project with provenance retained in the idea record. Every card is
+  labeled demo; no live trend source, metric, or claim is fabricated.
+
+Migration 36 is **local/unapplied**. Phase 17 (launch audit) and Phase 22 (measured
+load/disaster recovery) remain gates that need real journeys and an isolated
+restore environment; they are not product features and are not claimed here.
 
 ### Deletion, references, and retention
 
@@ -1857,6 +2265,10 @@ need the hosted project and the real bucket.
 
 Coverage includes:
 
+- **Phase 12B**: an immutable 12 s stereo MP4 fixture is transcribed with a fake Deepgram response whose request URL asserts `mip_opt_out=true` and whose option fingerprint is included in the reservation hash, settling **$0.00172** at $0.0043/minute; a replay with the same key makes no second provider call; a correction appends revision 2, preserves cue timings, removes word alignments, and survives a same-key retry after the head advanced; a different body under that key and a stale base revision are refused; a different key while the source is pending is refused without a provider call. The jsdom Footage panel test loads the current revision and seeks from its cue.
+- **Phase 12C**: fake Ollama replies are validated against the stored transcript revision. A valid reply derives exact cue times and a copied quote; the same idempotency key replays without another provider call; unknown cue ids, model-authored quotes, out-of-date revisions, and virality/performance promises are refused; deterministic context warnings and the review panel are covered. No live Ollama call was made.
+- **Phase 12D/12E**: the clip planner derives a contiguous cue range, quote, clip-relative SRT, manifest hash, framing preset, `seek`/`duration`, and movie-level captions; trimming outside the reviewed proposal, stale revisions, duplicate ids, and batches over three are refused. Offline only: no JSON2Video submission or hosted render was made.
+- **Phase 13**: a hook rewrite leaves every other scene byte-identical and returns narration/video estimates; a locked component blocks the plan without changing the document; duration deltas are reported; replacement images must be ready owned media; duplicate targets, unknown fields, stale apply requests, and CTA-less projects are refused. Undo is the existing single-revision restore path.
 - Missing, invalid, and **expired** sessions (rejected before any provider call or ledger write)
 - Missing Supabase auth or ledger configuration (billable calls refused)
 - A configured but unreachable ledger or missing `ai_usage` table (refused **before** the provider is called)
@@ -1878,9 +2290,13 @@ Coverage includes:
 - A completed reservation with no stored response (503, no provider call)
 - The fake PostgREST returns only the selected columns, so a reservation lookup that omits a column it reads fails the
   replay tests instead of passing against a fuller live row
-- Project create/read/list/update/delete with owner-only access, revision history, and cascade delete
-- Project isolation: another account's id is `404` for read, update, and delete, leaves the row intact, and never
-  appears in that account's list
+- Project create/read/list/update/delete with owner-scoped access, explicit workspace-member grants, revision
+  history, and cascade delete
+- Project isolation: an unaffiliated account's id is `404` for read, update, and delete, leaves the row intact, and
+  never appears in that account's list
+- Invitation acceptance grants a project through the workspace owner, including media upload/list/playback, child
+  scenes, revisions, spend, narration, planning status, and export; outsiders receive `404`, and revoking the member
+  removes all of that access immediately
 - Optimistic concurrency: a stale `version` returns `409 PROJECT_VERSION_CONFLICT` without writing a revision
 - Project payload validation (kind, title, document schema, unknown fields at every level) and a stored document from
   a schema the server cannot read

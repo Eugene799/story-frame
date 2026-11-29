@@ -3,6 +3,20 @@ import { loadConfig } from "../server/config";
 
 // Pure configuration test: no provider, Supabase, or server request is made.
 
+describe("transcription source URL lifetime", () => {
+  it("exceeds the default provider timeout by 60 seconds", () => {
+    const config = loadConfig({});
+    expect(config.footageTranscription.timeoutMs).toBe(300_000);
+    expect(config.footageTranscription.sourceUrlSeconds).toBe(360);
+  });
+
+  it("grows with a longer provider timeout", () => {
+    const config = loadConfig({ FOOTAGE_TRANSCRIPTION_TIMEOUT_MS: "600000" });
+    expect(config.footageTranscription.timeoutMs).toBe(600_000);
+    expect(config.footageTranscription.sourceUrlSeconds).toBe(660);
+  });
+});
+
 describe("abandon threshold", () => {
   it("defaults comfortably above the provider and auth timeouts", () => {
     const config = loadConfig({});

@@ -41,6 +41,14 @@ const MIGRATIONS = [
   "20261128091000_preserve_image_usage_on_project_delete.sql",
   "20261128100000_add_provider_rate_card_and_spend_provenance.sql",
   "20261128110000_add_project_r2_accounting.sql",
+  "20261128120000_add_footage_sources.sql",
+  "20261128130000_add_footage_transcripts.sql",
+  "20261128140000_add_footage_clip_proposals.sql",
+  "20261128150000_add_footage_clip_exports.sql",
+  "20261128160000_add_edit_plans.sql",
+  "20261128170000_add_account_credits.sql",
+  "20261128180000_create_billing.sql",
+  "20261128190000_create_studio_records.sql",
 ];
 const MIGRATIONS_DIR = join(dirname(fileURLToPath(import.meta.url)), "..", "supabase", "migrations");
 
@@ -64,6 +72,11 @@ const DOCUMENT = {
   scenes: [{ id: "scene-1", heading: "INT. TRAIN CAR - NIGHT", body: "The letter waits under a seat." }],
 };
 const REVISED_DOCUMENT = { ...DOCUMENT, summary: "The letter was meant for the courier." };
+const APPLIED_DOCUMENT = {
+  ...REVISED_DOCUMENT,
+  summary: "The edit plan applied this exact document.",
+  scenes: [{ ...REVISED_DOCUMENT.scenes[0], body: "The plan changed this line." }],
+};
 
 /** One row per child table, keyed to a project. `key` keeps object names unique. */
 const CHILD_ROWS = [
@@ -879,7 +892,7 @@ check("project spend unpriced quantities are grouped by unit",
     Number(spendUnpriced[1].unpriced_quantity) === 150,
   JSON.stringify(spendUnpriced));
 check("provider_rate_card: the service role reads the seeded card",
-  (await count("provider_rate_card", "provider = 'deepgram' and rate_status = 'fixed'", [])) === 1);
+  (await count("provider_rate_card", "provider = 'deepgram' and unit = 'character' and rate_status = 'fixed'", [])) === 1);
 check("provider_rate_card: authenticated reads are refused (42501)",
   (await errorCode(() => as("authenticated", USER_A, "select count(*) from public.provider_rate_card"))) === "42501");
 check("provider_rate_card: R2 storage and class rates are seeded",
@@ -945,6 +958,389 @@ check("an unknown R2 operation class is rejected (23514)",
      values ($1, $2, 'c', 'get_object', 1, 'server_observed', 'r2-standard-2026-11-28')`,
     [USER_B, PROJECT_SPEND]))) === "23514");
 
+// 10c-ter. Phase 12A footage rows describe fixed bytes and refuse mutation.
+const footageMediaId = "12121212-1212-4212-8212-121212121212";
+const footageMediaId2 = "13131313-1313-4313-8313-131313131313";
+const footageMediaId3 = "17171717-1717-4717-8717-171717171717";
+const footageMediaId4 = "18181818-1818-4818-8818-181818181818";
+const footageSha = "a".repeat(64);
+for (const id of [footageMediaId, footageMediaId2, footageMediaId3, footageMediaId4]) {
+  await as("service_role", null,
+    `insert into public.media_metadata
+       (id, project_id, owner_id, kind, object_key, content_type, byte_size, status)
+     values ($1, $2, $3, 'video', $4, 'video/mp4', 2048, 'pending')`,
+    [id, PROJECT_SPEND, USER_B, `media/${USER_B}/${id}`]);
+}
+await as("service_role", null,
+  `insert into public.footage_sources
+     (id, project_id, owner_id, filename, content_type, byte_size, sha256,
+      duration_seconds, width, height, frame_rate, video_codec, audio_channels,
+      range_verified_at, range_check_offset, range_check_bytes)
+   values ($1, $2, $3, 'take-01.mp4', 'video/mp4', 2048, $4,
+           12.5, 1280, 720, 25, 'avc1', 2, now(), 1024, 1024)`,
+  [footageMediaId, PROJECT_SPEND, USER_B, footageSha]);
+check("footage_sources: a measured source row is stored",
+  (await count("footage_sources", "id = $1", [footageMediaId])) === 1);
+const footageMigrationSource = readFileSync(
+  join(MIGRATIONS_DIR, "20261128120000_add_footage_sources.sql"),
+  "utf8",
+);
+const transcriptMigrationSource = readFileSync(
+  join(MIGRATIONS_DIR, "20261128130000_add_footage_transcripts.sql"),
+  "utf8",
+);
+check("footage_sources: migration 29 remains the 12A contract without audio_channels",
+  !footageMigrationSource.includes("audio_channels"));
+check("footage_sources: migration 30 owns the additive audio_channels column",
+  transcriptMigrationSource.includes("add column if not exists audio_channels"));
+const audioChannelColumn = await as<{ is_nullable: string }>("service_role", null,
+  `select is_nullable from information_schema.columns
+    where table_schema = 'public' and table_name = 'footage_sources'
+      and column_name = 'audio_channels'`);
+check("footage_sources: migration 30 adds audio_channels with a nullable legacy state",
+  audioChannelColumn.length === 1 && audioChannelColumn[0].is_nullable === "YES",
+  JSON.stringify(audioChannelColumn));
+await as("service_role", null,
+  `insert into public.footage_sources
+     (id, project_id, owner_id, filename, content_type, byte_size, sha256,
+      duration_seconds, width, height, frame_rate, video_codec, audio_channels,
+      range_verified_at, range_check_offset, range_check_bytes)
+   values ($1, $2, $3, 'legacy.mp4', 'video/mp4', 2048, $4,
+           12.5, 1280, 720, 25, 'avc1', null, now(), 1024, 1024)`,
+  [footageMediaId3, PROJECT_SPEND, USER_B, "b".repeat(64)]);
+check("footage_sources: a legacy null channel row is accepted but remains unmetered",
+  (await count("footage_sources", "id = $1 and audio_channels is null", [footageMediaId3])) === 1);
+check("footage_sources: zero audio channels are refused (23514)",
+  (await errorCode(() => as("service_role", null,
+    `insert into public.footage_sources
+       (id, project_id, owner_id, filename, content_type, byte_size, sha256,
+        duration_seconds, width, height, frame_rate, video_codec, audio_channels,
+        range_verified_at, range_check_offset, range_check_bytes)
+     values ($1, $2, $3, 'invalid.mp4', 'video/mp4', 2048, $4,
+             12.5, 1280, 720, 25, 'avc1', 0, now(), 1024, 1024)`,
+    [footageMediaId4, PROJECT_SPEND, USER_B, "c".repeat(64)]))) === "23514");
+check("footage_sources: more than 32 audio channels are refused (23514)",
+  (await errorCode(() => as("service_role", null,
+    `insert into public.footage_sources
+       (id, project_id, owner_id, filename, content_type, byte_size, sha256,
+        duration_seconds, width, height, frame_rate, video_codec, audio_channels,
+        range_verified_at, range_check_offset, range_check_bytes)
+     values ($1, $2, $3, 'invalid.mp4', 'video/mp4', 2048, $4,
+             12.5, 1280, 720, 25, 'avc1', 33, now(), 1024, 1024)`,
+    [footageMediaId4, PROJECT_SPEND, USER_B, "c".repeat(64)]))) === "23514");
+check("footage_sources: duplicate (project, sha256) is refused (23505)",
+  (await errorCode(() => as("service_role", null,
+    `insert into public.footage_sources
+       (id, project_id, owner_id, filename, content_type, byte_size, sha256,
+        duration_seconds, width, height, frame_rate, video_codec, audio_channels,
+        range_verified_at, range_check_offset, range_check_bytes)
+     values ($1, $2, $3, 'take-02.mp4', 'video/mp4', 2048, $4,
+             12.5, 1280, 720, 25, 'avc1', 2, now(), 1024, 1024)`,
+    [footageMediaId2, PROJECT_SPEND, USER_B, footageSha]))) === "23505");
+check("footage_sources: service_role has no update grant (42501)",
+  (await errorCode(() => as("service_role", null,
+    "update public.footage_sources set duration_seconds = 1 where id = $1",
+    [footageMediaId]))) === "42501");
+// Even if a later grant widens the role, the row itself refuses to change.
+await db.exec("grant update on public.footage_sources to service_role");
+check("footage_sources: the immutability trigger refuses an update (55000)",
+  (await errorCode(() => as("service_role", null,
+    "update public.footage_sources set duration_seconds = 1 where id = $1",
+    [footageMediaId]))) === "55000");
+await db.exec("revoke update on public.footage_sources from service_role");
+check("footage_sources: authenticated reads are refused (42501)",
+  (await errorCode(() => as("authenticated", USER_A,
+    "select count(*) from public.footage_sources"))) === "42501");
+
+// 10c-quater. Phase 12B: originals and corrections are full snapshots; the
+// head moves only through the append RPC, and the idempotency key is replay-safe.
+const transcriptId = "14141414-1414-4414-8414-141414141414";
+const transcriptRevision1 = "15151515-1515-4515-8515-151515151515";
+const transcriptRevision2 = "16161616-1616-4616-8616-161616161616";
+const transcriptBody = {
+  schemaVersion: 1,
+  language: "en",
+  durationSeconds: 12.5,
+  channels: 2,
+  cues: [{ id: "cue-1", startSeconds: 0, endSeconds: 12.5, text: "A first pass.", speaker: "Speaker 1", confidence: 0.9 }],
+  words: [{ id: "word-1", cueId: "cue-1", text: "A", punctuated: "A", startSeconds: 0, endSeconds: 0.2, speaker: "Speaker 1", confidence: 0.9 }],
+};
+const correctedBody = {
+  ...transcriptBody,
+  cues: [{ ...transcriptBody.cues[0], text: "A corrected pass." }],
+  words: [],
+};
+await as("service_role", null,
+  `select public.create_footage_transcript($1, $2, $3, $4, $5, $6, $7::jsonb, $8)`,
+  [transcriptId, transcriptRevision1, USER_B, PROJECT_SPEND, footageMediaId,
+   footageSha, JSON.stringify(transcriptBody), "c".repeat(64)]);
+check("footage_transcripts: the original has one immutable revision",
+  (await count("footage_transcripts", "id = $1 and current_revision = 1", [transcriptId])) === 1 &&
+    (await count("footage_transcript_revisions",
+      "transcript_id = $1 and revision = 1 and origin = 'original'", [transcriptId])) === 1);
+check("footage_transcripts: service_role has no update grant (42501)",
+  (await errorCode(() => as("service_role", null,
+    "update public.footage_transcripts set current_revision = 9 where id = $1",
+    [transcriptId]))) === "42501");
+await as("service_role", null,
+  `select public.append_footage_transcript_revision($1, $2, $3, 1, $4, $5::jsonb, $6, $7)`,
+  [transcriptId, transcriptRevision2, USER_B, "1".repeat(64), JSON.stringify(correctedBody), "d".repeat(64), "correction-1"]);
+check("footage_transcripts: a correction appends revision 2 and moves the head",
+  (await count("footage_transcripts",
+    "id = $1 and current_revision = 2 and current_sha256 = $2", [transcriptId, "d".repeat(64)])) === 1 &&
+    (await count("footage_transcript_revisions",
+      "transcript_id = $1 and revision = 2 and origin = 'correction' and parent_revision = 1",
+      [transcriptId])) === 1);
+await as("service_role", null,
+  `select public.append_footage_transcript_revision($1, gen_random_uuid(), $2, 1, $3, $4::jsonb, $5, $6)`,
+  [transcriptId, USER_B, "1".repeat(64), JSON.stringify(correctedBody), "e".repeat(64), "correction-1"]);
+check("footage_transcripts: a replayed correction key returns the prior revision",
+  (await count("footage_transcript_revisions", "transcript_id = $1", [transcriptId])) === 2);
+check("footage_transcripts: a reused correction key with a different request is refused (22000)",
+  (await errorCode(() => as("service_role", null,
+    `select public.append_footage_transcript_revision($1, gen_random_uuid(), $2, 1, $3, $4::jsonb, $5, $6)`,
+    [transcriptId, USER_B, "2".repeat(64), JSON.stringify(correctedBody), "f".repeat(64), "correction-1"]))) === "22000");
+check("footage_transcripts: a stale base revision is refused (40001)",
+  (await errorCode(() => as("service_role", null,
+    `select public.append_footage_transcript_revision($1, gen_random_uuid(), $2, 1, $3, $4::jsonb, $5, $6)`,
+    [transcriptId, USER_B, "3".repeat(64), JSON.stringify(correctedBody), "f".repeat(64), "correction-2"]))) === "40001");
+await db.exec("grant update on public.footage_transcript_revisions to service_role");
+check("footage_transcripts: revisions refuse direct mutation (55000)",
+  (await errorCode(() => as("service_role", null,
+    "update public.footage_transcript_revisions set origin = 'original' where id = $1",
+    [transcriptRevision1]))) === "55000");
+await db.exec("revoke update on public.footage_transcript_revisions from service_role");
+check("footage_transcripts: authenticated reads are refused (42501)",
+  (await errorCode(() => as("authenticated", USER_A,
+    "select count(*) from public.footage_transcripts"))) === "42501");
+
+// 10c-quater. 12C proposals pin the exact revision and derived cue range.
+const clipProposalId = "19191919-1919-4919-8919-191919191919";
+await as("service_role", null,
+  `insert into public.footage_clip_proposals
+     (id, owner_id, project_id, footage_id, transcript_id, transcript_revision,
+      transcript_sha256, start_cue_id, end_cue_id, start_seconds, end_seconds,
+      quote, heading, rationale, warnings, model_id)
+   values ($1, $2, $3, $4, $5, 2, $6, 'cue-1', 'cue-1', 0, 1.25,
+           'A corrected pass.', 'Corrected pass', 'Review the corrected wording.', '[]'::jsonb, 'gemma')`,
+  [clipProposalId, USER_B, PROJECT_SPEND, footageMediaId, transcriptId, "d".repeat(64)]);
+check("footage_clip_proposals: a proposal pins the exact transcript revision and range",
+  (await count("footage_clip_proposals",
+    "id = $1 and transcript_revision = 2 and start_cue_id = 'cue-1' and end_cue_id = 'cue-1'",
+    [clipProposalId])) === 1);
+check("footage_clip_proposals: a range must end after it starts (23514)",
+  (await errorCode(() => as("service_role", null,
+    `insert into public.footage_clip_proposals
+       (owner_id, project_id, footage_id, transcript_id, transcript_revision, transcript_sha256,
+        start_cue_id, end_cue_id, start_seconds, end_seconds, quote, heading, rationale, warnings, model_id)
+     values ($1, $2, $3, $4, 2, $5, 'cue-1', 'cue-1', 4, 4, 'x', 'x', 'x', '[]'::jsonb, 'gemma')`,
+    [USER_B, PROJECT_SPEND, footageMediaId, transcriptId, "d".repeat(64)]))) === "23514");
+check("footage_clip_proposals: warnings must be an array (23514)",
+  (await errorCode(() => as("service_role", null,
+    `insert into public.footage_clip_proposals
+       (owner_id, project_id, footage_id, transcript_id, transcript_revision, transcript_sha256,
+        start_cue_id, end_cue_id, start_seconds, end_seconds, quote, heading, rationale, warnings, model_id)
+     values ($1, $2, $3, $4, 2, $5, 'cue-1', 'cue-1', 0, 1, 'x', 'x', 'x', '{}'::jsonb, 'gemma')`,
+    [USER_B, PROJECT_SPEND, footageMediaId, transcriptId, "d".repeat(64)]))) === "23514");
+check("footage_clip_proposals: authenticated reads are refused (42501)",
+  (await errorCode(() => as("authenticated", USER_B,
+    "select count(*) from public.footage_clip_proposals"))) === "42501");
+check("footage_clip_proposals: service_role has no update grant (42501)",
+  (await errorCode(() => as("service_role", null,
+    "update public.footage_clip_proposals set heading = 'changed' where id = $1",
+    [clipProposalId]))) === "42501");
+
+// 10c-quinquies. 12D/12E clip exports reuse the durable render and usage rows.
+const clipExportId = "20202020-2020-4020-8020-202020202020";
+const clipProposalId2 = "21212121-2121-4121-8121-212121212121";
+await as("service_role", null,
+  `insert into public.footage_clip_proposals
+     (id, owner_id, project_id, footage_id, transcript_id, transcript_revision,
+      transcript_sha256, start_cue_id, end_cue_id, start_seconds, end_seconds,
+      quote, heading, rationale, warnings, model_id)
+   values ($1, $2, $3, $4, $5, 2, $6, 'cue-1', 'cue-1', 0, 1.25,
+           'A corrected pass.', 'Second review', 'A second retry target.', '[]'::jsonb, 'gemma')`,
+  [clipProposalId2, USER_B, PROJECT_SPEND, footageMediaId, transcriptId, "d".repeat(64)]);
+await as("service_role", null,
+  `insert into public.render_snapshots
+     (id, owner_id, project_id, project_revision, status, kind, footage_id, proposal_id,
+      transcript_revision, transcript_sha256, start_seconds, end_seconds, framing,
+      captions_enabled, captions_srt, manifest, credits_estimate, idempotency_key)
+   values ($1, $2, $3, 1, 'pending', 'footage-clip', $4, $5, 2, $6, 0, 1.25, 'source',
+           true, '1\n00:00:00,000 --> 00:00:01,250\nA corrected pass.',
+           '{"schemaVersion":1}'::jsonb, 2, 'clip-check-1')`,
+  [clipExportId, USER_B, PROJECT_SPEND, footageMediaId, clipProposalId, "d".repeat(64)]);
+check("render_snapshots: a reviewed clip rows pins its source, revision and manifest",
+  (await count("render_snapshots",
+    "id = $1 and kind = 'footage-clip' and proposal_id = $2 and captions_enabled and manifest is not null",
+    [clipExportId, clipProposalId])) === 1);
+check("render_snapshots: a second pending clip for the same proposal is refused (23505)",
+  (await errorCode(() => as("service_role", null,
+    `insert into public.render_snapshots
+       (owner_id, project_id, project_revision, kind, footage_id, proposal_id,
+        transcript_revision, transcript_sha256, start_seconds, end_seconds, framing,
+        manifest, idempotency_key)
+     values ($1, $2, 1, 'footage-clip', $3, $4, 2, $5, 0, 1.25, 'source',
+             '{}'::jsonb, 'clip-check-2')`,
+    [USER_B, PROJECT_SPEND, footageMediaId, clipProposalId, "d".repeat(64)]))) === "23505");
+check("render_snapshots: a clip range longer than the 90 second cap is refused (23514)",
+  (await errorCode(() => as("service_role", null,
+    `insert into public.render_snapshots
+       (owner_id, project_id, project_revision, kind, footage_id, proposal_id,
+        transcript_revision, transcript_sha256, start_seconds, end_seconds, framing,
+        manifest, idempotency_key)
+     values ($1, $2, 1, 'footage-clip', $3, $4, 2, $5, 0, 90.001, 'source',
+             '{}'::jsonb, 'clip-check-3')`,
+    [USER_B, PROJECT_SPEND, footageMediaId, clipProposalId2, "d".repeat(64)]))) === "23514");
+check("render_snapshots: a clip row without a manifest is refused (23514)",
+  (await errorCode(() => as("service_role", null,
+    `insert into public.render_snapshots
+       (owner_id, project_id, project_revision, kind, footage_id, proposal_id,
+        transcript_revision, transcript_sha256, start_seconds, end_seconds, framing,
+        idempotency_key)
+     values ($1, $2, 1, 'footage-clip', $3, $4, 2, $5, 0, 1.25, 'source',
+             'clip-check-4')`,
+    [USER_B, PROJECT_SPEND, footageMediaId, clipProposalId2, "d".repeat(64)]))) === "23514");
+check("render_snapshots: another account cannot read a reviewed clip row",
+  (await as<{ count: number }>("authenticated", USER_A,
+    "select count(*)::int as count from public.render_snapshots where kind = 'footage-clip'"))[0]?.count === 0);
+// 10c-sexies. Phase 13 plans are server-owned rows with no browser access.
+const editPlanId = "23232323-2323-4323-8323-232323232323";
+await as("service_role", null,
+  `insert into public.edit_plans
+     (id, owner_id, project_id, base_version, base_fingerprint, plan, expires_at)
+   values ($1, $2, $3, 1, repeat('a', 64), $4::jsonb, now() + interval '15 minutes')`,
+  [editPlanId, USER_A, PROJECT_A, JSON.stringify({ schemaVersion: 1, id: editPlanId })]);
+check("edit_plans: a proposed plan pins its base version and fingerprint",
+  (await count("edit_plans",
+    "id = $1 and status = 'proposed' and base_version = 1 and base_fingerprint = repeat('a', 64)",
+    [editPlanId])) === 1);
+check("edit_plans: an empty fingerprint is refused (23514)",
+  (await errorCode(() => as("service_role", null,
+    `insert into public.edit_plans
+       (owner_id, project_id, base_version, base_fingerprint, plan, expires_at)
+     values ($1, $2, 1, 'short', '{}'::jsonb, now() + interval '15 minutes')`,
+    [USER_B, PROJECT_SPEND]))) === "23514");
+check("edit_plans: an unknown status is refused (23514)",
+  (await errorCode(() => as("service_role", null,
+    `update public.edit_plans set status = 'silent' where id = $1`,
+    [editPlanId]))) === "23514");
+check("edit_plans: browser reads are refused (42501)",
+  (await errorCode(() => as("authenticated", USER_A,
+    "select count(*) from public.edit_plans"))) === "42501");
+
+// The plan application must be one transaction: the project revision and the
+// applied status cannot diverge if the second write fails. This calls the same
+// function the route uses against the project row left at version 2 above.
+const applyPlanId = "24242424-2424-4424-8424-242424242424";
+await as("service_role", null,
+  `insert into public.edit_plans
+     (id, owner_id, project_id, base_version, base_fingerprint, plan, expires_at)
+   values ($1, $2, $3, 2, repeat('b', 64), $4::jsonb, now() + interval '15 minutes')`,
+  [applyPlanId, USER_A, PROJECT_A, JSON.stringify({ schemaVersion: 2, id: applyPlanId })]);
+const appliedVersion = await as<Record<string, unknown>>("service_role", null,
+  `select public.apply_edit_plan($1, $2, $3, 2, repeat('b', 64), $4::jsonb) as version`,
+  [USER_A, PROJECT_A, applyPlanId, JSON.stringify(APPLIED_DOCUMENT)]);
+check("apply_edit_plan: returns the new project version",
+  Number(appliedVersion[0]?.version) === 3, JSON.stringify(appliedVersion));
+check("apply_edit_plan: marks the same plan applied at that version",
+  (await count("edit_plans",
+    "id = $1 and status = 'applied' and applied_version = 3",
+    [applyPlanId])) === 1);
+check("apply_edit_plan: saves the planned document exactly",
+  canonical((await as<Record<string, unknown>>("service_role", null,
+    "select document from public.projects where id = $1", [PROJECT_A]))[0]?.document) ===
+    canonical(APPLIED_DOCUMENT));
+check("apply_edit_plan: appends exactly one normal project revision",
+  (await count("project_revisions", "project_id = $1", [PROJECT_A])) === 3);
+check("apply_edit_plan: a second apply is refused (55000)",
+  (await errorCode(() => as("service_role", null,
+    `select public.apply_edit_plan($1, $2, $3, 3, repeat('b', 64), $4::jsonb)`,
+    [USER_A, PROJECT_A, applyPlanId, JSON.stringify(APPLIED_DOCUMENT)]))) === "55000");
+
+const stalePlanId = "25252525-2525-4525-8525-252525252525";
+await as("service_role", null,
+  `insert into public.edit_plans
+     (id, owner_id, project_id, base_version, base_fingerprint, plan, expires_at)
+   values ($1, $2, $3, 2, repeat('c', 64), '{}'::jsonb, now() + interval '15 minutes')`,
+  [stalePlanId, USER_A, PROJECT_A]);
+// The plan row still matches its own base, but the project has moved to 3.
+// This exercises the conditional project update after the plan lock, and proves
+// the failed update leaves the plan proposed rather than half-applied.
+check("apply_edit_plan: a stale project update is refused (40001)",
+  (await errorCode(() => as("service_role", null,
+    `select public.apply_edit_plan($1, $2, $3, 2, repeat('c', 64), $4::jsonb)`,
+    [USER_A, PROJECT_A, stalePlanId, JSON.stringify(APPLIED_DOCUMENT)]))) === "40001");
+check("apply_edit_plan: a stale apply saves nothing and leaves the plan proposed",
+  (await count("project_revisions", "project_id = $1", [PROJECT_A])) === 3 &&
+    (await count("edit_plans", "id = $1 and status = 'proposed'", [stalePlanId])) === 1);
+
+const expiredPlanId = "26262626-2626-4626-8626-262626262626";
+await as("service_role", null,
+  `insert into public.edit_plans
+     (id, owner_id, project_id, base_version, base_fingerprint, plan, expires_at)
+   values ($1, $2, $3, 3, repeat('d', 64), '{}'::jsonb, now() - interval '1 minute')`,
+  [expiredPlanId, USER_A, PROJECT_A]);
+check("apply_edit_plan: an expired plan is refused (55000)",
+  (await errorCode(() => as("service_role", null,
+    `select public.apply_edit_plan($1, $2, $3, 3, repeat('d', 64), $4::jsonb)`,
+    [USER_A, PROJECT_A, expiredPlanId, JSON.stringify(APPLIED_DOCUMENT)]))) === "55000");
+check("apply_edit_plan: a missing plan is refused (P0002)",
+  (await errorCode(() => as("service_role", null,
+    `select public.apply_edit_plan($1, $2, '27272727-2727-4727-8727-272727272727', 3, repeat('d', 64), $3::jsonb)`,
+    [USER_A, PROJECT_A, JSON.stringify(APPLIED_DOCUMENT)]))) === "P0002");
+check("apply_edit_plan: browser execution is refused (42501)",
+  (await errorCode(() => as("authenticated", USER_A,
+    `select public.apply_edit_plan($1, $2, $3, 3, repeat('d', 64), $4::jsonb)`,
+    [USER_A, PROJECT_A, expiredPlanId, JSON.stringify(APPLIED_DOCUMENT)]))) === "42501");
+
+// 10c-septies. Phase 14 remainder: credits are separate from provider spend.
+await as("service_role", null,
+  `insert into public.account_credit_ledger
+     (owner_id, project_id, kind, status, unit, amount, provider, reference, idempotency_key)
+   values
+     ($1, $2, 'customer', 'settled', 'usd', 10, null, 'grant-1', 'credit-1'),
+     ($1, $2, 'customer', 'reserved', 'usd', 2, null, 'grant-2', 'credit-2'),
+     ($1, $2, 'customer', 'reconciled', 'usd', 3, null, 'grant-3', 'credit-3'),
+     ($1, $2, 'promotional', 'settled', 'usd', 5, 'cloudflare', 'promo-1', 'credit-4'),
+     ($1, $2, 'promotional', 'settled', 'provider_credit', 100, 'leonardo', 'promo-2', 'credit-5'),
+     ($1, $2, 'adjustment', 'settled', 'usd', -1, null, 'correction', 'credit-6')`,
+  [USER_A, PROJECT_A]);
+const creditSummary = await as<Record<string, unknown>>("service_role", null,
+  `select customer_credit_usd, customer_pending_usd, promotional_credit_usd,
+          provider_credit_units, adjustment_usd, unreconciled_events, reconciled_events
+     from public.project_credit_summary
+    where owner_id = $1 and project_id = $2`,
+  [USER_A, PROJECT_A]);
+check("project_credit_summary: customer and promotional credits stay separate",
+  creditSummary.length === 1 &&
+    Number(creditSummary[0].customer_credit_usd) === 13 &&
+    Number(creditSummary[0].customer_pending_usd) === 2 &&
+    Number(creditSummary[0].promotional_credit_usd) === 5 &&
+    Number(creditSummary[0].provider_credit_units) === 100 &&
+    Number(creditSummary[0].adjustment_usd) === -1 &&
+    Number(creditSummary[0].unreconciled_events) === 5 &&
+    Number(creditSummary[0].reconciled_events) === 1,
+  JSON.stringify(creditSummary));
+check("account_credit_ledger: duplicate owner idempotency key is refused (23505)",
+  (await errorCode(() => as("service_role", null,
+    `insert into public.account_credit_ledger
+       (owner_id, project_id, kind, status, unit, amount, idempotency_key)
+     values ($1, $2, 'customer', 'settled', 'usd', 1, 'credit-1')`,
+    [USER_A, PROJECT_A]))) === "23505");
+check("account_credit_ledger: a zero credit is refused (23514)",
+  (await errorCode(() => as("service_role", null,
+    `insert into public.account_credit_ledger
+       (owner_id, project_id, kind, status, unit, amount)
+     values ($1, $2, 'adjustment', 'settled', 'usd', 0)`,
+    [USER_A, PROJECT_A]))) === "23514");
+check("account_credit_ledger: browser reads are refused (42501)",
+  (await errorCode(() => as("authenticated", USER_A,
+    "select count(*) from public.account_credit_ledger"))) === "42501");
+check("provider_rate_card: the Nova-3 minute rate is seeded",
+  (await count("provider_rate_card",
+    "provider = 'deepgram' and model_key = 'nova-3' and unit = 'minute' and rate_usd = 0.0043", [])) === 1);
+
 const spendBreakdown = await as<Record<string, unknown>>("service_role", null,
   `select provider, model_key, unit, rate_version, rate_card_version, rate_status,
           committed_usd, actual_usd, unpriced_quantity, events
@@ -974,6 +1370,48 @@ check("project spend breakdown keeps provider and model provenance",
   JSON.stringify(spendBreakdown));
 check("another account reads no project spend totals",
   (await count("project_spend_totals", "project_id = $1 and owner_id = $2", [PROJECT_SPEND, USER_A])) === 0);
+
+// 10c-quinquies. The reservation is idempotent and the minute rate is picked up
+// by the existing spend view rather than living in a parallel cost table.
+const transcriptionRequestHash = "9".repeat(64);
+const firstReservation = await as<Record<string, unknown>>("service_role", null,
+  `select * from public.reserve_footage_transcription(
+     $1, $2, $3, $4, $5, 12.5, 2, 0.00179167, 60, 1, 86400)`,
+  [USER_B, PROJECT_SPEND, footageMediaId, "transcribe-key-1", transcriptionRequestHash]);
+const replayReservation = await as<Record<string, unknown>>("service_role", null,
+  `select * from public.reserve_footage_transcription(
+     $1, $2, $3, $4, $5, 12.5, 2, 0.00179167, 60, 1, 86400)`,
+  [USER_B, PROJECT_SPEND, footageMediaId, "transcribe-key-1", transcriptionRequestHash]);
+const otherPendingReservation = await as<Record<string, unknown>>("service_role", null,
+  `select * from public.reserve_footage_transcription(
+     $1, $2, $3, $4, $5, 12.5, 2, 0.00179167, 60, 1, 86400)`,
+  [USER_B, PROJECT_SPEND, footageMediaId, "transcribe-key-2", "8".repeat(64)]);
+check("footage_transcription_usage: the first reservation is allowed and the replay is existing",
+  firstReservation[0]?.allowed === true &&
+    firstReservation[0]?.existing === false &&
+    replayReservation[0]?.allowed === true &&
+    replayReservation[0]?.existing === true &&
+    (await count("footage_transcription_usage", "owner_id = $1 and idempotency_key = $2",
+      [USER_B, "transcribe-key-1"])) === 1);
+check("footage_transcription_usage: a different key cannot start a second pending attempt for the same source",
+  otherPendingReservation[0]?.allowed === true &&
+    otherPendingReservation[0]?.existing === true &&
+    otherPendingReservation[0]?.status === "pending" &&
+    (await count("footage_transcription_usage", "owner_id = $1 and idempotency_key = $2",
+      [USER_B, "transcribe-key-2"])) === 0);
+const transcriptionSpend = await as<Record<string, unknown>>("service_role", null,
+  `select provider, model_key, unit, rate_card_version, rate_status, rate_usd, committed_usd
+     from public.project_spend_breakdown
+    where project_id = $1 and provider = 'deepgram' and unit = 'minute'`,
+  [PROJECT_SPEND]);
+check("project spend includes a reserved Nova-3 minute at the seeded rate",
+  transcriptionSpend.length === 1 &&
+    transcriptionSpend[0].model_key === "nova-3" &&
+    transcriptionSpend[0].rate_card_version === "deepgram-nova-3-prerecorded-2026-11-28" &&
+    transcriptionSpend[0].rate_status === "fixed" &&
+    Number(transcriptionSpend[0].rate_usd) === 0.0043 &&
+    Number(transcriptionSpend[0].committed_usd) === 0.00179167,
+  JSON.stringify(transcriptionSpend));
 
 // 10d. A rate card row becomes effective only from its effective_from date.
 await as("service_role", null,
@@ -1007,6 +1445,87 @@ check("the effective rate card changes at its effective date",
     futureRate[0].rate_card_version === "cloudflare-flux-schnell-future",
   JSON.stringify({ currentRate, futureRate }));
 
+// 10c-octies. Phase 15: subscription/checkout/event uniqueness is server-only.
+await as("service_role", null,
+  `insert into public.billing_subscriptions
+     (owner_id, plan_id, term, status, seats, current_period_start, current_period_end,
+      cancel_at_period_end, provider, provider_subscription_id)
+   values ($1, 'creator', 'month', 'active', 1, now(), now() + interval '1 month', false, 'fake', 'fake_sub_sql_1')`,
+  [USER_A]);
+check("billing_subscriptions: one row per owner and provider id is unique",
+  (await count("billing_subscriptions", "owner_id = $1", [USER_A])) === 1 &&
+    (await errorCode(() => as("service_role", null,
+      `insert into public.billing_subscriptions
+         (owner_id, plan_id, term, status, seats, current_period_start, current_period_end, provider, provider_subscription_id)
+       values ($1, 'pro', 'year', 'active', 1, now(), now() + interval '1 year', 'fake', 'fake_sub_sql_1')`,
+      [USER_A]))) === "23505");
+check("billing_subscriptions: an unknown plan is refused (23514)",
+  (await errorCode(() => as("service_role", null,
+    `update public.billing_subscriptions set plan_id = 'enterprise' where owner_id = $1`,
+    [USER_A]))) === "23514");
+check("billing_subscriptions: browser reads are refused (42501)",
+  (await errorCode(() => as("authenticated", USER_A,
+    "select count(*) from public.billing_subscriptions"))) === "42501");
+await as("service_role", null,
+  `insert into public.billing_checkout_sessions
+     (owner_id, plan_id, term, seats, amount_usd, provider, provider_session_id, idempotency_key, expires_at)
+   values ($1, 'creator', 'month', 1, 29, 'fake', 'fake_cs_sql_1', 'checkout-sql-1', now() + interval '30 minutes')`,
+  [USER_A]);
+check("billing_checkout_sessions: owner idempotency keys are unique",
+  (await errorCode(() => as("service_role", null,
+    `insert into public.billing_checkout_sessions
+       (owner_id, plan_id, term, seats, amount_usd, provider, provider_session_id, idempotency_key, expires_at)
+     values ($1, 'creator', 'month', 1, 29, 'fake', 'fake_cs_sql_2', 'checkout-sql-1', now() + interval '30 minutes')`,
+    [USER_A]))) === "23505");
+check("billing_checkout_sessions: browser reads are refused (42501)",
+  (await errorCode(() => as("authenticated", USER_A,
+    "select count(*) from public.billing_checkout_sessions"))) === "42501");
+await as("service_role", null,
+  `insert into public.billing_events (provider_event_id, event_type, payload)
+   values ('evt_sql_1', 'checkout.session.completed', '{}'::jsonb)`);
+check("billing_events: a provider retry cannot create a second row",
+  (await errorCode(() => as("service_role", null,
+    `insert into public.billing_events (provider_event_id, event_type, payload)
+     values ('evt_sql_1', 'checkout.session.completed', '{}'::jsonb)`))) === "23505");
+check("billing_events: browser reads are refused (42501)",
+  (await errorCode(() => as("authenticated", USER_A,
+    "select count(*) from public.billing_events"))) === "42501");
+
+// 10c-nonies. Phases 16–D1: one server-owned record table with scoped kinds.
+await as("service_role", null,
+  `insert into public.studio_records (owner_id, kind, record_key, data)
+   values ($1, 'preference', 'default', '{"preferences":{"niche":"coffee"}}'::jsonb),
+          ($1, 'brand', 'brand-1', '{"name":"House"}'::jsonb),
+          ($1, 'api_key', repeat('a', 64), '{"label":"external"}'::jsonb)`,
+  [USER_A]);
+check("studio_records: an owner cannot reuse a kind/key pair",
+  (await errorCode(() => as("service_role", null,
+    `insert into public.studio_records (owner_id, kind, record_key, data)
+     values ($1, 'preference', 'default', '{}'::jsonb)`,
+    [USER_A]))) === "23505");
+check("studio_records: an unknown kind is refused (23514)",
+  (await errorCode(() => as("service_role", null,
+    `insert into public.studio_records (owner_id, kind, record_key, data)
+     values ($1, 'public_marketplace', 'x', '{}'::jsonb)`,
+    [USER_A]))) === "23514");
+check("studio_records: API key digests are globally unique",
+  (await errorCode(() => as("service_role", null,
+    `insert into public.studio_records (owner_id, kind, record_key, data)
+     values ($1, 'api_key', repeat('a', 64), '{}'::jsonb)`,
+    [USER_B]))) === "23505");
+await as("service_role", null,
+  `insert into public.studio_records (owner_id, kind, record_key, data)
+   values ($1, 'invitation', repeat('c', 64), '{}'::jsonb)`,
+  [USER_A]);
+check("studio_records: invitation digests are globally unique",
+  (await errorCode(() => as("service_role", null,
+    `insert into public.studio_records (owner_id, kind, record_key, data)
+     values ($1, 'invitation', repeat('c', 64), '{}'::jsonb)`,
+    [USER_B]))) === "23505");
+check("studio_records: browser reads are refused (42501)",
+  (await errorCode(() => as("authenticated", USER_A,
+    "select count(*) from public.studio_records"))) === "42501");
+
 // 11. Deleting a project cascades revisions and child rows, but preserves the
 // Deepgram ledger so deleting a project cannot reset the spending guard.
 await as("service_role", null, "delete from public.projects where id = $1 and owner_id = $2", [PROJECT_A, USER_A]);
@@ -1023,6 +1542,10 @@ check("deleting the project preserved its image generations and cleared the proj
     (await count("image_generations", "owner_id = $1 and project_id is null", [USER_A])) === 2);
 check("deleting the project removed its revisions",
   (await count("project_revisions", "project_id = $1", [PROJECT_A])) === 0);
+check("deleting the project removed its edit plans",
+  (await count("edit_plans", "project_id = $1", [PROJECT_A])) === 0);
+check("deleting the project preserved its credit ledger and cleared the project link",
+  (await count("account_credit_ledger", "owner_id = $1 and project_id is null", [USER_A])) === 6);
 for (const child of CHILD_ROWS) {
   check(`deleting the project removed its ${child.table} rows`,
     (await count(child.table, "project_id = $1", [PROJECT_A])) === 0);

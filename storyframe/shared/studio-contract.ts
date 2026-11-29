@@ -1,0 +1,244 @@
+/**
+ * Phases 16, 19–21 and D1–D5 public contracts.
+ *
+ * Everything here is fake-backed for local testing. Demo content is labeled;
+ * no provider is called and no publication is sent to a real account.
+ */
+
+export type DiscoveryFormat = "short" | "long";
+export type IdeaState = "new" | "saved" | "dismissed" | "used";
+
+export interface DiscoveryPreferences {
+  niche: string;
+  subniches: string[];
+  audience: string;
+  region: string;
+  language: string;
+  platforms: string[];
+  contentGoal: string;
+  tone: string;
+  shortFormDurationSeconds: number;
+  longFormDurationSeconds: number;
+  avoidTopics: string[];
+}
+
+export interface DiscoveryEvidence {
+  id: string;
+  provider: string;
+  sourceUrl: string;
+  sourceId: string;
+  title: string;
+  publishedAt: string | null;
+  retrievedAt: string;
+  region: string;
+  language: string;
+  metrics: Record<string, number>;
+  metricObservedAt: string | null;
+  expiresAt: string;
+  demo: boolean;
+}
+
+export interface DiscoveryIdea {
+  id: string;
+  format: DiscoveryFormat;
+  title: string;
+  hook: string;
+  angle: string;
+  audienceFit: string;
+  durationSeconds: number;
+  contentGoal: string;
+  prompt: string;
+  outline: string[];
+  evidenceIds: string[];
+  evidenceClass: "demo" | "none";
+  limitations: string[];
+  state: IdeaState;
+  projectId: string | null;
+  createdAt: string;
+  demo: boolean;
+}
+
+export interface DiscoveryStateResponse {
+  ok: true;
+  demo: true;
+  preferences: DiscoveryPreferences | null;
+  format: DiscoveryFormat;
+  ideas: DiscoveryIdea[];
+  evidence: DiscoveryEvidence[];
+  needsPreferences: boolean;
+  staleBatch: boolean;
+}
+
+export interface IdeaFeedbackInput {
+  action: "save" | "more_like_this" | "not_relevant" | "already_covered" | "too_similar" | "avoid_topic";
+}
+
+export interface BrandRecipe {
+  id: string;
+  name: string;
+  fonts: { heading: string; body: string };
+  colors: { background: string; foreground: string; accent: string };
+  textStyles: { headline: string; caption: string };
+  narrationVoice: string;
+  pacing: "calm" | "balanced" | "fast";
+  intro: string;
+  outro: string;
+  createdAt: string;
+}
+
+export interface BackupMediaReference {
+  id: string;
+  source: "scene-asset" | "product-logo";
+  kind: "image" | "video" | "audio";
+  contentType: string;
+  byteSize: number;
+  sha256: string;
+  /** Base64 bytes; present only when the object was readable. */
+  dataBase64: string | null;
+  included: boolean;
+}
+
+export interface BackupBundle {
+  schemaVersion: 1;
+  exportedAt: string;
+  checksum: string;
+  appVersion: string;
+  project: {
+    title: string;
+    projectType: "story" | "product-ad" | "repurpose";
+    schemaVersion: number;
+    document: Record<string, unknown>;
+  };
+  media: BackupMediaReference[];
+  mediaBytesIncluded: boolean;
+  warnings: string[];
+}
+
+export type TeamRole = "admin" | "editor" | "reviewer";
+
+export interface TeamMember {
+  id: string;
+  email: string;
+  role: TeamRole;
+  status: "active" | "invited" | "revoked";
+  invitedAt: string;
+  expiresAt: string | null;
+}
+
+export interface ProjectComment {
+  id: string;
+  projectId: string;
+  body: string;
+  authorRole: "owner" | TeamRole;
+  fingerprint: string;
+  reviewStatus: "open" | "resolved";
+  createdAt: string;
+}
+
+export interface ProjectApproval {
+  id: string;
+  projectId: string;
+  fingerprint: string;
+  approvedAt: string;
+}
+
+export interface FormatPlan {
+  id: string;
+  projectId: string;
+  format: "vertical" | "square" | "horizontal";
+  aspectRatio: "9:16" | "1:1" | "16:9";
+  width: number;
+  height: number;
+  scenePlans: {
+    sceneId: string;
+    crop: "center";
+    textMaxChars: number;
+    productVisible: boolean;
+  }[];
+  warnings: string[];
+  fingerprint: string;
+  createdAt: string;
+}
+
+export interface LanguageVariant {
+  id: string;
+  projectId: string;
+  language: string;
+  translator: "fake";
+  voice: string;
+  originalPreserved: true;
+  scenes: { sceneId: string; text: string; timingSeconds: number }[];
+  glossary: string[];
+  warnings: string[];
+  createdAt: string;
+}
+
+export interface PublishingAccount {
+  id: string;
+  provider: "fake";
+  accountRef: string;
+  displayName: string;
+  scopes: string[];
+  connectedAt: string;
+}
+
+export interface Publication {
+  id: string;
+  projectId: string;
+  accountId: string;
+  title: string;
+  description: string;
+  visibility: "private" | "unlisted" | "public";
+  scheduledAt: string;
+  timezone: string;
+  projectVersion: number;
+  renderFingerprint: string;
+  status: "draft" | "published" | "ambiguous";
+  providerPostId: string | null;
+  providerUrl: string | null;
+  confirmedAt: string | null;
+  demo: true;
+}
+
+export interface AnalyticsObservation {
+  metric: "views" | "likes" | "comments";
+  value: number;
+  definition: string;
+  windowStart: string;
+  windowEnd: string;
+  observedAt: string;
+  demo: true;
+}
+
+export interface ApiKeyView {
+  id: string;
+  label: string;
+  scopes: string[];
+  createdAt: string;
+  lastUsedAt: string | null;
+  revokedAt: string | null;
+}
+
+export interface ApiKeyCreated extends ApiKeyView {
+  token: string;
+  webhookSecret: string | null;
+}
+
+export interface PublicJob {
+  id: string;
+  projectId: string;
+  kind: "render" | "clip" | "image";
+  status: "succeeded";
+  demo: true;
+  result: { demo: true; message: string };
+  webhook: { url: string; signature: string; status: "queued" } | null;
+  createdAt: string;
+}
+
+export interface StudioTemplate {
+  id: string;
+  name: string;
+  projectType: "story" | "product-ad" | "repurpose";
+  sceneCount: number;
+  createdAt: string;
+}

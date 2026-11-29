@@ -1,0 +1,1255 @@
+import { randomUUID } from "node:crypto";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { emptyDocument } from "../shared/project-defaults";
+import type { ProjectDocumentV2, ProjectRecord } from "../shared/project-contract";
+import type { MediaRecord } from "../shared/media-contract";
+import type {
+  ApiKeyCreated,
+  BackupBundle,
+  BrandRecipe,
+  DiscoveryIdea,
+  DiscoveryStateResponse,
+  FormatPlan,
+  LanguageVariant,
+  ProjectApproval,
+  ProjectComment,
+  Publication,
+  PublishingAccount,
+  TeamMember,
+} from "../shared/studio-contract";
+import { USER_A, USER_B } from "./fake-supabase";
+import { apiRequest, startTestServer, type TestApp } from "./server-helpers";
+
+function documentFor(): ProjectDocumentV2 {
+  const document = emptyDocument("story");
+  document.summary = "A test story";
+  document.scenes = [
+    {
+      id: `scene-${randomUUID()}`,
+      heading: "Opening",
+      body: "A short opening about the niche.",
+      visualDirection: "A neutral desk.",
+      assetIds: [],
+      onScreenText: "The opening",
+      durationSeconds: 20,
+      approved: false,
+      approvedFingerprint: null,
+      locks: { narration: false, visualDirection: false, onScreenText: false, duration: false },
+    },
+  ];
+  return document;
+}
+
+async function acceptInvite(app: TestApp, role: "admin" | "editor" | "reviewer", email: string): Promise<TeamMember> {
+  const invite = await apiRequest(app.url, "/api/studio/team/invitations", {
+    method: "POST",
+    body: JSON.stringify({ email, role }),
+  });
+  expect(invite.status).toBe(201);
+  const invitation = ((await invite.json()) as { member: TeamMember & { inviteToken: string } }).member;
+  const accepted = await apiRequest(
+    app.url,
+    "/api/studio/team/accept",
+    { method: "POST", body: JSON.stringify({ token: invitation.inviteToken }) },
+    USER_B.token,
+  );
+  expect(accepted.status).toBe(200);
+  return ((await accepted.json()) as { member: TeamMember }).member;
+}
+
+async function createProject(app: TestApp, token = USER_A.token): Promise<ProjectRecord> {
+  const response = await apiRequest(
+    app.url,
+    "/api/projects",
+    {
+      method: "POST",
+      body: JSON.stringify({ projectType: "story", title: "Studio fixture", document: documentFor() }),
+    },
+    token,
+  );
+  expect(response.status).toBe(201);
+  return ((await response.json()) as { project: ProjectRecord }).project;
+}
+
+/**
+ * Forces acceptance-time invitation cleanup to fail, leaving an active member
+ * with a live token. Callers must use a fresh app with no pending failures.
+ */
+async function acceptInviteWithLeftoverToken(
+  app: TestApp,
+  email: string,
+): Promise<{ project: ProjectRecord; member: TeamMember; invitation: TeamMember & { inviteToken: string } }> {
+  app.supabase.failNextTableWrite({
+    table: "studio_records",
+    method: "DELETE",
+    kind: "invitation",
+    count: 1,
+  });
+  const project = await createProject(app);
+  const invite = await apiRequest(app.url, "/api/studio/team/invitations", {
+    method: "POST",
+    body: JSON.stringify({ email, role: "editor" }),
+  });
+  expect(invite.status).toBe(201);
+  const invitation = ((await invite.json()) as { member: TeamMember & { inviteToken: string } }).member;
+  const accepted = await apiRequest(
+    app.url,
+    "/api/studio/team/accept",
+    { method: "POST", body: JSON.stringify({ token: invitation.inviteToken }) },
+    USER_B.token,
+  );
+  expect(accepted.status).toBe(503);
+  expect((await apiRequest(app.url, `/api/projects/${project.id}`, {}, USER_B.token)).status).toBe(200);
+  const team = (await (await apiRequest(app.url, "/api/studio/team")).json()) as { members: TeamMember[] };
+  const member = team.members.find((entry) => entry.email === email && entry.status === "active");
+  expect(member).toBeTruthy();
+  return { project, member: member!, invitation };
+}
+
+const PNG = Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), Buffer.alloc(120, 7)]);
+
+interface MediaInitiateResponse {
+  media: MediaRecord;
+  upload: { url: string; method: "PUT"; headers: Record<string, string> };
+}
+
+async function uploadImage(
+  app: TestApp,
+  projectId: string,
+  token = USER_A.token,
+): Promise<MediaRecord> {
+  const initiated = await apiRequest(
+    app.url,
+    `/api/projects/${projectId}/media`,
+    {
+      method: "POST",
+      body: JSON.stringify({ kind: "image", contentType: "image/png", byteSize: PNG.length }),
+    },
+    token,
+  );
+  expect(initiated.status).toBe(201);
+  const ticket = (await initiated.json()) as MediaInitiateResponse;
+  const put = await fetch(ticket.upload.url, {
+    method: "PUT",
+    headers: ticket.upload.headers,
+    body: new Uint8Array(PNG),
+  });
+  expect(put.status).toBe(200);
+  const completed = await apiRequest(
+    app.url,
+    `/api/projects/${projectId}/media/${ticket.media.id}/complete`,
+    { method: "POST" },
+    token,
+  );
+  expect(completed.status).toBe(200);
+  return ((await completed.json()) as { media: MediaRecord }).media;
+}
+
+const PREFERENCES = {
+  niche: "home coffee",
+  subniches: ["budget setups"],
+  audience: "first-time buyers",
+  region: "US",
+  language: "en",
+  platforms: ["youtube"],
+  contentGoal: "educate",
+  tone: "clear",
+  shortFormDurationSeconds: 45,
+  longFormDurationSeconds: 600,
+  avoidTopics: [],
+};
+
+describe("studio fake expansion", () => {
+  let app: TestApp;
+
+  beforeEach(async () => {
+    app = await startTestServer();
+  });
+
+  afterEach(async () => {
+    await app.close();
+  });
+
+  it("persists discovery preferences and labels all demo evidence and ideas", async () => {
+    const empty = await apiRequest(app.url, "/api/studio/discover");
+    expect(empty.status).toBe(200);
+    expect(((await empty.json()) as DiscoveryStateResponse).needsPreferences).toBe(true);
+
+    const saved = await apiRequest(app.url, "/api/studio/preferences", {
+      method: "PUT",
+      body: JSON.stringify(PREFERENCES),
+    });
+    expect(saved.status).toBe(200);
+
+    const discovered = await apiRequest(app.url, "/api/studio/discover");
+    expect(discovered.status).toBe(200);
+    const state = (await discovered.json()) as DiscoveryStateResponse;
+    expect(state.demo).toBe(true);
+    expect(state.needsPreferences).toBe(false);
+    expect(state.ideas).toHaveLength(6);
+    expect(state.evidence.length).toBeGreaterThan(0);
+    expect(state.evidence.every((evidence) => evidence.demo && evidence.provider === "fake-demo")).toBe(true);
+    expect(state.ideas.every((idea) => idea.demo && idea.evidenceClass === "demo")).toBe(true);
+    expect(state.ideas[0].evidenceIds.every((id) => state.evidence.some((evidence) => evidence.id === id))).toBe(true);
+
+    const other = await apiRequest(app.url, "/api/studio/discover", {}, USER_B.token);
+    expect(((await other.json()) as DiscoveryStateResponse).needsPreferences).toBe(true);
+
+    const changed = await apiRequest(app.url, "/api/studio/preferences", {
+      method: "PUT",
+      body: JSON.stringify({ ...PREFERENCES, niche: "home espresso" }),
+    });
+    expect(changed.status).toBe(200);
+    const refreshed = await apiRequest(app.url, "/api/studio/discover");
+    const refreshedState = (await refreshed.json()) as DiscoveryStateResponse;
+    expect(refreshedState.preferences?.niche).toBe("home espresso");
+    expect(refreshedState.ideas[0].title).toContain("home espresso");
+    expect(app.supabase.studioRecords.filter((record) => record.kind === "idea_batch")).toHaveLength(2);
+  });
+
+  it("supports feedback, replacement, saving, and project creation from an idea", async () => {
+    await apiRequest(app.url, "/api/studio/preferences", {
+      method: "PUT",
+      body: JSON.stringify(PREFERENCES),
+    });
+    const discovered = (await (await apiRequest(app.url, "/api/studio/discover")).json()) as DiscoveryStateResponse;
+    const idea = discovered.ideas[0];
+
+    const saved = await apiRequest(app.url, `/api/studio/ideas/${idea.id}/feedback`, {
+      method: "POST",
+      body: JSON.stringify({ action: "save" }),
+    });
+    expect(saved.status).toBe(200);
+    expect(((await saved.json()) as { idea: DiscoveryIdea }).idea.state).toBe("saved");
+
+    const refreshed = await apiRequest(app.url, "/api/studio/discover/refresh", { method: "POST" });
+    expect(refreshed.status).toBe(200);
+    expect(((await refreshed.json()) as DiscoveryStateResponse).ideas).toHaveLength(6);
+
+    const replace = await apiRequest(app.url, `/api/studio/ideas/${idea.id}/replace`, { method: "POST" });
+    expect(replace.status).toBe(200);
+    const replacement = ((await replace.json()) as { idea: DiscoveryIdea }).idea;
+    expect(replacement.id).not.toBe(idea.id);
+    expect(replacement.title).not.toBe(idea.title);
+
+    const project = await apiRequest(app.url, `/api/studio/ideas/${replacement.id}/project`, { method: "POST" });
+    expect(project.status).toBe(201);
+    const created = (await project.json()) as { project: ProjectRecord; idea: DiscoveryIdea };
+    expect(created.project.document.brief.topic).toBe(replacement.title);
+    expect(created.project.document.scenes.length).toBeGreaterThan(0);
+    expect(created.idea.state).toBe("used");
+    expect(created.idea.projectId).toBe(created.project.id);
+
+    const dismissed = await apiRequest(app.url, `/api/studio/ideas/${replacement.id}/feedback`, {
+      method: "POST",
+      body: JSON.stringify({ action: "not_relevant" }),
+    });
+    expect(((await dismissed.json()) as { idea: DiscoveryIdea }).idea.state).toBe("dismissed");
+  });
+
+  it("covers brands, backups, formats, and language variants", async () => {
+    const project = await createProject(app);
+    const projectRow = app.supabase.projects.find((row) => row.id === project.id)!;
+    const storedDocument = projectRow.document as ProjectDocumentV2;
+    storedDocument.scenes[0].assetIds = ["private-asset-1"];
+    const brand = await apiRequest(app.url, "/api/studio/brands", {
+      method: "POST",
+      body: JSON.stringify({
+        name: "House style",
+        colors: { background: "#111111", foreground: "#ffffff", accent: "#ff9900" },
+        fonts: { heading: "Inter", body: "Inter" },
+        pacing: "balanced",
+      }),
+    });
+    expect(brand.status).toBe(201);
+    const recipe = ((await brand.json()) as { brand: BrandRecipe }).brand;
+    expect(recipe.name).toBe("House style");
+    expect(recipe.colors.accent).toBe("#ff9900");
+
+    const backup = await apiRequest(app.url, `/api/studio/projects/${project.id}/backup`);
+    expect(backup.status).toBe(200);
+    const bundle = ((await backup.json()) as { bundle: BackupBundle }).bundle;
+    expect(bundle.media.some((item) => item.id === "private-asset-1")).toBe(true);
+    expect(bundle.mediaBytesIncluded).toBe(false);
+    expect(bundle.checksum).toHaveLength(64);
+
+    const imported = await apiRequest(app.url, "/api/studio/backups/import", {
+      method: "POST",
+      body: JSON.stringify(bundle),
+    });
+    expect(imported.status).toBe(201);
+    const importedProject = ((await imported.json()) as { project: ProjectRecord }).project;
+    expect(importedProject.id).not.toBe(project.id);
+    expect(importedProject.title).toBe(project.title);
+
+    const tampered = await apiRequest(app.url, "/api/studio/backups/import", {
+      method: "POST",
+      body: JSON.stringify({ ...bundle, checksum: "0".repeat(64) }),
+    });
+    expect(tampered.status).toBe(400);
+    expect(((await tampered.json()) as { error: { code: string } }).error.code).toBe("BACKUP_CHECKSUM_MISMATCH");
+
+    const format = await apiRequest(app.url, `/api/studio/projects/${project.id}/formats`, {
+      method: "POST",
+      body: JSON.stringify({ format: "square" }),
+    });
+    expect(format.status).toBe(201);
+    const plan = ((await format.json()) as { format: FormatPlan }).format;
+    expect(plan.aspectRatio).toBe("1:1");
+    expect(plan.scenePlans).toHaveLength(1);
+
+    const language = await apiRequest(app.url, `/api/studio/projects/${project.id}/languages`, {
+      method: "POST",
+      body: JSON.stringify({ language: "fr", glossary: ["home coffee"] }),
+    });
+    expect(language.status).toBe(201);
+    const variant = ((await language.json()) as { variant: LanguageVariant }).variant;
+    expect(variant.originalPreserved).toBe(true);
+    expect(variant.scenes[0].text).toContain("[Français");
+    expect(variant.glossary).toContain("home coffee");
+  });
+
+  it("includes referenced media bytes in a backup and restores them with the project", async () => {
+    const project = await createProject(app);
+    const media = await uploadImage(app, project.id);
+    const document = structuredClone(project.document);
+    document.scenes[0].assetIds = [media.id];
+    const saved = await apiRequest(app.url, `/api/projects/${project.id}`, {
+      method: "PUT",
+      body: JSON.stringify({ title: project.title, document, version: project.version }),
+    });
+    expect(saved.status).toBe(200);
+
+    const backup = await apiRequest(app.url, `/api/studio/projects/${project.id}/backup`);
+    expect(backup.status).toBe(200);
+    const bundle = ((await backup.json()) as { bundle: BackupBundle }).bundle;
+    expect(bundle.mediaBytesIncluded).toBe(true);
+    const entry = bundle.media.find((item) => item.id === media.id)!;
+    expect(entry.included).toBe(true);
+    expect(entry.contentType).toBe("image/png");
+    expect(entry.byteSize).toBe(PNG.length);
+    expect(Buffer.from(entry.dataBase64!, "base64")).toEqual(PNG);
+
+    const imported = await apiRequest(app.url, "/api/studio/backups/import", {
+      method: "POST",
+      body: JSON.stringify(bundle),
+    });
+    expect(imported.status).toBe(201);
+    const importedProject = ((await imported.json()) as { project: ProjectRecord }).project;
+    expect(importedProject.id).not.toBe(project.id);
+    expect(importedProject.document.scenes[0].assetIds).toHaveLength(1);
+    const restoredId = importedProject.document.scenes[0].assetIds[0];
+    expect(restoredId).not.toBe(media.id);
+    const restored = [...app.r2.objects.entries()].find(([key]) => key.endsWith(restoredId));
+    expect(restored?.[1].body).toEqual(PNG);
+
+    const tampered = structuredClone(bundle);
+    tampered.media[0].dataBase64 = Buffer.from("not the same bytes").toString("base64");
+    const rejected = await apiRequest(app.url, "/api/studio/backups/import", {
+      method: "POST",
+      body: JSON.stringify(tampered),
+    });
+    expect(rejected.status).toBe(400);
+    expect(((await rejected.json()) as { error: { code: string } }).error.code).toBe(
+      "BACKUP_MEDIA_SIZE_MISMATCH",
+    );
+  });
+
+  it("grants a project to an accepted invite and revokes it on removal", async () => {
+    const project = await createProject(app);
+    expect((await apiRequest(app.url, `/api/projects/${project.id}`, {}, USER_B.token)).status).toBe(404);
+
+    const invite = await apiRequest(app.url, "/api/studio/team/invitations", {
+      method: "POST",
+      body: JSON.stringify({ email: "collaborator@example.com", role: "editor" }),
+    });
+    expect(invite.status).toBe(201);
+    const invitation = ((await invite.json()) as { member: TeamMember & { inviteToken: string } }).member;
+
+    const accepted = await apiRequest(
+      app.url,
+      "/api/studio/team/accept",
+      { method: "POST", body: JSON.stringify({ token: invitation.inviteToken }) },
+      USER_B.token,
+    );
+    expect(accepted.status).toBe(200);
+    const membership = (await accepted.json()) as { workspaceOwnerId: string; member: TeamMember };
+    expect(membership.workspaceOwnerId).toBe(USER_A.id);
+    expect(membership.member.status).toBe("active");
+
+    const shared = await apiRequest(app.url, `/api/projects/${project.id}`, {}, USER_B.token);
+    expect(shared.status).toBe(200);
+    const sharedProject = ((await shared.json()) as { project: ProjectRecord }).project;
+    expect(sharedProject.id).toBe(project.id);
+    const list = (await (
+      await apiRequest(app.url, "/api/projects", {}, USER_B.token)
+    ).json()) as { projects: { id: string }[] };
+    expect(list.projects.map((entry) => entry.id)).toContain(project.id);
+
+    const edited = await apiRequest(
+      app.url,
+      `/api/projects/${project.id}`,
+      {
+        method: "PUT",
+        body: JSON.stringify({
+          title: "Shared edit",
+          document: sharedProject.document,
+          version: sharedProject.version,
+        }),
+      },
+      USER_B.token,
+    );
+    expect(edited.status).toBe(200);
+    expect(((await edited.json()) as { project: ProjectRecord }).project.title).toBe("Shared edit");
+
+    const revoked = await apiRequest(app.url, `/api/studio/team/members/${membership.member.id}`, {
+      method: "DELETE",
+    });
+    expect(revoked.status).toBe(200);
+    expect((await apiRequest(app.url, `/api/projects/${project.id}`, {}, USER_B.token)).status).toBe(404);
+  });
+
+  it("blocks a revoked member when the membership cleanup delete fails", async () => {
+    await app.close();
+    app = await startTestServer({
+      supabase: {
+        failTableWrite: {
+          table: "studio_records",
+          method: "DELETE",
+          kind: "workspace_member",
+          count: 1,
+        },
+      },
+    });
+
+    const project = await createProject(app);
+    const member = await acceptInvite(app, "editor", "partial-revoke@example.com");
+    expect((await apiRequest(app.url, `/api/projects/${project.id}`, {}, USER_B.token)).status).toBe(200);
+
+    const revoked = await apiRequest(
+      app.url,
+      `/api/studio/team/members/${member.id}`,
+      { method: "DELETE" },
+    );
+    expect(revoked.status).toBe(503);
+    expect(((await revoked.json()) as { error: { code: string } }).error.code).toBe(
+      "STUDIO_STORE_UNAVAILABLE",
+    );
+
+    // The cleanup row survived, but the authoritative team row is revoked.
+    expect(
+      app.supabase.studioRecords.some(
+        (record) => record.kind === "workspace_member" && record.owner_id === USER_B.id,
+      ),
+    ).toBe(true);
+    expect((await apiRequest(app.url, `/api/projects/${project.id}`, {}, USER_B.token)).status).toBe(404);
+    const list = (await (
+      await apiRequest(app.url, "/api/projects", {}, USER_B.token)
+    ).json()) as { projects: { id: string }[] };
+    expect(list.projects.some((entry) => entry.id === project.id)).toBe(false);
+
+    const team = (await (await apiRequest(app.url, "/api/studio/team")).json()) as { members: TeamMember[] };
+    expect(team.members.find((entry) => entry.id === member.id)?.status).toBe("revoked");
+
+    // Retrying finishes the cleanup and still leaves no access.
+    const retry = await apiRequest(app.url, `/api/studio/team/members/${member.id}`, { method: "DELETE" });
+    expect(retry.status).toBe(200);
+    expect(
+      app.supabase.studioRecords.some(
+        (record) => record.kind === "workspace_member" && record.owner_id === USER_B.id,
+      ),
+    ).toBe(false);
+    expect((await apiRequest(app.url, `/api/projects/${project.id}`, {}, USER_B.token)).status).toBe(404);
+  });
+
+  it("revives a partially revoked member from a fresh invitation and consumes it", async () => {
+    await app.close();
+    app = await startTestServer({
+      supabase: {
+        failTableWrite: {
+          table: "studio_records",
+          method: "DELETE",
+          kind: "workspace_member",
+          count: 1,
+        },
+      },
+    });
+
+    const project = await createProject(app);
+    const member = await acceptInvite(app, "editor", "revive-me@example.com");
+    const revoked = await apiRequest(app.url, `/api/studio/team/members/${member.id}`, { method: "DELETE" });
+    expect(revoked.status).toBe(503);
+    expect((await apiRequest(app.url, `/api/projects/${project.id}`, {}, USER_B.token)).status).toBe(404);
+
+    const invite = await apiRequest(app.url, "/api/studio/team/invitations", {
+      method: "POST",
+      body: JSON.stringify({ email: "revive-me@example.com", role: "editor" }),
+    });
+    expect(invite.status).toBe(201);
+    const invitation = ((await invite.json()) as { member: TeamMember & { inviteToken: string } }).member;
+    const accepted = await apiRequest(
+      app.url,
+      "/api/studio/team/accept",
+      { method: "POST", body: JSON.stringify({ token: invitation.inviteToken }) },
+      USER_B.token,
+    );
+    expect(accepted.status).toBe(200);
+    const revived = (await accepted.json()) as { workspaceOwnerId: string; member: TeamMember };
+    expect(revived.workspaceOwnerId).toBe(USER_A.id);
+    expect(revived.member.id).toBe(member.id);
+    expect(revived.member.status).toBe("active");
+    expect((await apiRequest(app.url, `/api/projects/${project.id}`, {}, USER_B.token)).status).toBe(200);
+
+    const memberships = app.supabase.studioRecords.filter(
+      (record) => record.kind === "workspace_member" && record.owner_id === USER_B.id,
+    );
+    expect(memberships).toHaveLength(1);
+    expect((memberships[0].data as Record<string, unknown>).memberId).toBe(member.id);
+
+    const consumed = await apiRequest(
+      app.url,
+      "/api/studio/team/accept",
+      { method: "POST", body: JSON.stringify({ token: invitation.inviteToken }) },
+      USER_B.token,
+    );
+    expect(consumed.status).toBe(404);
+    expect(((await consumed.json()) as { error: { code: string } }).error.code).toBe("INVITATION_NOT_FOUND");
+    expect(
+      app.supabase.studioRecords.some(
+        (record) => record.kind === "invitation" && record.id === invitation.id,
+      ),
+    ).toBe(false);
+  });
+
+  it("revives a cleanly revoked member from a fresh invitation and consumes it", async () => {
+    const project = await createProject(app);
+    const member = await acceptInvite(app, "editor", "revive-clean@example.com");
+    const revoked = await apiRequest(app.url, `/api/studio/team/members/${member.id}`, { method: "DELETE" });
+    expect(revoked.status).toBe(200);
+    expect((await apiRequest(app.url, `/api/projects/${project.id}`, {}, USER_B.token)).status).toBe(404);
+    expect(
+      app.supabase.studioRecords.filter(
+        (record) => record.kind === "workspace_member" && record.owner_id === USER_B.id,
+      ),
+    ).toHaveLength(0);
+
+    const invite = await apiRequest(app.url, "/api/studio/team/invitations", {
+      method: "POST",
+      body: JSON.stringify({ email: "revive-clean@example.com", role: "editor" }),
+    });
+    expect(invite.status).toBe(201);
+    const invitation = ((await invite.json()) as { member: TeamMember & { inviteToken: string } }).member;
+    const accepted = await apiRequest(
+      app.url,
+      "/api/studio/team/accept",
+      { method: "POST", body: JSON.stringify({ token: invitation.inviteToken }) },
+      USER_B.token,
+    );
+    expect(accepted.status).toBe(200);
+    const revived = (await accepted.json()) as { workspaceOwnerId: string; member: TeamMember };
+    expect(revived.workspaceOwnerId).toBe(USER_A.id);
+    expect(revived.member.id).toBe(member.id);
+    expect(revived.member.status).toBe("active");
+    expect((await apiRequest(app.url, `/api/projects/${project.id}`, {}, USER_B.token)).status).toBe(200);
+
+    const memberships = app.supabase.studioRecords.filter(
+      (record) => record.kind === "workspace_member" && record.owner_id === USER_B.id,
+    );
+    expect(memberships).toHaveLength(1);
+    expect((memberships[0].data as Record<string, unknown>).memberId).toBe(member.id);
+
+    const consumed = await apiRequest(
+      app.url,
+      "/api/studio/team/accept",
+      { method: "POST", body: JSON.stringify({ token: invitation.inviteToken }) },
+      USER_B.token,
+    );
+    expect(consumed.status).toBe(404);
+    expect(((await consumed.json()) as { error: { code: string } }).error.code).toBe("INVITATION_NOT_FOUND");
+    expect(
+      app.supabase.studioRecords.some(
+        (record) => record.kind === "invitation" && record.id === invitation.id,
+      ),
+    ).toBe(false);
+  });
+
+  it("invalidates a pending invitation left by failed cleanup when the member is revoked", async () => {
+    const { project, member, invitation } = await acceptInviteWithLeftoverToken(
+      app,
+      "leftover-token@example.com",
+    );
+
+    const revoked = await apiRequest(app.url, `/api/studio/team/members/${member.id}`, { method: "DELETE" });
+    expect(revoked.status).toBe(200);
+    expect((await apiRequest(app.url, `/api/projects/${project.id}`, {}, USER_B.token)).status).toBe(404);
+
+    const leftover = app.supabase.studioRecords.find(
+      (record) => record.kind === "invitation" && record.id === invitation.id,
+    );
+    expect((leftover!.data as Record<string, unknown>).status).toBe("revoked");
+
+    const replay = await apiRequest(
+      app.url,
+      "/api/studio/team/accept",
+      { method: "POST", body: JSON.stringify({ token: invitation.inviteToken }) },
+      USER_B.token,
+    );
+    expect(replay.status).toBe(404);
+    expect(((await replay.json()) as { error: { code: string } }).error.code).toBe("INVITATION_NOT_FOUND");
+  });
+
+  it("keeps the member active when invitation invalidation fails during revocation", async () => {
+    const { project, member, invitation } = await acceptInviteWithLeftoverToken(
+      app,
+      "invalidate-failure@example.com",
+    );
+    app.supabase.failNextTableWrite({
+      table: "studio_records",
+      method: "PATCH",
+      kind: "invitation",
+      count: 1,
+    });
+
+    const failed = await apiRequest(app.url, `/api/studio/team/members/${member.id}`, { method: "DELETE" });
+    expect(failed.status).toBe(503);
+    expect(((await failed.json()) as { error: { code: string } }).error.code).toBe(
+      "STUDIO_STORE_UNAVAILABLE",
+    );
+    expect((await apiRequest(app.url, `/api/projects/${project.id}`, {}, USER_B.token)).status).toBe(200);
+    const team = (await (await apiRequest(app.url, "/api/studio/team")).json()) as { members: TeamMember[] };
+    expect(team.members.find((entry) => entry.id === member.id)?.status).toBe("active");
+    const leftover = app.supabase.studioRecords.find(
+      (record) => record.kind === "invitation" && record.id === invitation.id,
+    );
+    expect((leftover!.data as Record<string, unknown>).status).toBe("invited");
+
+    const retry = await apiRequest(app.url, `/api/studio/team/members/${member.id}`, { method: "DELETE" });
+    expect(retry.status).toBe(200);
+    expect((await apiRequest(app.url, `/api/projects/${project.id}`, {}, USER_B.token)).status).toBe(404);
+    const revokedInvitation = app.supabase.studioRecords.find(
+      (record) => record.kind === "invitation" && record.id === invitation.id,
+    );
+    expect((revokedInvitation!.data as Record<string, unknown>).status).toBe("revoked");
+
+    const replay = await apiRequest(
+      app.url,
+      "/api/studio/team/accept",
+      { method: "POST", body: JSON.stringify({ token: invitation.inviteToken }) },
+      USER_B.token,
+    );
+    expect(replay.status).toBe(404);
+    expect(((await replay.json()) as { error: { code: string } }).error.code).toBe("INVITATION_NOT_FOUND");
+  });
+
+  it.each([
+    ["membership", "workspace_member"],
+    ["activation", "team_member"],
+  ] as const)("keeps access closed when the %s write fails during recovery", async (_label, kind) => {
+    await app.close();
+    app = await startTestServer({
+      supabase: {
+        failTableWrite: {
+          table: "studio_records",
+          method: "DELETE",
+          kind: "workspace_member",
+          count: 1,
+        },
+      },
+    });
+
+    const project = await createProject(app);
+    const email = `recover-${kind}@example.com`;
+    const member = await acceptInvite(app, "editor", email);
+    const revoked = await apiRequest(app.url, `/api/studio/team/members/${member.id}`, { method: "DELETE" });
+    expect(revoked.status).toBe(503);
+    expect((await apiRequest(app.url, `/api/projects/${project.id}`, {}, USER_B.token)).status).toBe(404);
+
+    app.supabase.failNextTableWrite({
+      table: "studio_records",
+      method: "PATCH",
+      kind,
+      count: 1,
+    });
+
+    const invite = await apiRequest(app.url, "/api/studio/team/invitations", {
+      method: "POST",
+      body: JSON.stringify({ email, role: "editor" }),
+    });
+    expect(invite.status).toBe(201);
+    const invitation = ((await invite.json()) as { member: TeamMember & { inviteToken: string } }).member;
+    const failed = await apiRequest(
+      app.url,
+      "/api/studio/team/accept",
+      { method: "POST", body: JSON.stringify({ token: invitation.inviteToken }) },
+      USER_B.token,
+    );
+    expect(failed.status).toBe(503);
+    expect((await apiRequest(app.url, `/api/projects/${project.id}`, {}, USER_B.token)).status).toBe(404);
+    expect(
+      app.supabase.studioRecords.some((record) => record.kind === "invitation" && record.id === invitation.id),
+    ).toBe(true);
+    const team = (await (await apiRequest(app.url, "/api/studio/team")).json()) as { members: TeamMember[] };
+    expect(team.members.find((entry) => entry.id === member.id)?.status).toBe("revoked");
+
+    const retry = await apiRequest(
+      app.url,
+      "/api/studio/team/accept",
+      { method: "POST", body: JSON.stringify({ token: invitation.inviteToken }) },
+      USER_B.token,
+    );
+    expect(retry.status).toBe(200);
+    const revived = (await retry.json()) as { member: TeamMember };
+    expect(revived.member.id).toBe(member.id);
+    expect(revived.member.status).toBe("active");
+    expect((await apiRequest(app.url, `/api/projects/${project.id}`, {}, USER_B.token)).status).toBe(200);
+
+    const consumed = await apiRequest(
+      app.url,
+      "/api/studio/team/accept",
+      { method: "POST", body: JSON.stringify({ token: invitation.inviteToken }) },
+      USER_B.token,
+    );
+    expect(consumed.status).toBe(404);
+  });
+
+  it("lets an accepted member use media and child project routes while outsiders stay 404", async () => {
+    const project = await createProject(app);
+    const blockedPaths = [
+      `/api/projects/${project.id}/media`,
+      `/api/projects/${project.id}/scenes`,
+      `/api/projects/${project.id}/revisions`,
+      `/api/projects/${project.id}/spend`,
+    ];
+    for (const path of blockedPaths) {
+      expect((await apiRequest(app.url, path, {}, USER_B.token)).status).toBe(404);
+    }
+    expect(
+      (
+        await apiRequest(
+          app.url,
+          `/api/projects/${project.id}/media`,
+          {
+            method: "POST",
+            body: JSON.stringify({ kind: "image", contentType: "image/png", byteSize: PNG.length }),
+          },
+          USER_B.token,
+        )
+      ).status,
+    ).toBe(404);
+
+    const invite = await apiRequest(app.url, "/api/studio/team/invitations", {
+      method: "POST",
+      body: JSON.stringify({ email: "media-editor@example.com", role: "editor" }),
+    });
+    const invitation = ((await invite.json()) as { member: TeamMember & { inviteToken: string } }).member;
+    const accepted = await apiRequest(
+      app.url,
+      "/api/studio/team/accept",
+      { method: "POST", body: JSON.stringify({ inviteToken: invitation.inviteToken }) },
+      USER_B.token,
+    );
+    expect(accepted.status).toBe(200);
+    const member = ((await accepted.json()) as { member: TeamMember }).member;
+
+    const media = await uploadImage(app, project.id, USER_B.token);
+    const listedMedia = await apiRequest(app.url, `/api/projects/${project.id}/media`, {}, USER_B.token);
+    expect(listedMedia.status).toBe(200);
+    const mediaList = (await listedMedia.json()) as { media: MediaRecord[] };
+    expect(mediaList.media.map((item) => item.id)).toContain(media.id);
+    expect(app.supabase.media.find((row) => row.id === media.id)?.owner_id).toBe(USER_A.id);
+    expect(
+      (await apiRequest(app.url, `/api/projects/${project.id}/media/${media.id}/url`, {}, USER_B.token)).status,
+    ).toBe(200);
+
+    const scenes = await apiRequest(
+      app.url,
+      `/api/projects/${project.id}/scenes`,
+      {
+        method: "PUT",
+        body: JSON.stringify({ scenes: [{ key: "scene-1", heading: "INT. SHARED", body: "Edited by a member." }] }),
+      },
+      USER_B.token,
+    );
+    expect(scenes.status).toBe(200);
+    expect(app.supabase.scenes.every((row) => row.owner_id === USER_A.id)).toBe(true);
+    expect((await apiRequest(app.url, `/api/projects/${project.id}/scenes`, {}, USER_B.token)).status).toBe(200);
+    expect((await apiRequest(app.url, `/api/projects/${project.id}/revisions`, {}, USER_B.token)).status).toBe(200);
+    for (const path of [
+      `/api/projects/${project.id}/spend`,
+      `/api/projects/${project.id}/narration`,
+      `/api/projects/${project.id}/planning/status`,
+    ]) {
+      expect((await apiRequest(app.url, path, {}, USER_B.token)).status).toBe(200);
+    }
+
+    const exported = await apiRequest(
+      app.url,
+      `/api/projects/${project.id}/export`,
+      { method: "POST", body: JSON.stringify({ title: project.title, document: project.document }) },
+      USER_B.token,
+    );
+    expect(exported.status).toBe(200);
+
+    const revoked = await apiRequest(app.url, `/api/studio/team/members/${member.id}`, { method: "DELETE" });
+    expect(revoked.status).toBe(200);
+    for (const path of blockedPaths) {
+      expect((await apiRequest(app.url, path, {}, USER_B.token)).status).toBe(404);
+    }
+  });
+
+  it("forbids even an admin from deleting the project or spending owner credits", async () => {
+    const project = await createProject(app);
+    const member = await acceptInvite(app, "admin", "spending-admin@example.com");
+    expect(member.status).toBe("active");
+
+    const deleted = await apiRequest(
+      app.url,
+      `/api/projects/${project.id}`,
+      { method: "DELETE" },
+      USER_B.token,
+    );
+    expect(deleted.status).toBe(403);
+    expect(((await deleted.json()) as { error: { code: string } }).error.code).toBe("WORKSPACE_ROLE_FORBIDDEN");
+    expect((await apiRequest(app.url, `/api/projects/${project.id}`)).status).toBe(200);
+
+    for (const path of [
+      `/api/projects/${project.id}/planning`,
+      `/api/projects/${project.id}/image-generations`,
+      `/api/projects/${project.id}/narration`,
+      `/api/projects/${project.id}/exports/video`,
+      `/api/projects/${project.id}/exports/lipsync`,
+      `/api/projects/${project.id}/footage/00000000-0000-4000-8000-000000000000/transcribe`,
+    ]) {
+      const response = await apiRequest(app.url, path, { method: "POST", body: "{}" }, USER_B.token);
+      expect(response.status).toBe(403);
+      expect(((await response.json()) as { error: { code: string } }).error.code).toBe(
+        "WORKSPACE_ROLE_FORBIDDEN",
+      );
+    }
+
+    // An admin still has normal content access.
+    const shared = (await (
+      await apiRequest(app.url, `/api/projects/${project.id}`, {}, USER_B.token)
+    ).json()) as { project: ProjectRecord };
+    const edited = await apiRequest(
+      app.url,
+      `/api/projects/${project.id}`,
+      {
+        method: "PUT",
+        body: JSON.stringify({
+          title: "Editor still edits",
+          document: shared.project.document,
+          version: shared.project.version,
+        }),
+      },
+      USER_B.token,
+    );
+    expect(edited.status).toBe(200);
+  });
+
+  it("refuses reviewer publications and templates from a shared project", async () => {
+    const project = await createProject(app);
+    await acceptInvite(app, "reviewer", "reviewer-bypass@example.com");
+
+    const publication = await apiRequest(
+      app.url,
+      "/api/studio/publications",
+      {
+        method: "POST",
+        body: JSON.stringify({
+          projectId: project.id,
+          accountId: "00000000-0000-4000-8000-000000000000",
+          title: "Reviewer publish attempt",
+          description: "Should be refused before the account lookup.",
+          visibility: "private",
+          scheduledAt: "2027-01-01T12:00:00.000Z",
+          timezone: "UTC",
+        }),
+      },
+      USER_B.token,
+    );
+    expect(publication.status).toBe(403);
+    expect(((await publication.json()) as { error: { code: string } }).error.code).toBe(
+      "WORKSPACE_ROLE_FORBIDDEN",
+    );
+
+    const template = await apiRequest(
+      app.url,
+      "/api/studio/templates",
+      { method: "POST", body: JSON.stringify({ projectId: project.id, name: "Reviewer copy" }) },
+      USER_B.token,
+    );
+    expect(template.status).toBe(403);
+    expect(((await template.json()) as { error: { code: string } }).error.code).toBe(
+      "WORKSPACE_ROLE_FORBIDDEN",
+    );
+  });
+
+  it("rechecks the role before confirming a shared-project publication", async () => {
+    const project = await createProject(app);
+    await acceptInvite(app, "editor", "editor-publisher@example.com");
+
+    const accountResponse = await apiRequest(
+      app.url,
+      "/api/studio/publishing/accounts",
+      { method: "POST", body: JSON.stringify({ displayName: "Editor channel" }) },
+      USER_B.token,
+    );
+    expect(accountResponse.status).toBe(201);
+    const account = ((await accountResponse.json()) as { account: PublishingAccount }).account;
+
+    const template = await apiRequest(
+      app.url,
+      "/api/studio/templates",
+      { method: "POST", body: JSON.stringify({ projectId: project.id, name: "Editor copy" }) },
+      USER_B.token,
+    );
+    expect(template.status).toBe(201);
+
+    const draft = await apiRequest(
+      app.url,
+      "/api/studio/publications",
+      {
+        method: "POST",
+        body: JSON.stringify({
+          projectId: project.id,
+          accountId: account.id,
+          title: "Editor publication",
+          description: "Shared project draft",
+          visibility: "private",
+          scheduledAt: "2027-01-01T12:00:00.000Z",
+          timezone: "UTC",
+        }),
+      },
+      USER_B.token,
+    );
+    expect(draft.status).toBe(201);
+    const publication = ((await draft.json()) as { publication: Publication }).publication;
+
+    const membership = app.supabase.studioRecords.find(
+      (record) => record.kind === "workspace_member" && record.owner_id === USER_B.id,
+    );
+    const teamMember = app.supabase.studioRecords.find(
+      (record) =>
+        record.kind === "team_member" &&
+        record.owner_id === USER_A.id &&
+        (record.data as Record<string, unknown>).userId === USER_B.id,
+    );
+    expect(membership).toBeTruthy();
+    expect(teamMember).toBeTruthy();
+    (membership!.data as Record<string, unknown>).role = "reviewer";
+    (teamMember!.data as Record<string, unknown>).role = "reviewer";
+
+    const confirm = await apiRequest(
+      app.url,
+      `/api/studio/publications/${publication.id}/confirm`,
+      {
+        method: "POST",
+        body: JSON.stringify({ confirmed: true, expectedFingerprint: publication.renderFingerprint }),
+      },
+      USER_B.token,
+    );
+    expect(confirm.status).toBe(403);
+    expect(((await confirm.json()) as { error: { code: string } }).error.code).toBe(
+      "WORKSPACE_ROLE_FORBIDDEN",
+    );
+  });
+
+  it("keeps API-key project access owner-only, never workspace membership", async () => {
+    const project = await createProject(app);
+    await acceptInvite(app, "editor", "api-editor@example.com");
+    expect((await apiRequest(app.url, `/api/projects/${project.id}`, {}, USER_B.token)).status).toBe(200);
+
+    const created = await apiRequest(
+      app.url,
+      "/api/studio/api-keys",
+      {
+        method: "POST",
+        body: JSON.stringify({
+          label: "Member key",
+          scopes: ["projects:read", "projects:write", "jobs:read", "jobs:write"],
+          dailyQuota: 5,
+        }),
+      },
+      USER_B.token,
+    );
+    expect(created.status).toBe(201);
+    const key = ((await created.json()) as { key: ApiKeyCreated }).key;
+
+    const publicRead = await fetch(`${app.url}/api/public/projects/${project.id}`, {
+      headers: { Authorization: `Bearer ${key.token}` },
+    });
+    expect(publicRead.status).toBe(404);
+    expect(((await publicRead.json()) as { error: { code: string } }).error.code).toBe("PROJECT_NOT_FOUND");
+
+    const publicJob = await fetch(`${app.url}/api/public/jobs`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${key.token}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ projectId: project.id, kind: "render", idempotencyKey: "shared-member-key" }),
+    });
+    expect(publicJob.status).toBe(404);
+    expect(((await publicJob.json()) as { error: { code: string } }).error.code).toBe("PROJECT_NOT_FOUND");
+  });
+
+  it("keeps reviewers read-only while allowing comments and approvals", async () => {
+    const project = await createProject(app);
+    await acceptInvite(app, "reviewer", "review-only@example.com");
+
+    expect((await apiRequest(app.url, `/api/projects/${project.id}`, {}, USER_B.token)).status).toBe(200);
+    for (const request of [
+      {
+        path: `/api/projects/${project.id}`,
+        init: { method: "PUT", body: JSON.stringify({ title: "No", document: project.document, version: project.version }) },
+      },
+      {
+        path: `/api/projects/${project.id}/media`,
+        init: {
+          method: "POST",
+          body: JSON.stringify({ kind: "image", contentType: "image/png", byteSize: PNG.length }),
+        },
+      },
+      {
+        path: `/api/studio/projects/${project.id}/formats`,
+        init: { method: "POST", body: JSON.stringify({ format: "square" }) },
+      },
+    ]) {
+      const response = await apiRequest(app.url, request.path, request.init, USER_B.token);
+      expect(response.status).toBe(403);
+    }
+
+    const comment = await apiRequest(
+      app.url,
+      `/api/studio/projects/${project.id}/comments`,
+      { method: "POST", body: JSON.stringify({ body: "Reviewer note" }) },
+      USER_B.token,
+    );
+    expect(comment.status).toBe(201);
+    const saved = ((await comment.json()) as { comment: ProjectComment }).comment;
+    expect(saved.authorRole).toBe("reviewer");
+
+    const approval = await apiRequest(
+      app.url,
+      `/api/studio/projects/${project.id}/approval`,
+      { method: "POST", body: JSON.stringify({ fingerprint: saved.fingerprint }) },
+      USER_B.token,
+    );
+    expect(approval.status).toBe(201);
+
+    const backup = await apiRequest(
+      app.url,
+      `/api/studio/projects/${project.id}/backup`,
+      {},
+      USER_B.token,
+    );
+    expect(backup.status).toBe(200);
+  });
+
+  it("includes the owner's media bytes in a backup exported by a member", async () => {
+    const project = await createProject(app);
+    const media = await uploadImage(app, project.id);
+    const document = structuredClone(project.document);
+    document.scenes[0].assetIds = [media.id];
+    const saved = await apiRequest(app.url, `/api/projects/${project.id}`, {
+      method: "PUT",
+      body: JSON.stringify({ title: project.title, document, version: project.version }),
+    });
+    expect(saved.status).toBe(200);
+    await acceptInvite(app, "editor", "backup-editor@example.com");
+
+    const backup = await apiRequest(
+      app.url,
+      `/api/studio/projects/${project.id}/backup`,
+      {},
+      USER_B.token,
+    );
+    expect(backup.status).toBe(200);
+    const bundle = ((await backup.json()) as { bundle: BackupBundle }).bundle;
+    expect(bundle.mediaBytesIncluded).toBe(true);
+    const entry = bundle.media.find((item) => item.id === media.id)!;
+    expect(entry.included).toBe(true);
+    expect(Buffer.from(entry.dataBase64!, "base64")).toEqual(PNG);
+    expect(
+      app.supabase.studioRecords.some(
+        (record) => record.kind === "backup" && record.owner_id === USER_A.id,
+      ),
+    ).toBe(true);
+  });
+
+  it("ties comments and approvals to the exact content fingerprint", async () => {
+    const project = await createProject(app);
+    const comment = await apiRequest(app.url, `/api/studio/projects/${project.id}/comments`, {
+      method: "POST",
+      body: JSON.stringify({ body: "Please review the opening." }),
+    });
+    expect(comment.status).toBe(201);
+    const savedComment = ((await comment.json()) as { comment: ProjectComment }).comment;
+    expect(savedComment.reviewStatus).toBe("open");
+
+    const approval = await apiRequest(app.url, `/api/studio/projects/${project.id}/approval`, {
+      method: "POST",
+      body: JSON.stringify({ fingerprint: savedComment.fingerprint }),
+    });
+    expect(approval.status).toBe(201);
+    expect(((await approval.json()) as { approval: ProjectApproval }).approval.fingerprint).toBe(
+      savedComment.fingerprint,
+    );
+
+    const stale = await apiRequest(app.url, `/api/studio/projects/${project.id}/approval`, {
+      method: "POST",
+      body: JSON.stringify({ fingerprint: "0".repeat(64) }),
+    });
+    expect(stale.status).toBe(409);
+    expect(((await stale.json()) as { error: { code: string } }).error.code).toBe("APPROVAL_FINGERPRINT_STALE");
+
+    const invite = await apiRequest(app.url, "/api/studio/team/invitations", {
+      method: "POST",
+      body: JSON.stringify({ email: "reviewer@example.com", role: "reviewer" }),
+    });
+    expect(invite.status).toBe(201);
+    const member = ((await invite.json()) as { member: TeamMember & { inviteToken: string } }).member;
+    expect(member.status).toBe("invited");
+    expect(member.expiresAt).toBeTruthy();
+    expect(member.inviteToken).toHaveLength(32);
+
+    const revoked = await apiRequest(app.url, `/api/studio/team/members/${member.id}`, { method: "DELETE" });
+    expect(revoked.status).toBe(200);
+    const team = (await (await apiRequest(app.url, "/api/studio/team")).json()) as { members: TeamMember[] };
+    expect(team.members[0].status).toBe("revoked");
+  });
+
+  it("requires explicit publication confirmation and labels analytics as demo", async () => {
+    const project = await createProject(app);
+    const account = await apiRequest(app.url, "/api/studio/publishing/accounts", {
+      method: "POST",
+      body: JSON.stringify({ displayName: "Fake channel" }),
+    });
+    expect(account.status).toBe(201);
+    const connected = ((await account.json()) as { account: PublishingAccount }).account;
+    expect(connected.provider).toBe("fake");
+
+    const draft = await apiRequest(app.url, "/api/studio/publications", {
+      method: "POST",
+      body: JSON.stringify({
+        projectId: project.id,
+        accountId: connected.id,
+        title: "A test publication",
+        description: "Demo only",
+        visibility: "private",
+        scheduledAt: "2027-01-01T12:00:00.000Z",
+        timezone: "UTC",
+      }),
+    });
+    expect(draft.status).toBe(201);
+    const publication = ((await draft.json()) as { publication: Publication }).publication;
+    expect(publication.status).toBe("draft");
+
+    const noConfirmation = await apiRequest(app.url, `/api/studio/publications/${publication.id}/confirm`, {
+      method: "POST",
+      body: JSON.stringify({ expectedFingerprint: publication.renderFingerprint }),
+    });
+    expect(noConfirmation.status).toBe(400);
+
+    const confirmed = await apiRequest(app.url, `/api/studio/publications/${publication.id}/confirm`, {
+      method: "POST",
+      body: JSON.stringify({
+        confirmed: true,
+        expectedFingerprint: publication.renderFingerprint,
+      }),
+    });
+    expect(confirmed.status).toBe(200);
+    const published = ((await confirmed.json()) as { publication: Publication }).publication;
+    expect(published.status).toBe("published");
+    expect(published.demo).toBe(true);
+
+    const analytics = await apiRequest(app.url, `/api/studio/publications/${publication.id}/analytics`);
+    expect(analytics.status).toBe(200);
+    const observations = ((await analytics.json()) as { analytics: { demo: boolean; definition: string }[] }).analytics;
+    expect(observations).toHaveLength(3);
+    expect(observations.every((item) => item.demo && item.definition.includes("not public performance evidence"))).toBe(true);
+  });
+
+  it("issues one-time API keys, enforces scopes, and sanitizes templates", async () => {
+    const project = await createProject(app);
+    const projectRow = app.supabase.projects.find((row) => row.id === project.id)!;
+    (projectRow.document as ProjectDocumentV2).scenes[0].assetIds = ["private-asset-1"];
+    const created = await apiRequest(app.url, "/api/studio/api-keys", {
+      method: "POST",
+      body: JSON.stringify({
+        label: "External client",
+        scopes: ["projects:read", "projects:write", "jobs:read", "jobs:write"],
+        dailyQuota: 1,
+        webhookUrl: "https://example.invalid/storyframe-webhook",
+      }),
+    });
+    expect(created.status).toBe(201);
+    const key = ((await created.json()) as { key: ApiKeyCreated }).key;
+    expect(key.token.startsWith("sf_")).toBe(true);
+    expect(key.token).not.toContain(key.id);
+    expect(key.webhookSecret?.startsWith("whsec_")).toBe(true);
+
+    const publicCreate = await fetch(`${app.url}/api/public/projects`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${key.token}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ projectType: "story", title: "External project", document: documentFor() }),
+    });
+    expect(publicCreate.status).toBe(201);
+    const external = ((await publicCreate.json()) as { project: ProjectRecord }).project;
+
+    const publicRead = await fetch(`${app.url}/api/public/projects/${external.id}`, {
+      headers: { Authorization: `Bearer ${key.token}` },
+    });
+    expect(publicRead.status).toBe(200);
+
+    const jobCreate = await fetch(`${app.url}/api/public/jobs`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${key.token}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ projectId: external.id, kind: "render", idempotencyKey: "job-1" }),
+    });
+    expect(jobCreate.status).toBe(201);
+    const job = ((await jobCreate.json()) as {
+      job: { id: string; status: string; demo: boolean; webhook: { signature: string; url: string } | null };
+    }).job;
+    expect(job.status).toBe("succeeded");
+    expect(job.demo).toBe(true);
+    expect(job.webhook?.url).toBe("https://example.invalid/storyframe-webhook");
+    expect(job.webhook?.signature.startsWith("sha256=")).toBe(true);
+    const jobReplay = await fetch(`${app.url}/api/public/jobs`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${key.token}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ projectId: external.id, kind: "render", idempotencyKey: "job-1" }),
+    });
+    expect(((await jobReplay.json()) as { job: { id: string } }).job.id).toBe(job.id);
+    const overQuota = await fetch(`${app.url}/api/public/jobs`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${key.token}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ projectId: external.id, kind: "clip", idempotencyKey: "job-2" }),
+    });
+    expect(overQuota.status).toBe(429);
+    const jobRead = await fetch(`${app.url}/api/public/jobs/${job.id}`, {
+      headers: { Authorization: `Bearer ${key.token}` },
+    });
+    expect(jobRead.status).toBe(200);
+
+    const template = await apiRequest(app.url, "/api/studio/templates", {
+      method: "POST",
+      body: JSON.stringify({ projectId: project.id, name: "Reusable opening" }),
+    });
+    expect(template.status).toBe(201);
+    const templateView = ((await template.json()) as { template: { id: string; sceneCount: number } }).template;
+    expect(templateView.sceneCount).toBe(1);
+
+    const applied = await apiRequest(app.url, `/api/studio/templates/${templateView.id}/apply`, { method: "POST" });
+    expect(applied.status).toBe(201);
+    const appliedProject = ((await applied.json()) as { project: ProjectRecord }).project;
+    expect(appliedProject.id).not.toBe(project.id);
+    expect(appliedProject.document.scenes[0].assetIds).toEqual([]);
+    expect(appliedProject.document.scenes[0].id).not.toBe(project.document.scenes[0].id);
+
+    const revokeResponse = await apiRequest(app.url, `/api/studio/api-keys/${key.id}`, { method: "DELETE" });
+    expect(revokeResponse.status).toBe(200);
+    const revokedRead = await fetch(`${app.url}/api/public/projects/${external.id}`, {
+      headers: { Authorization: `Bearer ${key.token}` },
+    });
+    expect(revokedRead.status).toBe(401);
+  });
+});

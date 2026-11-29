@@ -99,6 +99,24 @@ export interface FakeSupabase {
   lipsyncUsage: Record<string, unknown>[];
   /** Append-only project R2 operation rows. */
   r2Usage: Record<string, unknown>[];
+  /** Phase 12A immutable footage source rows. */
+  footageSources: Record<string, unknown>[];
+  /** Phase 12B transcript head, revisions, and reservation ledger. */
+  footageTranscripts: Record<string, unknown>[];
+  footageTranscriptRevisions: Record<string, unknown>[];
+  footageTranscriptionUsage: Record<string, unknown>[];
+  /** Phase 12C reviewable clip proposals pinned to transcript revisions. */
+  footageClipProposals: Record<string, unknown>[];
+  /** Phase 13 proposed/applied edit plans. */
+  editPlans: Record<string, unknown>[];
+  /** Phase 14 customer/promotional credit rows. */
+  accountCredits: Record<string, unknown>[];
+  /** Phases 16–D1 generic studio rows. */
+  studioRecords: Record<string, unknown>[];
+  /** Phase 15 plan/subscription/checkout/event rows. */
+  billingSubscriptions: Record<string, unknown>[];
+  billingCheckouts: Record<string, unknown>[];
+  billingEvents: Record<string, unknown>[];
   /** Server-only rate-card rows used by the spend views. */
   providerRates: Record<string, unknown>[];
   products: Record<string, unknown>[];
@@ -108,7 +126,17 @@ export interface FakeSupabase {
   jobLeases: Record<string, unknown>[];
   /** Every claim that reached the fake, whether granted or refused. */
   jobLeaseClaims: { name: string; holder: string; granted: boolean }[];
+  /** Install a table-write failure after setup, for staged recovery tests. */
+  failNextTableWrite: (failure: FakeTableWriteFailure) => void;
   close: () => Promise<void>;
+}
+
+export interface FakeTableWriteFailure {
+  table: string;
+  method: "POST" | "PATCH" | "DELETE";
+  count?: number;
+  /** Narrow a delete/update to one record kind, e.g. workspace_member. */
+  kind?: string;
 }
 
 export interface FakeSupabaseOptions {
@@ -117,7 +145,7 @@ export interface FakeSupabaseOptions {
   /** Fail the first N ledger writes with 500, to exercise completion retries. */
   failWrites?: number;
   /** Fail the next N writes to one table with 500, to exercise rollback paths. */
-  failTableWrite?: { table: string; method: "POST" | "PATCH" | "DELETE"; count?: number };
+  failTableWrite?: FakeTableWriteFailure;
   /** Make conditional updates match no rows, to exercise a lost takeover race. */
   loseConditionalUpdate?: boolean;
   /** Simulate the schema before the planning preflight migration. */
@@ -179,6 +207,17 @@ export async function startFakeSupabase(
   const videoUsage: Record<string, unknown>[] = [];
   const lipsyncUsage: Record<string, unknown>[] = [];
   const r2Usage: Record<string, unknown>[] = [];
+  const footageSources: Record<string, unknown>[] = [];
+  const footageTranscripts: Record<string, unknown>[] = [];
+  const footageTranscriptRevisions: Record<string, unknown>[] = [];
+  const footageTranscriptionUsage: Record<string, unknown>[] = [];
+  const footageClipProposals: Record<string, unknown>[] = [];
+  const editPlans: Record<string, unknown>[] = [];
+  const accountCredits: Record<string, unknown>[] = [];
+  const studioRecords: Record<string, unknown>[] = [];
+  const billingSubscriptions: Record<string, unknown>[] = [];
+  const billingCheckouts: Record<string, unknown>[] = [];
+  const billingEvents: Record<string, unknown>[] = [];
   const providerRates: Record<string, unknown>[] = [];
   const products: Record<string, unknown>[] = [];
   const campaigns: Record<string, unknown>[] = [];
@@ -202,6 +241,17 @@ export async function startFakeSupabase(
     video_usage: videoUsage,
     lipsync_usage: lipsyncUsage,
     r2_usage: r2Usage,
+    footage_sources: footageSources,
+    footage_transcripts: footageTranscripts,
+    footage_transcript_revisions: footageTranscriptRevisions,
+    footage_transcription_usage: footageTranscriptionUsage,
+    footage_clip_proposals: footageClipProposals,
+    edit_plans: editPlans,
+    account_credit_ledger: accountCredits,
+    studio_records: studioRecords,
+    billing_subscriptions: billingSubscriptions,
+    billing_checkout_sessions: billingCheckouts,
+    billing_events: billingEvents,
     provider_rate_card: providerRates,
     products,
     campaigns,
@@ -554,7 +604,7 @@ export async function startFakeSupabase(
   }
 
   let failWritesRemaining = options.failWrites ?? 0;
-  const failTableWrite = options.failTableWrite
+  let failTableWrite: (FakeTableWriteFailure & { remaining: number }) | null = options.failTableWrite
     ? { ...options.failTableWrite, remaining: options.failTableWrite.count ?? 1 }
     : null;
 
@@ -915,6 +965,7 @@ export async function startFakeSupabase(
                 table === "image_generations" ||
                 table === "narration_usage" ||
                 table === "video_usage" ||
+                table === "account_credit_ledger" ||
                 table === "campaigns"
               ) {
                 data[position].project_id = null;
@@ -1192,6 +1243,324 @@ export async function startFakeSupabase(
         return;
       }
 
+      if (url.pathname.startsWith("/rest/v1/rpc/")) {
+        const rpc = url.pathname.slice("/rest/v1/rpc/".length);
+        if (
+          rpc === "reserve_footage_transcription" ||
+          rpc === "create_footage_transcript" ||
+          rpc === "append_footage_transcript_revision"
+        ) {
+          if (
+            request.headers.apikey !== SERVICE_ROLE_KEY ||
+            request.headers.authorization !== `Bearer ${SERVICE_ROLE_KEY}`
+          ) {
+            sendJson(response, 401, { message: "unauthorized" });
+            return;
+          }
+          const body = (await readJson(request)) as Record<string, unknown>;
+          const now = new Date().toISOString();
+
+          if (rpc === "reserve_footage_transcription") {
+            const owner = String(body.p_owner_id);
+            const key = String(body.p_idempotency_key);
+            const existing = footageTranscriptionUsage.find(
+              (row) => row.owner_id === owner && row.idempotency_key === key,
+            );
+            const totals = (rows: Record<string, unknown>[]) => ({
+              minutes: rows.reduce(
+                (total, row) =>
+                  total +
+                  (Number(row.actual_seconds ?? row.estimated_seconds) *
+                    Number(row.actual_channels ?? row.channels)) /
+                    60,
+                0,
+              ),
+              usd: rows.reduce(
+                (total, row) => total + Number(row.actual_cost_usd ?? row.estimated_cost_usd),
+                0,
+              ),
+            });
+            if (existing) {
+              const sum = totals(footageTranscriptionUsage.filter((row) => row.owner_id === owner));
+              sendJson(response, 200, [
+                {
+                  usage_id: existing.id,
+                  allowed: true,
+                  existing: true,
+                  status: existing.status,
+                  request_sha256: existing.request_sha256,
+                  minutes_used: sum.minutes,
+                  spent_usd: sum.usd,
+                },
+              ]);
+              return;
+            }
+            const pending = footageTranscriptionUsage.find(
+              (row) =>
+                row.owner_id === owner &&
+                row.footage_id === body.p_footage_id &&
+                row.status === "pending",
+            );
+            if (pending) {
+              const sum = totals(footageTranscriptionUsage.filter((row) => row.owner_id === owner));
+              sendJson(response, 200, [
+                {
+                  usage_id: pending.id,
+                  allowed: true,
+                  existing: true,
+                  status: pending.status,
+                  request_sha256: pending.request_sha256,
+                  minutes_used: sum.minutes,
+                  spent_usd: sum.usd,
+                },
+              ]);
+              return;
+            }
+            const sum = totals(footageTranscriptionUsage.filter((row) => row.owner_id === owner));
+            const estimatedSeconds = Number(body.p_estimated_seconds);
+            const channels = Number(body.p_channels);
+            const estimatedCost = Number(body.p_estimated_cost_usd);
+            const overMinutes =
+              Number(body.p_daily_minutes) > 0 &&
+              sum.minutes + (estimatedSeconds * channels) / 60 > Number(body.p_daily_minutes);
+            const overUsd =
+              Number(body.p_daily_usd) > 0 && sum.usd + estimatedCost > Number(body.p_daily_usd);
+            if (overMinutes || overUsd) {
+              sendJson(response, 200, [
+                {
+                  usage_id: null,
+                  allowed: false,
+                  existing: false,
+                  status: null,
+                  request_sha256: null,
+                  minutes_used: sum.minutes,
+                  spent_usd: sum.usd,
+                },
+              ]);
+              return;
+            }
+            const row = {
+              id: randomUUID(),
+              owner_id: owner,
+              project_id: body.p_project_id,
+              footage_id: body.p_footage_id,
+              idempotency_key: key,
+              request_sha256: body.p_request_sha256,
+              status: "pending",
+              estimated_seconds: estimatedSeconds,
+              channels,
+              estimated_cost_usd: estimatedCost,
+              actual_seconds: null,
+              actual_channels: null,
+              actual_cost_usd: null,
+              rate_version: "deepgram-nova-3-prerecorded-2026-11-28",
+              provider_request_id: null,
+              created_at: now,
+              updated_at: now,
+            };
+            footageTranscriptionUsage.push(row);
+            sendJson(response, 200, [
+              {
+                usage_id: row.id,
+                allowed: true,
+                existing: false,
+                status: "pending",
+                request_sha256: row.request_sha256,
+                minutes_used: sum.minutes,
+                spent_usd: sum.usd,
+              },
+            ]);
+            return;
+          }
+
+          if (rpc === "create_footage_transcript") {
+            const footageId = String(body.p_footage_id);
+            const source = footageSources.find(
+              (row) =>
+                row.id === footageId &&
+                row.owner_id === body.p_owner_id &&
+                row.project_id === body.p_project_id,
+            );
+            if (!source) {
+              sendJson(response, 404, { code: "P0002", message: "footage source not found" });
+              return;
+            }
+            if (source.sha256 !== body.p_source_sha256) {
+              sendJson(response, 409, { code: "40001", message: "footage source changed" });
+              return;
+            }
+            if (footageTranscripts.some((row) => row.footage_id === footageId)) {
+              sendJson(response, 409, { code: "23505", message: "duplicate transcript" });
+              return;
+            }
+            const head = {
+              id: body.p_transcript_id,
+              owner_id: body.p_owner_id,
+              project_id: body.p_project_id,
+              footage_id: footageId,
+              source_sha256: body.p_source_sha256,
+              current_revision: 1,
+              current_sha256: body.p_content_sha256,
+              created_at: now,
+              updated_at: now,
+            };
+            footageTranscripts.push(head);
+            footageTranscriptRevisions.push({
+              id: body.p_revision_id,
+              transcript_id: body.p_transcript_id,
+              owner_id: body.p_owner_id,
+              revision: 1,
+              origin: "original",
+              parent_revision: null,
+              body: body.p_body,
+              content_sha256: body.p_content_sha256,
+              request_sha256: null,
+              idempotency_key: null,
+              created_at: now,
+            });
+            sendJson(response, 200, head);
+            return;
+          }
+
+          const head = footageTranscripts.find(
+            (row) => row.id === body.p_transcript_id && row.owner_id === body.p_owner_id,
+          );
+          if (!head) {
+            sendJson(response, 404, { code: "P0002", message: "transcript not found" });
+            return;
+          }
+          const key = String(body.p_idempotency_key);
+          const prior = footageTranscriptRevisions.find(
+            (row) => row.transcript_id === head.id && row.idempotency_key === key,
+          );
+          if (prior) {
+            if (prior.request_sha256 !== body.p_request_sha256) {
+              sendJson(response, 409, { code: "22000", message: "idempotency key reused" });
+              return;
+            }
+            sendJson(response, 200, [
+              {
+                revision_id: prior.id,
+                revision: prior.revision,
+                origin: prior.origin,
+                parent_revision: prior.parent_revision,
+                body: prior.body,
+                content_sha256: prior.content_sha256,
+                created_at: prior.created_at,
+                current_revision: head.current_revision,
+                idempotent: true,
+              },
+            ]);
+            return;
+          }
+          if (head.current_revision !== Number(body.p_base_revision)) {
+            sendJson(response, 409, { code: "40001", message: "transcript revision conflict" });
+            return;
+          }
+          const revision = Number(head.current_revision) + 1;
+          const row = {
+            id: body.p_revision_id,
+            transcript_id: head.id,
+            owner_id: body.p_owner_id,
+            revision,
+            origin: "correction",
+            parent_revision: head.current_revision,
+            body: body.p_body,
+            content_sha256: body.p_content_sha256,
+            request_sha256: body.p_request_sha256,
+            idempotency_key: key,
+            created_at: now,
+          };
+          footageTranscriptRevisions.push(row);
+          head.current_revision = revision;
+          head.current_sha256 = body.p_content_sha256;
+          head.updated_at = now;
+          sendJson(response, 200, [
+            {
+              revision_id: row.id,
+              revision: row.revision,
+              origin: row.origin,
+              parent_revision: row.parent_revision,
+              body: row.body,
+              content_sha256: row.content_sha256,
+              created_at: row.created_at,
+              current_revision: revision,
+              idempotent: false,
+            },
+          ]);
+          return;
+        }
+
+        if (rpc === "apply_edit_plan") {
+          if (
+            request.headers.apikey !== SERVICE_ROLE_KEY ||
+            request.headers.authorization !== `Bearer ${SERVICE_ROLE_KEY}`
+          ) {
+            sendJson(response, 401, { message: "unauthorized" });
+            return;
+          }
+          const body = (await readJson(request)) as Record<string, unknown>;
+          const plan = editPlans.find(
+            (row) =>
+              row.id === body.p_plan_id &&
+              row.owner_id === body.p_owner_id &&
+              row.project_id === body.p_project_id,
+          );
+          if (!plan) {
+            sendJson(response, 404, { code: "P0002", message: "edit plan not found" });
+            return;
+          }
+          if (plan.status !== "proposed") {
+            sendJson(response, 409, { code: "55000", message: "edit plan is no longer proposed" });
+            return;
+          }
+          if (Date.parse(String(plan.expires_at)) <= Date.now()) {
+            sendJson(response, 409, { code: "55000", message: "edit plan expired" });
+            return;
+          }
+          if (
+            Number(plan.base_version) !== Number(body.p_expected_version) ||
+            plan.base_fingerprint !== body.p_expected_fingerprint
+          ) {
+            sendJson(response, 409, { code: "40001", message: "edit plan base changed" });
+            return;
+          }
+          const project = projects.find(
+            (row) => row.id === body.p_project_id && row.owner_id === body.p_owner_id,
+          );
+          if (!project || project.version !== Number(body.p_expected_version)) {
+            sendJson(response, 409, { code: "40001", message: "project changed" });
+            return;
+          }
+          const document = body.p_document;
+          if (!document || typeof document !== "object" || Array.isArray(document)) {
+            sendJson(response, 422, { code: "22023", message: "document must be an object" });
+            return;
+          }
+          const nextVersion = Number(project.version) + 1;
+          const now = new Date().toISOString();
+          project.document = document;
+          project.schema_version = Number((document as Record<string, unknown>).schemaVersion) || 2;
+          project.version = nextVersion;
+          project.updated_at = now;
+          revisions.push({
+            id: randomUUID(),
+            project_id: String(project.id),
+            owner_id: String(project.owner_id),
+            revision: nextVersion,
+            schema_version: project.schema_version,
+            title: String(project.title),
+            document,
+            created_at: now,
+          });
+          plan.status = "applied";
+          plan.applied_at = now;
+          plan.applied_version = nextVersion;
+          sendJson(response, 200, nextVersion);
+          return;
+        }
+      }
+
       if (url.pathname.startsWith("/rest/v1/")) {
         const table = url.pathname.slice("/rest/v1/".length);
         const data = childTables[table];
@@ -1207,6 +1576,8 @@ export async function startFakeSupabase(
             failTableWrite &&
             failTableWrite.table === table &&
             failTableWrite.method === request.method &&
+            (failTableWrite.kind === undefined ||
+              url.searchParams.get("kind") === `eq.${failTableWrite.kind}`) &&
             failTableWrite.remaining > 0
           ) {
             failTableWrite.remaining -= 1;
@@ -1298,6 +1669,19 @@ export async function startFakeSupabase(
                 data.some((row) => row.owner_id === body.owner_id && row.status === "pending")
               ) {
                 sendJson(response, 409, { code: "23505", message: "duplicate pending generation" });
+                return;
+              }
+
+              // Mirrors footage_sources' primary key and unique (project_id, sha256).
+              if (
+                table === "footage_sources" &&
+                data.some(
+                  (row) =>
+                    row.id === body.id ||
+                    (row.project_id === body.project_id && row.sha256 === body.sha256),
+                )
+              ) {
+                sendJson(response, 409, { code: "23505", message: "duplicate footage source" });
                 return;
               }
 
@@ -1393,6 +1777,19 @@ export async function startFakeSupabase(
                 }
               }
 
+              if (
+                table === "studio_records" &&
+                data.some(
+                  (row) =>
+                    row.owner_id === body.owner_id &&
+                    row.kind === body.kind &&
+                    row.record_key === body.record_key,
+                )
+              ) {
+                sendJson(response, 409, { code: "23505", message: "duplicate studio record key" });
+                return;
+              }
+
               // The durable stock cache is keyed by cache_key and relies on
               // `Prefer: resolution=ignore-duplicates` for its atomic claim.
               if (table === "stock_search_cache") {
@@ -1442,6 +1839,9 @@ export async function startFakeSupabase(
                   row.ready_at = null;
                   row.deleted_at = null;
                   row.upload_expires_at = body.upload_expires_at ?? null;
+                  row.updated_at = now;
+                  break;
+                case "studio_records":
                   row.updated_at = now;
                   break;
               }
@@ -1620,12 +2020,26 @@ export async function startFakeSupabase(
     videoUsage,
     lipsyncUsage,
     r2Usage,
+    footageSources,
+    footageTranscripts,
+    footageTranscriptRevisions,
+    footageTranscriptionUsage,
+    footageClipProposals,
+    editPlans,
+    accountCredits,
+    studioRecords,
+    billingSubscriptions,
+    billingCheckouts,
+    billingEvents,
     providerRates,
     products,
     campaigns,
     productAdConcepts,
     jobLeases,
     jobLeaseClaims,
+    failNextTableWrite: (failure) => {
+      failTableWrite = { ...failure, remaining: failure.count ?? 1 };
+    },
     close: () =>
       new Promise<void>((resolve, reject) => {
         server.closeAllConnections();

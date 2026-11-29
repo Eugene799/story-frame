@@ -1,4 +1,53 @@
 import type { AiErrorResponse, AiStatusResponse, AiTestSuccess } from "../shared/ai-contract";
+import type { FootageSource } from "../shared/footage-contract";
+import type {
+  FootageTranscript,
+  FootageTranscriptResponse,
+  TranscriptCorrectionInput,
+  TranscribeFootageResponse,
+} from "../shared/transcript-contract";
+import type {
+  ClipProposalGenerationRequest,
+  ClipProposalListResponse,
+  ClipProposalResponse,
+} from "../shared/clip-proposal-contract";
+import type {
+  ClipExportBatchInput,
+  ClipExportBatchResponse,
+  ClipExportCreateInput,
+  ClipExportDetailResponse,
+  ClipExportListResponse,
+  ClipExportPlaybackResponse,
+  ClipExportResponse,
+} from "../shared/clip-export-contract";
+import type { ProjectCreditResponse, ProjectCreditSummary } from "../shared/credit-contract";
+import type {
+  BillingCancelResponse,
+  BillingCheckoutRequest,
+  BillingCheckoutResponse,
+  BillingStateResponse,
+} from "../shared/billing-contract";
+import type {
+  BackupBundle,
+  BrandRecipe,
+  DiscoveryFormat,
+  DiscoveryIdea,
+  DiscoveryPreferences,
+  DiscoveryStateResponse,
+  FormatPlan,
+  IdeaFeedbackInput,
+  LanguageVariant,
+  Publication,
+  PublishingAccount,
+  StudioTemplate,
+} from "../shared/studio-contract";
+import type {
+  EditPlan,
+  EditPlanApplyRequest,
+  EditPlanApplyResponse,
+  EditPlanRequest,
+  EditPlanResponse,
+} from "../shared/edit-plan-contract";
 import type { LipsyncExportInput, LipsyncExportRecord, LipsyncUsageSummary } from "../shared/lipsync-contract";
 import type {
   MediaPlayback,
@@ -169,6 +218,252 @@ async function authorizedJson<T>(
   return (await requestJson<T>(path, init)).body;
 }
 
+export async function getDiscovery(
+  accessToken: string,
+  format: DiscoveryFormat = "short",
+): Promise<DiscoveryStateResponse> {
+  return authorizedJson<DiscoveryStateResponse>(`/api/studio/discover?format=${format}`, accessToken);
+}
+
+export async function putDiscoveryPreferences(
+  accessToken: string,
+  preferences: DiscoveryPreferences,
+): Promise<DiscoveryPreferences> {
+  return (
+    await authorizedJson<{ ok: true; preferences: DiscoveryPreferences }>("/api/studio/preferences", accessToken, {
+      method: "PUT",
+      body: preferences,
+    })
+  ).preferences;
+}
+
+export async function getSavedIdeas(accessToken: string): Promise<DiscoveryIdea[]> {
+  return (await authorizedJson<{ ok: true; ideas: DiscoveryIdea[] }>("/api/studio/ideas", accessToken)).ideas;
+}
+
+export async function refreshDiscovery(
+  accessToken: string,
+  format: DiscoveryFormat,
+): Promise<DiscoveryStateResponse> {
+  return authorizedJson<DiscoveryStateResponse>(`/api/studio/discover/refresh?format=${format}`, accessToken, {
+    method: "POST",
+  });
+}
+
+export async function feedbackDiscoveryIdea(
+  accessToken: string,
+  ideaId: string,
+  input: IdeaFeedbackInput,
+): Promise<DiscoveryIdea> {
+  return (
+    await authorizedJson<{ ok: true; idea: DiscoveryIdea }>(
+      `/api/studio/ideas/${ideaId}/feedback`,
+      accessToken,
+      { method: "POST", body: input },
+    )
+  ).idea;
+}
+
+export async function replaceDiscoveryIdea(accessToken: string, ideaId: string): Promise<DiscoveryIdea> {
+  return (
+    await authorizedJson<{ ok: true; idea: DiscoveryIdea }>(
+      `/api/studio/ideas/${ideaId}/replace`,
+      accessToken,
+      { method: "POST" },
+    )
+  ).idea;
+}
+
+export async function createProjectFromDiscoveryIdea(
+  accessToken: string,
+  ideaId: string,
+): Promise<{ project: ProjectRecord; idea: DiscoveryIdea }> {
+  return authorizedJson<{ ok: true; project: ProjectRecord; idea: DiscoveryIdea }>(
+    `/api/studio/ideas/${ideaId}/project`,
+    accessToken,
+    { method: "POST" },
+  );
+}
+
+export async function exportProjectBackup(accessToken: string, projectId: string): Promise<BackupBundle> {
+  return (
+    await authorizedJson<{ ok: true; bundle: BackupBundle }>(
+      `/api/studio/projects/${projectId}/backup`,
+      accessToken,
+    )
+  ).bundle;
+}
+
+export async function importProjectBackup(accessToken: string, bundle: BackupBundle): Promise<ProjectRecord> {
+  return (
+    await authorizedJson<{ ok: true; project: ProjectRecord }>("/api/studio/backups/import", accessToken, {
+      method: "POST",
+      body: bundle,
+    })
+  ).project;
+}
+
+export async function listBrandRecipes(accessToken: string): Promise<BrandRecipe[]> {
+  return (await authorizedJson<{ ok: true; brands: BrandRecipe[] }>("/api/studio/brands", accessToken)).brands;
+}
+
+export async function createBrandRecipe(
+  accessToken: string,
+  input: { name: string; colors?: Record<string, string>; fonts?: Record<string, string> },
+): Promise<BrandRecipe> {
+  return (
+    await authorizedJson<{ ok: true; brand: BrandRecipe }>("/api/studio/brands", accessToken, {
+      method: "POST",
+      body: input,
+    })
+  ).brand;
+}
+
+export async function planProjectFormat(
+  accessToken: string,
+  projectId: string,
+  format: "vertical" | "square" | "horizontal",
+): Promise<FormatPlan> {
+  return (
+    await authorizedJson<{ ok: true; format: FormatPlan }>(
+      `/api/studio/projects/${projectId}/formats`,
+      accessToken,
+      { method: "POST", body: { format } },
+    )
+  ).format;
+}
+
+export async function createLanguageVariant(
+  accessToken: string,
+  projectId: string,
+  language: string,
+): Promise<LanguageVariant> {
+  return (
+    await authorizedJson<{ ok: true; variant: LanguageVariant }>(
+      `/api/studio/projects/${projectId}/languages`,
+      accessToken,
+      { method: "POST", body: { language } },
+    )
+  ).variant;
+}
+
+export async function listPublishingAccounts(accessToken: string): Promise<PublishingAccount[]> {
+  return (
+    await authorizedJson<{ ok: true; accounts: PublishingAccount[] }>(
+      "/api/studio/publishing/accounts",
+      accessToken,
+    )
+  ).accounts;
+}
+
+export async function connectFakePublishingAccount(
+  accessToken: string,
+  displayName: string,
+): Promise<PublishingAccount> {
+  return (
+    await authorizedJson<{ ok: true; account: PublishingAccount }>(
+      "/api/studio/publishing/accounts",
+      accessToken,
+      { method: "POST", body: { displayName } },
+    )
+  ).account;
+}
+
+export async function draftPublication(
+  accessToken: string,
+  input: {
+    projectId: string;
+    accountId: string;
+    title: string;
+    description: string;
+    visibility: "private" | "unlisted" | "public";
+    scheduledAt: string;
+    timezone: string;
+  },
+): Promise<Publication> {
+  return (
+    await authorizedJson<{ ok: true; publication: Publication }>("/api/studio/publications", accessToken, {
+      method: "POST",
+      body: input,
+    })
+  ).publication;
+}
+
+export async function confirmPublication(
+  accessToken: string,
+  publicationId: string,
+  expectedFingerprint: string,
+): Promise<Publication> {
+  return (
+    await authorizedJson<{ ok: true; publication: Publication }>(
+      `/api/studio/publications/${publicationId}/confirm`,
+      accessToken,
+      { method: "POST", body: { confirmed: true, expectedFingerprint } },
+    )
+  ).publication;
+}
+
+export async function listStudioTemplates(accessToken: string): Promise<StudioTemplate[]> {
+  return (
+    await authorizedJson<{ ok: true; templates: StudioTemplate[] }>("/api/studio/templates", accessToken)
+  ).templates;
+}
+
+export async function createStudioTemplate(
+  accessToken: string,
+  projectId: string,
+  name: string,
+): Promise<StudioTemplate> {
+  return (
+    await authorizedJson<{ ok: true; template: StudioTemplate }>("/api/studio/templates", accessToken, {
+      method: "POST",
+      body: { projectId, name },
+    })
+  ).template;
+}
+
+export async function applyStudioTemplate(accessToken: string, templateId: string): Promise<ProjectRecord> {
+  return (
+    await authorizedJson<{ ok: true; project: ProjectRecord }>(
+      `/api/studio/templates/${templateId}/apply`,
+      accessToken,
+      { method: "POST" },
+    )
+  ).project;
+}
+
+export async function getBillingState(accessToken: string): Promise<BillingStateResponse> {
+  return authorizedJson<BillingStateResponse>("/api/billing/subscription", accessToken);
+}
+
+export async function createBillingCheckout(
+  accessToken: string,
+  request: BillingCheckoutRequest,
+): Promise<BillingCheckoutResponse> {
+  return authorizedJson<BillingCheckoutResponse>("/api/billing/checkout", accessToken, {
+    method: "POST",
+    headers: { "Idempotency-Key": `checkout-${crypto.randomUUID()}` },
+    body: request,
+  });
+}
+
+export async function completeFakeBillingCheckout(
+  accessToken: string,
+  checkoutId: string,
+): Promise<BillingStateResponse> {
+  return authorizedJson<BillingStateResponse>(
+    `/api/billing/fake-checkout/${checkoutId}/complete`,
+    accessToken,
+    { method: "POST" },
+  );
+}
+
+export async function cancelBillingSubscription(accessToken: string): Promise<BillingCancelResponse> {
+  return authorizedJson<BillingCancelResponse>("/api/billing/subscription/cancel", accessToken, {
+    method: "POST",
+  });
+}
+
 export async function listProjects(accessToken: string): Promise<ProjectSummary[]> {
   return (await authorizedJson<ProjectListResponse>("/api/projects", accessToken)).projects;
 }
@@ -218,6 +513,61 @@ export async function listProjectRevisions(
   ).revisions;
 }
 
+export async function getProjectCredits(
+  accessToken: string,
+  projectId: string,
+): Promise<ProjectCreditSummary> {
+  return (
+    await authorizedJson<ProjectCreditResponse>(`/api/projects/${projectId}/credits`, accessToken)
+  ).credits;
+}
+
+export async function proposeEditPlan(
+  accessToken: string,
+  projectId: string,
+  request: EditPlanRequest,
+): Promise<EditPlan> {
+  return (
+    await authorizedJson<EditPlanResponse>(`/api/projects/${projectId}/edit-plans`, accessToken, {
+      method: "POST",
+      body: request,
+    })
+  ).plan;
+}
+
+export async function getEditPlan(
+  accessToken: string,
+  projectId: string,
+  planId: string,
+): Promise<EditPlan> {
+  return (
+    await authorizedJson<EditPlanResponse>(`/api/projects/${projectId}/edit-plans/${planId}`, accessToken)
+  ).plan;
+}
+
+export async function applyEditPlan(
+  accessToken: string,
+  projectId: string,
+  planId: string,
+  request: EditPlanApplyRequest,
+): Promise<EditPlanApplyResponse> {
+  return authorizedJson<EditPlanApplyResponse>(
+    `/api/projects/${projectId}/edit-plans/${planId}/apply`,
+    accessToken,
+    { method: "POST", body: request },
+  );
+}
+
+export async function discardEditPlan(
+  accessToken: string,
+  projectId: string,
+  planId: string,
+): Promise<void> {
+  await authorizedJson<{ ok: true }>(`/api/projects/${projectId}/edit-plans/${planId}`, accessToken, {
+    method: "DELETE",
+  });
+}
+
 export async function restoreProjectRevision(
   accessToken: string,
   projectId: string,
@@ -235,6 +585,175 @@ export async function restoreProjectRevision(
 export async function listProjectMedia(accessToken: string, projectId: string): Promise<MediaRecord[]> {
   return (await authorizedJson<{ ok: true; media: MediaRecord[] }>(`/api/projects/${projectId}/media`, accessToken))
     .media;
+}
+
+/** Measured, immutable footage sources for the project's review player. */
+export async function listProjectFootage(
+  accessToken: string,
+  projectId: string,
+): Promise<FootageSource[]> {
+  return (
+    await authorizedJson<{ ok: true; footage: FootageSource[] }>(
+      `/api/projects/${projectId}/footage`,
+      accessToken,
+    )
+  ).footage;
+}
+
+/** Null means no transcript has been produced; every other error is surfaced. */
+export async function getFootageTranscript(
+  accessToken: string,
+  projectId: string,
+  footageId: string,
+): Promise<FootageTranscript | null> {
+  try {
+    return (
+      await authorizedJson<FootageTranscriptResponse>(
+        `/api/projects/${projectId}/footage/${footageId}/transcript`,
+        accessToken,
+      )
+    ).transcript;
+  } catch (error) {
+    if (error instanceof AiRequestError && error.code === "TRANSCRIPT_NOT_FOUND") return null;
+    throw error;
+  }
+}
+
+export async function transcribeFootage(
+  accessToken: string,
+  projectId: string,
+  footageId: string,
+  idempotencyKey: string,
+): Promise<TranscribeFootageResponse> {
+  return authorizedJson<TranscribeFootageResponse>(
+    `/api/projects/${projectId}/footage/${footageId}/transcribe`,
+    accessToken,
+    {
+      method: "POST",
+      body: {},
+      headers: { "Idempotency-Key": idempotencyKey },
+    },
+  );
+}
+
+export async function correctFootageTranscript(
+  accessToken: string,
+  projectId: string,
+  footageId: string,
+  correction: TranscriptCorrectionInput,
+  idempotencyKey: string,
+): Promise<FootageTranscript> {
+  return (
+    await authorizedJson<FootageTranscriptResponse>(
+      `/api/projects/${projectId}/footage/${footageId}/corrections`,
+      accessToken,
+      {
+        method: "POST",
+        body: correction,
+        headers: { "Idempotency-Key": idempotencyKey },
+      },
+    )
+  ).transcript;
+}
+
+export async function listFootageClipProposals(
+  accessToken: string,
+  projectId: string,
+  footageId: string,
+): Promise<ClipProposalListResponse> {
+  return authorizedJson<ClipProposalListResponse>(
+    `/api/projects/${projectId}/footage/${footageId}/clip-proposals`,
+    accessToken,
+  );
+}
+
+export async function proposeFootageClips(
+  accessToken: string,
+  projectId: string,
+  footageId: string,
+  request: ClipProposalGenerationRequest,
+  idempotencyKey: string,
+): Promise<ClipProposalResponse> {
+  return authorizedJson<ClipProposalResponse>(
+    `/api/projects/${projectId}/footage/${footageId}/clip-proposals`,
+    accessToken,
+    {
+      method: "POST",
+      body: request,
+      headers: { "Idempotency-Key": idempotencyKey },
+    },
+  );
+}
+
+export async function listFootageClipExports(
+  accessToken: string,
+  projectId: string,
+  footageId: string,
+): Promise<ClipExportListResponse> {
+  return authorizedJson<ClipExportListResponse>(
+    `/api/projects/${projectId}/footage/${footageId}/clip-exports`,
+    accessToken,
+  );
+}
+
+export async function exportFootageClip(
+  accessToken: string,
+  projectId: string,
+  footageId: string,
+  input: ClipExportCreateInput,
+  idempotencyKey: string,
+): Promise<ClipExportResponse> {
+  return authorizedJson<ClipExportResponse>(
+    `/api/projects/${projectId}/footage/${footageId}/clip-exports`,
+    accessToken,
+    {
+      method: "POST",
+      body: input,
+      headers: { "Idempotency-Key": idempotencyKey },
+    },
+  );
+}
+
+export async function exportFootageClipBatch(
+  accessToken: string,
+  projectId: string,
+  footageId: string,
+  input: ClipExportBatchInput,
+  idempotencyKey: string,
+): Promise<ClipExportBatchResponse> {
+  return authorizedJson<ClipExportBatchResponse>(
+    `/api/projects/${projectId}/footage/${footageId}/clip-exports/batch`,
+    accessToken,
+    {
+      method: "POST",
+      body: input,
+      headers: { "Idempotency-Key": idempotencyKey },
+    },
+  );
+}
+
+export async function getFootageClipExport(
+  accessToken: string,
+  projectId: string,
+  footageId: string,
+  exportId: string,
+): Promise<ClipExportDetailResponse> {
+  return authorizedJson<ClipExportDetailResponse>(
+    `/api/projects/${projectId}/footage/${footageId}/clip-exports/${exportId}`,
+    accessToken,
+  );
+}
+
+export async function getFootageClipExportPlayback(
+  accessToken: string,
+  projectId: string,
+  footageId: string,
+  exportId: string,
+): Promise<ClipExportPlaybackResponse> {
+  return authorizedJson<ClipExportPlaybackResponse>(
+    `/api/projects/${projectId}/footage/${footageId}/clip-exports/${exportId}/playback`,
+    accessToken,
+  );
 }
 
 /** Every ready image this account owns, across its projects, newest first. */

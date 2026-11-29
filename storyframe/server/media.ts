@@ -330,7 +330,12 @@ export interface MediaStore {
     ownerId: string,
     projectId: string,
     mediaId: string,
-    update: { contentType: string; byteSize: number },
+    update: {
+      contentType: string;
+      byteSize: number;
+      /** Set once at finalization when the bytes moved to a fixed key. */
+      objectKey?: string;
+    },
   ): Promise<MediaRecord | null>;
   markDeleted(ownerId: string, projectId: string, mediaId: string): Promise<boolean>;
   removeRow(id: string): Promise<void>;
@@ -866,6 +871,7 @@ export function createSupabaseMediaStore(options: SupabaseMediaStoreOptions): Me
               status: "ready",
               content_type: update.contentType,
               byte_size: update.byteSize,
+              ...(update.objectKey === undefined ? {} : { object_key: update.objectKey }),
               ready_at: new Date().toISOString(),
               updated_at: new Date().toISOString(),
             }),

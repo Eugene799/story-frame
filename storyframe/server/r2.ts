@@ -33,6 +33,18 @@ export interface R2ObjectInfo {
   byteSize: number;
 }
 
+export interface R2RangeRead {
+  bytes: Buffer;
+  /** The provider's `Content-Range`, when it sent one. */
+  contentRange: string | null;
+}
+
+export interface R2ObjectStream {
+  /** Null when the provider did not report a length. */
+  byteSize: number | null;
+  body: ReadableStream<Uint8Array>;
+}
+
 export interface R2ListedObject {
   key: string;
   byteSize: number;
@@ -60,6 +72,20 @@ export interface R2Client {
   head(key: string): Promise<R2ObjectInfo | null>;
   /** Reads the first bytes of an object. Null when the object does not exist. */
   readRange(key: string, byteCount: number): Promise<Buffer | null>;
+  /**
+   * Reads an arbitrary byte range and requires a 206 partial response, so a
+   * provider that ignored the range cannot be mistaken for a seek.
+   */
+  readRangeAt(
+    key: string,
+    offset: number,
+    byteCount: number,
+    timeoutMs?: number,
+  ): Promise<R2RangeRead | null>;
+  /** Streams a whole object for hashing without buffering it in memory. */
+  stream(key: string, timeoutMs?: number): Promise<R2ObjectStream | null>;
+  /** Server-side copy to a key no presigned PUT addresses. */
+  copy(sourceKey: string, destinationKey: string): Promise<void>;
   /** Reads a whole bounded object (narration duration inspection). */
   get(key: string): Promise<Buffer | null>;
   delete(key: string): Promise<boolean>;
@@ -142,10 +168,11 @@ export function createR2Client(config: R2Config, options: { fetchImpl?: typeof f
   }
 
   async function signedFetch(
-    method: "HEAD" | "GET" | "DELETE",
+    method: "HEAD" | "GET" | "DELETE" | "PUT",
     uri: string,
     canonicalQuery: string,
     extraHeaders: Record<string, string> = {},
+    timeoutMs = 10_000,
   ): Promise<Response> {
     const { amzDate, dateStamp } = amzDateParts(now());
     const scope = `${dateStamp}/${REGION}/${SERVICE}/aws4_request`;
@@ -171,15 +198,20 @@ export function createR2Client(config: R2Config, options: { fetchImpl?: typeof f
           ...headers,
           Authorization: `${ALGORITHM} Credential=${config.accessKeyId}/${scope}, SignedHeaders=${signedHeaders}, Signature=${signature}`,
         },
-        signal: AbortSignal.timeout(10_000),
+        signal: AbortSignal.timeout(timeoutMs),
       });
     } catch {
       throw new R2Error("R2_UNAVAILABLE", "The media bucket is unreachable.");
     }
   }
 
-  function signedRequest(method: "HEAD" | "GET" | "DELETE", key: string, extraHeaders: Record<string, string> = {}) {
-    return signedFetch(method, canonicalUri(config.bucket, key), "", extraHeaders);
+  function signedRequest(
+    method: "HEAD" | "GET" | "DELETE" | "PUT",
+    key: string,
+    extraHeaders: Record<string, string> = {},
+    timeoutMs = 10_000,
+  ) {
+    return signedFetch(method, canonicalUri(config.bucket, key), "", extraHeaders, timeoutMs);
   }
 
   return {
@@ -213,6 +245,61 @@ export function createR2Client(config: R2Config, options: { fetchImpl?: typeof f
       }
       const bytes = Buffer.from(await response.arrayBuffer());
       return bytes.subarray(0, byteCount);
+    },
+
+    async readRangeAt(key, offset, byteCount, timeoutMs = 30_000) {
+      if (!Number.isInteger(offset) || offset < 0 || !Number.isInteger(byteCount) || byteCount <= 0) {
+        throw new R2Error("R2_RANGE_INVALID", "The media bucket range is invalid.");
+      }
+      const response = await signedRequest(
+        "GET",
+        key,
+        { range: `bytes=${offset}-${offset + byteCount - 1}` },
+        timeoutMs,
+      );
+      if (response.status === 404) return null;
+      if (response.status !== 206) {
+        throw new R2Error(
+          "R2_RANGE_UNSUPPORTED",
+          `The media bucket did not honour a byte-range read (HTTP ${response.status}).`,
+        );
+      }
+      const bytes = Buffer.from(await response.arrayBuffer());
+      if (bytes.length !== byteCount) {
+        throw new R2Error("R2_RANGE_INVALID", "The media bucket returned a shorter range than requested.");
+      }
+      return { bytes, contentRange: response.headers.get("content-range") };
+    },
+
+    async stream(key, timeoutMs = 120_000) {
+      const response = await signedRequest("GET", key, {}, timeoutMs);
+      if (response.status === 404) return null;
+      if (!response.ok || response.body === null) {
+        throw new R2Error("R2_UNAVAILABLE", `The media bucket rejected the object read (HTTP ${response.status}).`);
+      }
+      const rawLength = response.headers.get("content-length");
+      const byteSize = rawLength === null ? null : Number(rawLength);
+      return {
+        byteSize: byteSize !== null && Number.isFinite(byteSize) && byteSize >= 0 ? byteSize : null,
+        body: response.body,
+      };
+    },
+
+    async copy(sourceKey, destinationKey) {
+      const source = `/${encodeRfc3986(config.bucket)}/${sourceKey
+        .split("/")
+        .map(encodeRfc3986)
+        .join("/")}`;
+      const response = await signedFetch(
+        "PUT",
+        canonicalUri(config.bucket, destinationKey),
+        "",
+        { "x-amz-copy-source": source },
+        30_000,
+      );
+      if (!response.ok) {
+        throw new R2Error("R2_UNAVAILABLE", `The media bucket rejected the object copy (HTTP ${response.status}).`);
+      }
     },
 
     async get(key) {

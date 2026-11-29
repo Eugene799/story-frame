@@ -1,0 +1,1513 @@
+import { createHash, createHmac, randomBytes, randomUUID } from "node:crypto";
+import { ApiError } from "./api-error";
+import { defaultBriefFor, emptyDocument } from "../shared/project-defaults";
+import type {
+  AnalyticsObservation,
+  ApiKeyCreated,
+  ApiKeyView,
+  BackupBundle,
+  BrandRecipe,
+  DiscoveryEvidence,
+  DiscoveryFormat,
+  DiscoveryIdea,
+  DiscoveryPreferences,
+  DiscoveryStateResponse,
+  FormatPlan,
+  LanguageVariant,
+  ProjectApproval,
+  ProjectComment,
+  PublicJob,
+  Publication,
+  PublishingAccount,
+  StudioTemplate,
+  TeamMember,
+  TeamRole,
+} from "../shared/studio-contract";
+import type { ProjectDocumentV2, ProjectRecord, ProjectType } from "../shared/project-contract";
+import type { StudioKind, StudioRow, StudioStore } from "./studio-store";
+import type { ProjectAccessContext, ProjectAccessResolver } from "./project-access";
+import type { IdeaDraft, StudioProviders } from "./fake-studio";
+
+const SUPPORTED_LANGUAGES = ["es", "fr", "de", "pt", "ja"] as const;
+const TEAM_ROLES: TeamRole[] = ["admin", "editor", "reviewer"];
+const FORMAT_SPECS = {
+  vertical: { aspectRatio: "9:16", width: 1080, height: 1920, textMaxChars: 40 },
+  square: { aspectRatio: "1:1", width: 1080, height: 1080, textMaxChars: 60 },
+  horizontal: { aspectRatio: "16:9", width: 1920, height: 1080, textMaxChars: 90 },
+} as const;
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function text(value: unknown, field: string, max = 500): string {
+  if (typeof value !== "string" || value.trim().length === 0 || value.length > max) {
+    throw new ApiError(400, "INVALID_STUDIO_INPUT", `${field} must be a non-empty string of at most ${max} characters.`);
+  }
+  return value.trim();
+}
+
+function optionalText(value: unknown, field: string, max = 500): string {
+  if (value === undefined || value === null) return "";
+  if (typeof value !== "string" || value.length > max) {
+    throw new ApiError(400, "INVALID_STUDIO_INPUT", `${field} must be a string of at most ${max} characters.`);
+  }
+  return value.trim();
+}
+
+function integer(value: unknown, field: string, min: number, max: number): number {
+  if (typeof value !== "number" || !Number.isInteger(value) || value < min || value > max) {
+    throw new ApiError(400, "INVALID_STUDIO_INPUT", `${field} must be an integer between ${min} and ${max}.`);
+  }
+  return value;
+}
+
+function oneOf<T extends string>(value: unknown, field: string, allowed: readonly T[]): T {
+  if (typeof value !== "string" || !allowed.includes(value as T)) {
+    throw new ApiError(400, "INVALID_STUDIO_INPUT", `${field} must be one of ${allowed.join(", ")}.`);
+  }
+  return value as T;
+}
+
+function stringList(value: unknown, field: string, maxItems: number, maxLength = 80): string[] {
+  if (value === undefined) return [];
+  if (!Array.isArray(value) || value.length > maxItems) {
+    throw new ApiError(400, "INVALID_STUDIO_INPUT", `${field} must be an array of at most ${maxItems} values.`);
+  }
+  return value.map((item, index) => text(item, `${field}[${index}]`, maxLength));
+}
+
+function fingerprint(value: unknown): string {
+  return createHash("sha256").update(canonical(value)).digest("hex");
+}
+
+function canonical(value: unknown): string {
+  if (Array.isArray(value)) return `[${value.map(canonical).join(",")}]`;
+  if (isRecord(value)) {
+    return `{${Object.keys(value)
+      .sort()
+      .map((key) => `${JSON.stringify(key)}:${canonical(value[key])}`)
+      .join(",")}}`;
+  }
+  return JSON.stringify(value);
+}
+
+function defaultPreferences(): DiscoveryPreferences {
+  return {
+    niche: "",
+    subniches: [],
+    audience: "",
+    region: "US",
+    language: "en",
+    platforms: ["youtube"],
+    contentGoal: "educate",
+    tone: "clear",
+    shortFormDurationSeconds: 45,
+    longFormDurationSeconds: 600,
+    avoidTopics: [],
+  };
+}
+
+function preferencesFrom(value: unknown): DiscoveryPreferences {
+  if (!isRecord(value)) {
+    throw new ApiError(400, "INVALID_DISCOVERY_PREFERENCES", "Preferences must be a JSON object.");
+  }
+  return {
+    niche: text(value.niche, "niche", 80),
+    subniches: stringList(value.subniches, "subniches", 5, 60),
+    audience: optionalText(value.audience, "audience", 160),
+    region: text(value.region, "region", 32),
+    language: text(value.language, "language", 16),
+    platforms: stringList(value.platforms, "platforms", 5, 40),
+    contentGoal: text(value.contentGoal, "contentGoal", 80),
+    tone: text(value.tone, "tone", 80),
+    shortFormDurationSeconds: integer(value.shortFormDurationSeconds, "shortFormDurationSeconds", 15, 180),
+    longFormDurationSeconds: integer(value.longFormDurationSeconds, "longFormDurationSeconds", 120, 3600),
+    avoidTopics: stringList(value.avoidTopics, "avoidTopics", 20, 100),
+  };
+}
+
+function ideaFrom(row: StudioRow): DiscoveryIdea {
+  const data = row.data;
+  const format = data.format === "long" ? "long" : "short";
+  const state =
+    data.state === "saved" || data.state === "dismissed" || data.state === "used" ? data.state : "new";
+  return {
+    id: row.id,
+    format,
+    title: text(data.title, "idea.title", 240),
+    hook: text(data.hook, "idea.hook", 500),
+    angle: text(data.angle, "idea.angle", 1000),
+    audienceFit: optionalText(data.audienceFit, "idea.audienceFit", 500),
+    durationSeconds: integer(data.durationSeconds, "idea.durationSeconds", 15, 3600),
+    contentGoal: optionalText(data.contentGoal, "idea.contentGoal", 120),
+    prompt: text(data.prompt, "idea.prompt", 4000),
+    outline: stringList(data.outline, "idea.outline", 20, 1000),
+    evidenceIds: stringList(data.evidenceIds, "idea.evidenceIds", 20, 200),
+    evidenceClass: data.evidenceClass === "demo" ? "demo" : "none",
+    limitations: stringList(data.limitations, "idea.limitations", 10, 500),
+    state,
+    projectId: typeof data.projectId === "string" ? data.projectId : null,
+    createdAt: row.createdAt,
+    demo: true,
+  };
+}
+
+function evidenceFrom(row: StudioRow): DiscoveryEvidence {
+  const data = row.data;
+  return {
+    id: typeof data.id === "string" ? data.id : row.id,
+    provider: optionalText(data.provider, "evidence.provider", 80),
+    sourceUrl: text(data.sourceUrl, "evidence.sourceUrl", 1000),
+    sourceId: optionalText(data.sourceId, "evidence.sourceId", 200),
+    title: text(data.title, "evidence.title", 500),
+    publishedAt: typeof data.publishedAt === "string" ? data.publishedAt : null,
+    retrievedAt: text(data.retrievedAt, "evidence.retrievedAt", 80),
+    region: optionalText(data.region, "evidence.region", 32),
+    language: optionalText(data.language, "evidence.language", 16),
+    metrics: isRecord(data.metrics) ? (data.metrics as Record<string, number>) : {},
+    metricObservedAt: typeof data.metricObservedAt === "string" ? data.metricObservedAt : null,
+    expiresAt: text(data.expiresAt, "evidence.expiresAt", 80),
+    demo: data.demo === true,
+  };
+}
+
+export interface BackupMediaAdapter {
+  read(
+    ownerId: string,
+    projectId: string,
+    mediaId: string,
+  ): Promise<{
+    kind: "image" | "video" | "audio";
+    contentType: string;
+    byteSize: number;
+    sha256: string;
+    dataBase64: string;
+  } | null>;
+  write(
+    ownerId: string,
+    projectId: string,
+    media: {
+      kind: "image" | "video" | "audio";
+      contentType: string;
+      byteSize: number;
+      sha256: string;
+      dataBase64: string;
+    },
+  ): Promise<string>;
+}
+
+export interface StudioService {
+  preferences(ownerId: string): Promise<DiscoveryPreferences | null>;
+  putPreferences(ownerId: string, input: unknown): Promise<DiscoveryPreferences>;
+  discover(ownerId: string, format: DiscoveryFormat): Promise<DiscoveryStateResponse>;
+  refresh(ownerId: string, format: DiscoveryFormat): Promise<DiscoveryStateResponse>;
+  savedIdeas(ownerId: string): Promise<DiscoveryIdea[]>;
+  feedback(ownerId: string, ideaId: string, input: unknown): Promise<DiscoveryIdea>;
+  replaceIdea(ownerId: string, ideaId: string): Promise<DiscoveryIdea>;
+  createProjectFromIdea(ownerId: string, ideaId: string): Promise<{ project: ProjectRecord; idea: DiscoveryIdea }>;
+  brands(ownerId: string): Promise<BrandRecipe[]>;
+  createBrand(ownerId: string, input: unknown): Promise<BrandRecipe>;
+  deleteBrand(ownerId: string, id: string): Promise<void>;
+  exportBackup(access: ProjectAccessContext, projectId: string): Promise<BackupBundle>;
+  importBackup(ownerId: string, input: unknown): Promise<ProjectRecord>;
+  team(ownerId: string): Promise<TeamMember[]>;
+  invite(ownerId: string, input: unknown): Promise<TeamMember & { inviteToken: string }>;
+  acceptInvitation(
+    userId: string,
+    input: unknown,
+  ): Promise<{ workspaceOwnerId: string; member: TeamMember }>;
+  revokeMember(ownerId: string, id: string): Promise<void>;
+  comments(access: ProjectAccessContext, projectId: string): Promise<ProjectComment[]>;
+  addComment(access: ProjectAccessContext, projectId: string, input: unknown): Promise<ProjectComment>;
+  approve(access: ProjectAccessContext, projectId: string, input: unknown): Promise<ProjectApproval>;
+  formats(access: ProjectAccessContext, projectId: string): Promise<FormatPlan[]>;
+  planFormat(access: ProjectAccessContext, projectId: string, input: unknown): Promise<FormatPlan>;
+  languages(access: ProjectAccessContext, projectId: string): Promise<LanguageVariant[]>;
+  createLanguage(access: ProjectAccessContext, projectId: string, input: unknown): Promise<LanguageVariant>;
+  publishingAccounts(ownerId: string): Promise<PublishingAccount[]>;
+  connectAccount(ownerId: string, input: unknown): Promise<PublishingAccount>;
+  publications(ownerId: string): Promise<Publication[]>;
+  draftPublication(accessForProject: ProjectAccessResolver, input: unknown): Promise<Publication>;
+  confirmPublication(
+    accessForProject: ProjectAccessResolver,
+    actorId: string,
+    id: string,
+    input: unknown,
+  ): Promise<Publication>;
+  analytics(ownerId: string, id: string): Promise<AnalyticsObservation[]>;
+  apiKeys(ownerId: string): Promise<ApiKeyView[]>;
+  createApiKey(ownerId: string, input: unknown): Promise<ApiKeyCreated>;
+  revokeApiKey(ownerId: string, id: string): Promise<void>;
+  verifyApiToken(token: string): Promise<{
+    ownerId: string;
+    scopes: string[];
+    apiKeyId: string;
+    dailyQuota: number;
+  }>;
+  createPublicJob(
+    access: ProjectAccessContext,
+    apiKeyId: string,
+    input: unknown,
+    dailyQuota: number,
+  ): Promise<PublicJob>;
+  getPublicJob(ownerId: string, id: string): Promise<PublicJob>;
+  templates(ownerId: string): Promise<StudioTemplate[]>;
+  createTemplate(accessForProject: ProjectAccessResolver, input: unknown): Promise<StudioTemplate>;
+  applyTemplate(ownerId: string, id: string): Promise<ProjectRecord>;
+}
+
+export function createStudioService(input: {
+  store: StudioStore;
+  projects: {
+    get(ownerId: string, projectId: string): Promise<ProjectRecord>;
+    create(ownerId: string, write: { projectType: ProjectType; title: string; document: ProjectDocumentV2 }): Promise<ProjectRecord>;
+    update(
+      ownerId: string,
+      projectId: string,
+      update: { title: string; document: ProjectDocumentV2; version: number },
+    ): Promise<ProjectRecord>;
+    remove(ownerId: string, projectId: string): Promise<void>;
+  };
+  /** Raw owner-scoped projects for public API keys, which never resolve memberships. */
+  ownerProjects: {
+    get(ownerId: string, projectId: string): Promise<ProjectRecord>;
+  };
+  providers: StudioProviders;
+  backupMedia?: BackupMediaAdapter;
+  now?: () => number;
+}): StudioService {
+  const now = input.now ?? (() => Date.now());
+  const stamp = (): string => new Date(now()).toISOString();
+
+  async function list(ownerId: string, kind: StudioKind): Promise<StudioRow[]> {
+    return input.store.list(ownerId, kind);
+  }
+
+  async function prefsRow(ownerId: string): Promise<StudioRow | null> {
+    return input.store.findByKey(ownerId, "preference", "default");
+  }
+
+  async function currentPreferences(ownerId: string): Promise<DiscoveryPreferences | null> {
+    const row = await prefsRow(ownerId);
+    if (!row) return null;
+    const preferences = row.data.preferences;
+    return isRecord(preferences) ? preferencesFrom(preferences) : null;
+  }
+
+  async function setPreferences(ownerId: string, preferences: DiscoveryPreferences): Promise<DiscoveryPreferences> {
+    const row = await prefsRow(ownerId);
+    if (row) {
+      await input.store.update(ownerId, "preference", row.id, { preferences }, row.version);
+    } else {
+      await input.store.create(ownerId, "preference", "default", { preferences });
+    }
+    // A preference change must not delete saved ideas, but pending batches from
+    // the old niche are marked stale so they cannot be presented as current.
+    const nextFingerprint = fingerprint(preferences);
+    for (const batch of await list(ownerId, "idea_batch")) {
+      if (batch.data.preferencesFingerprint !== nextFingerprint && batch.data.stale !== true) {
+        try {
+          await input.store.update(ownerId, "idea_batch", batch.id, { ...batch.data, stale: true }, batch.version);
+        } catch {
+          // A concurrent refresh already changed the batch; its own fingerprint
+          // remains authoritative.
+        }
+      }
+    }
+    return preferences;
+  }
+
+  async function ideasFor(ownerId: string, batchId: string): Promise<DiscoveryIdea[]> {
+    return (await list(ownerId, "idea"))
+      .filter((row) => row.data.batchId === batchId)
+      .sort((a, b) => String(a.data.index ?? 0).localeCompare(String(b.data.index ?? 0)))
+      .map(ideaFrom);
+  }
+
+  async function evidenceFor(ownerId: string, ids: string[]): Promise<DiscoveryEvidence[]> {
+    const wanted = new Set(ids);
+    return (await list(ownerId, "evidence"))
+      .filter((row) => wanted.has(typeof row.data.id === "string" ? row.data.id : row.id))
+      .map(evidenceFrom);
+  }
+
+  async function storeIdeas(
+    ownerId: string,
+    batch: { id: string; format: DiscoveryFormat; evidenceFingerprint: string; preferencesFingerprint: string },
+    drafts: IdeaDraft[],
+  ): Promise<DiscoveryIdea[]> {
+    const created: DiscoveryIdea[] = [];
+    for (const [index, draft] of drafts.entries()) {
+      const id = randomUUID();
+      const row = await input.store.create(ownerId, "idea", id, {
+        ...draft,
+        id,
+        batchId: batch.id,
+        format: batch.format,
+        index,
+        state: "new",
+        projectId: null,
+        demo: true,
+        createdAt: stamp(),
+      });
+      created.push(ideaFrom(row));
+    }
+    return created;
+  }
+
+  async function generateBatch(ownerId: string, preferences: DiscoveryPreferences, format: DiscoveryFormat): Promise<{
+    ideas: DiscoveryIdea[];
+    evidence: DiscoveryEvidence[];
+  }> {
+    const evidenceDrafts = await input.providers.evidence(preferences, now());
+    const evidence: DiscoveryEvidence[] = [];
+    for (const draft of evidenceDrafts) {
+      const existing = await input.store.findByKey(ownerId, "evidence", draft.id);
+      if (existing) {
+        evidence.push(evidenceFrom(existing));
+        continue;
+      }
+      const row = await input.store.create(ownerId, "evidence", draft.id, { ...draft, id: draft.id });
+      evidence.push(evidenceFrom(row));
+    }
+    const preferencesFingerprint = fingerprint(preferences);
+    const evidenceFingerprint = fingerprint(evidence.map((item) => item.id).sort());
+    const batchId = randomUUID();
+    const drafts = await input.providers.ideas({
+      preferences,
+      evidence,
+      format,
+      count: 6,
+      avoid: preferences.avoidTopics,
+    });
+    await input.store.create(ownerId, "idea_batch", batchId, {
+      id: batchId,
+      format,
+      preferencesFingerprint,
+      evidenceFingerprint,
+      createdAt: stamp(),
+      stale: false,
+    });
+    return { ideas: await storeIdeas(ownerId, { id: batchId, format, evidenceFingerprint, preferencesFingerprint }, drafts), evidence };
+  }
+
+  async function discover(ownerId: string, format: DiscoveryFormat): Promise<DiscoveryStateResponse> {
+    const preferences = await currentPreferences(ownerId);
+    if (!preferences) {
+      return {
+        ok: true,
+        demo: true,
+        preferences: null,
+        format,
+        ideas: [],
+        evidence: [],
+        needsPreferences: true,
+        staleBatch: false,
+      };
+    }
+    const preferencesFingerprint = fingerprint(preferences);
+    const batches = await list(ownerId, "idea_batch");
+    const current = batches.find(
+      (row) =>
+        row.data.format === format &&
+        row.data.stale !== true &&
+        row.data.preferencesFingerprint === preferencesFingerprint,
+    );
+    if (current) {
+      const ideas = await ideasFor(ownerId, current.id);
+      const evidence = await evidenceFor(
+        ownerId,
+        [...new Set(ideas.flatMap((idea) => idea.evidenceIds))],
+      );
+      return {
+        ok: true,
+        demo: true,
+        preferences,
+        format,
+        ideas,
+        evidence,
+        needsPreferences: false,
+        staleBatch: false,
+      };
+    }
+    const generated = await generateBatch(ownerId, preferences, format);
+    return {
+      ok: true,
+      demo: true,
+      preferences,
+      format,
+      ideas: generated.ideas,
+      evidence: generated.evidence,
+      needsPreferences: false,
+      staleBatch: batches.some((row) => row.data.stale === true),
+    };
+  }
+
+  async function refresh(ownerId: string, format: DiscoveryFormat): Promise<DiscoveryStateResponse> {
+    const preferences = await currentPreferences(ownerId);
+    if (!preferences) throw new ApiError(400, "DISCOVERY_PREFERENCES_REQUIRED", "Set preferences before generating ideas.");
+    const generated = await generateBatch(ownerId, preferences, format);
+    return {
+      ok: true,
+      demo: true,
+      preferences,
+      format,
+      ideas: generated.ideas,
+      evidence: generated.evidence,
+      needsPreferences: false,
+      staleBatch: true,
+    };
+  }
+
+  async function ideaRow(ownerId: string, id: string): Promise<StudioRow> {
+    const row = await input.store.get(ownerId, "idea", id);
+    if (!row) throw new ApiError(404, "IDEA_NOT_FOUND", "No discovery idea with that id belongs to this account.");
+    return row;
+  }
+
+  async function updateIdea(row: StudioRow, data: Record<string, unknown>): Promise<DiscoveryIdea> {
+    return ideaFrom(await input.store.update(row.ownerId, "idea", row.id, data, row.version));
+  }
+
+  async function feedback(ownerId: string, id: string, body: unknown): Promise<DiscoveryIdea> {
+    const row = await ideaRow(ownerId, id);
+    if (!isRecord(body)) throw new ApiError(400, "INVALID_IDEA_FEEDBACK", "Feedback must be a JSON object.");
+    const action = oneOf(body.action, "action", [
+      "save",
+      "more_like_this",
+      "not_relevant",
+      "already_covered",
+      "too_similar",
+      "avoid_topic",
+    ] as const);
+    const data: Record<string, unknown> = { ...row.data, lastFeedback: action, updatedAt: stamp() };
+    if (action === "save") {
+      data.state = "saved";
+    } else if (action === "more_like_this") {
+      data.moreLike = Number(row.data.moreLike ?? 0) + 1;
+    } else {
+      data.state = "dismissed";
+    }
+    if (action === "avoid_topic") {
+      const preferences = await currentPreferences(ownerId);
+      if (preferences) {
+        const topic = String(row.data.title ?? "").slice(0, 100);
+        await setPreferences(ownerId, {
+          ...preferences,
+          avoidTopics: [...new Set([...preferences.avoidTopics, topic])].slice(0, 20),
+        });
+      }
+    }
+    return updateIdea(row, data);
+  }
+
+  async function replaceIdea(ownerId: string, id: string): Promise<DiscoveryIdea> {
+    const row = await ideaRow(ownerId, id);
+    const preferences = await currentPreferences(ownerId);
+    if (!preferences) throw new ApiError(400, "DISCOVERY_PREFERENCES_REQUIRED", "Set preferences before replacing ideas.");
+    const format: DiscoveryFormat = row.data.format === "long" ? "long" : "short";
+    const evidence = await evidenceFor(ownerId, stringList(row.data.evidenceIds, "evidenceIds", 20, 200));
+    const drafts = await input.providers.ideas({
+      preferences,
+      evidence,
+      format,
+      count: 6,
+      avoid: [...preferences.avoidTopics, String(row.data.title ?? "")],
+    });
+    const fresh = drafts.find((draft) => draft.title !== row.data.title) ?? drafts[0];
+    if (!fresh) throw new ApiError(503, "IDEA_GENERATION_FAILED", "The fake provider returned no replacement idea.");
+    const batchId = String(row.data.batchId ?? "");
+    const created = await storeIdeas(
+      ownerId,
+      {
+        id: batchId,
+        format,
+        evidenceFingerprint: fingerprint(evidence.map((item) => item.id).sort()),
+        preferencesFingerprint: fingerprint(preferences),
+      },
+      [fresh],
+    );
+    await input.store.update(ownerId, "idea", row.id, { ...row.data, state: "dismissed" }, row.version);
+    return created[0];
+  }
+
+  async function createProjectFromIdea(
+    ownerId: string,
+    id: string,
+  ): Promise<{ project: ProjectRecord; idea: DiscoveryIdea }> {
+    const row = await ideaRow(ownerId, id);
+    if (typeof row.data.projectId === "string") {
+      return { project: await input.projects.get(ownerId, row.data.projectId), idea: ideaFrom(row) };
+    }
+    const preferences = await currentPreferences(ownerId);
+    if (!preferences) throw new ApiError(400, "DISCOVERY_PREFERENCES_REQUIRED", "Set preferences before creating a project.");
+    const outline = stringList(row.data.outline, "idea.outline", 20, 1000);
+    if (outline.length === 0) throw new ApiError(422, "IDEA_OUTLINE_MISSING", "This idea has no outline to create scenes from.");
+    const document = emptyDocument("story");
+    const duration = integer(row.data.durationSeconds, "idea.durationSeconds", 15, 3600);
+    document.summary = optionalText(row.data.angle, "idea.angle", 1000);
+    document.brief = {
+      ...defaultBriefFor("story"),
+      topic: text(row.data.title, "idea.title", 240),
+      audience: preferences.audience,
+      goal: preferences.contentGoal,
+      mode: "factual",
+      targetDurationSeconds: duration,
+      tone: preferences.tone,
+    };
+    document.scenes = outline.map((body, index) => ({
+      id: `scene-${randomUUID()}`,
+      heading: `Scene ${index + 1}`,
+      body,
+      visualDirection: "",
+      assetIds: [],
+      onScreenText: "",
+      durationSeconds: Math.max(1, Math.round((duration / outline.length) * 10) / 10),
+      approved: false,
+      approvedFingerprint: null,
+      locks: { narration: false, visualDirection: false, onScreenText: false, duration: false },
+    }));
+    const project = await input.projects.create(ownerId, {
+      projectType: "story",
+      title: text(row.data.title, "idea.title", 240).slice(0, 120),
+      document,
+    });
+    const updated = await updateIdea(row, {
+      ...row.data,
+      state: "used",
+      projectId: project.id,
+      usedAt: stamp(),
+    });
+    return { project, idea: updated };
+  }
+
+  function brandFrom(row: StudioRow): BrandRecipe {
+    const data = row.data;
+    const colors = isRecord(data.colors) ? data.colors : {};
+    const fonts = isRecord(data.fonts) ? data.fonts : {};
+    const textStyles = isRecord(data.textStyles) ? data.textStyles : {};
+    return {
+      id: row.id,
+      name: text(data.name, "brand.name", 100),
+      fonts: {
+        heading: optionalText(fonts.heading, "brand.fonts.heading", 80),
+        body: optionalText(fonts.body, "brand.fonts.body", 80),
+      },
+      colors: {
+        background: optionalText(colors.background, "brand.colors.background", 40),
+        foreground: optionalText(colors.foreground, "brand.colors.foreground", 40),
+        accent: optionalText(colors.accent, "brand.colors.accent", 40),
+      },
+      textStyles: {
+        headline: optionalText(textStyles.headline, "brand.textStyles.headline", 200),
+        caption: optionalText(textStyles.caption, "brand.textStyles.caption", 200),
+      },
+      narrationVoice: optionalText(data.narrationVoice, "brand.narrationVoice", 80),
+      pacing: oneOf(data.pacing ?? "balanced", "brand.pacing", ["calm", "balanced", "fast"] as const),
+      intro: optionalText(data.intro, "brand.intro", 500),
+      outro: optionalText(data.outro, "brand.outro", 500),
+      createdAt: row.createdAt,
+    };
+  }
+
+  async function createBrand(ownerId: string, body: unknown): Promise<BrandRecipe> {
+    if (!isRecord(body)) throw new ApiError(400, "INVALID_BRAND", "A brand recipe must be a JSON object.");
+    const id = randomUUID();
+    const row = await input.store.create(ownerId, "brand", id, {
+      name: text(body.name, "name", 100),
+      fonts: isRecord(body.fonts) ? body.fonts : {},
+      colors: isRecord(body.colors) ? body.colors : {},
+      textStyles: isRecord(body.textStyles) ? body.textStyles : {},
+      narrationVoice: optionalText(body.narrationVoice, "narrationVoice", 80),
+      pacing: oneOf(body.pacing ?? "balanced", "pacing", ["calm", "balanced", "fast"] as const),
+      intro: optionalText(body.intro, "intro", 500),
+      outro: optionalText(body.outro, "outro", 500),
+      createdAt: stamp(),
+    });
+    return brandFrom(row);
+  }
+
+  async function exportBackup(access: ProjectAccessContext, projectId: string): Promise<BackupBundle> {
+    access.require("read");
+    const project = await input.projects.get(access.ownerId, projectId);
+    const references: { id: string; source: BackupBundle["media"][number]["source"] }[] = [];
+    for (const scene of project.document.scenes) {
+      for (const assetId of scene.assetIds) references.push({ id: assetId, source: "scene-asset" });
+    }
+    if (project.document.productAd?.logoMediaId) {
+      references.push({ id: project.document.productAd.logoMediaId, source: "product-logo" });
+    }
+    const uniqueReferences = [...new Map(references.map((item) => [item.id, item])).values()];
+    const media: BackupBundle["media"] = [];
+    const warnings: string[] = [];
+    for (const reference of uniqueReferences) {
+      const bytes = input.backupMedia
+        ? await input.backupMedia.read(access.ownerId, projectId, reference.id).catch(() => null)
+        : null;
+      if (!bytes) {
+        media.push({
+          ...reference,
+          kind: "image",
+          contentType: "application/octet-stream",
+          byteSize: 0,
+          sha256: "",
+          dataBase64: null,
+          included: false,
+        });
+        warnings.push(`Media ${reference.id} could not be read; its bytes are not in this backup.`);
+        continue;
+      }
+      media.push({
+        ...reference,
+        ...bytes,
+        dataBase64: bytes.dataBase64,
+        included: true,
+      });
+    }
+    const projectPart = {
+      title: project.title,
+      projectType: project.projectType,
+      schemaVersion: project.schemaVersion,
+      document: project.document as unknown as Record<string, unknown>,
+    };
+    const bundle: BackupBundle = {
+      schemaVersion: 1,
+      exportedAt: stamp(),
+      checksum: fingerprint(projectPart),
+      appVersion: "storyframe-fake-1",
+      project: projectPart,
+      media,
+      mediaBytesIncluded: media.every((entry) => entry.included),
+      warnings: [
+        ...warnings,
+        "Import creates a new project; it never overwrites an existing one.",
+      ],
+    };
+    await input.store.create(access.ownerId, "backup", `${projectId}-${Date.now()}`, {
+      ...bundle,
+      projectId,
+    });
+    return bundle;
+  }
+
+  function decodeBackupMedia(value: unknown): {
+    kind: "image" | "video" | "audio";
+    contentType: string;
+    byteSize: number;
+    sha256: string;
+    dataBase64: string;
+  } | null {
+    if (!isRecord(value) || value.included !== true || typeof value.dataBase64 !== "string") return null;
+    const kind = oneOf(value.kind, "media.kind", ["image", "video", "audio"] as const);
+    const contentType = text(value.contentType, "media.contentType", 200);
+    const byteSize = integer(value.byteSize, "media.byteSize", 0, 64 * 1024 * 1024);
+    const sha256 = text(value.sha256, "media.sha256", 64);
+    const dataBase64 = value.dataBase64;
+    if (!/^[A-Za-z0-9+/]*={0,2}$/.test(dataBase64) || dataBase64.length % 4 !== 0) {
+      throw new ApiError(400, "INVALID_BACKUP", "Backup media is not valid base64.");
+    }
+    const bytes = Buffer.from(dataBase64, "base64");
+    if (bytes.length !== byteSize) {
+      throw new ApiError(400, "BACKUP_MEDIA_SIZE_MISMATCH", "Backup media size does not match its declared size.");
+    }
+    if (createHash("sha256").update(bytes).digest("hex") !== sha256) {
+      throw new ApiError(400, "BACKUP_MEDIA_CHECKSUM_MISMATCH", "Backup media checksum does not match its bytes.");
+    }
+    return { kind, contentType, byteSize, sha256, dataBase64 };
+  }
+
+  async function importBackup(ownerId: string, body: unknown): Promise<ProjectRecord> {
+    if (!isRecord(body) || body.schemaVersion !== 1 || !isRecord(body.project)) {
+      throw new ApiError(400, "INVALID_BACKUP", "A schemaVersion 1 backup bundle is required.");
+    }
+    const projectPart = body.project;
+    if (fingerprint(projectPart) !== body.checksum) {
+      throw new ApiError(400, "BACKUP_CHECKSUM_MISMATCH", "The backup checksum does not match its project payload.");
+    }
+    const projectType = oneOf(projectPart.projectType, "projectType", ["story", "product-ad", "repurpose"] as const);
+    const document = projectPart.document;
+    if (!isRecord(document) || document.schemaVersion !== 2 || !Array.isArray(document.scenes)) {
+      throw new ApiError(400, "INVALID_BACKUP", "The backup document is not schema version 2.");
+    }
+    const title = text(projectPart.title, "backup.title", 120);
+    const mediaEntries = Array.isArray(body.media) ? body.media : [];
+    const decoded = mediaEntries
+      .filter(isRecord)
+      .map((entry) => ({ id: typeof entry.id === "string" ? entry.id : "", bytes: decodeBackupMedia(entry) }))
+      .filter((entry) => entry.id.length > 0);
+    if (decoded.some((entry) => entry.bytes !== null) && !input.backupMedia) {
+      throw new ApiError(503, "BACKUP_MEDIA_UNAVAILABLE", "This deployment cannot restore backup media bytes.");
+    }
+    if (decoded.length === 0) {
+      return input.projects.create(ownerId, {
+        projectType,
+        title,
+        document: document as unknown as ProjectDocumentV2,
+      });
+    }
+
+    // A new project is created first so restored media rows have a home. The
+    // document is saved without foreign media ids, then remapped after each
+    // object is uploaded; a failed restore removes the half-created project.
+    const stripped = JSON.parse(JSON.stringify(document)) as ProjectDocumentV2;
+    for (const scene of stripped.scenes) scene.assetIds = [];
+    if (stripped.productAd) stripped.productAd.logoMediaId = null;
+    const created = await input.projects.create(ownerId, { projectType, title, document: stripped });
+    const replacements = new Map<string, string>();
+    try {
+      for (const entry of decoded) {
+        if (!entry.bytes) continue;
+        replacements.set(entry.id, await input.backupMedia!.write(ownerId, created.id, entry.bytes));
+      }
+      const remapped = JSON.parse(JSON.stringify(document)) as ProjectDocumentV2;
+      for (const scene of remapped.scenes) {
+        scene.assetIds = scene.assetIds
+          .map((id) => replacements.get(id))
+          .filter((id): id is string => typeof id === "string");
+      }
+      if (remapped.productAd?.logoMediaId) {
+        const logo = replacements.get(remapped.productAd.logoMediaId);
+        remapped.productAd.logoMediaId = logo ?? null;
+      }
+      return await input.projects.update(ownerId, created.id, {
+        title,
+        document: remapped,
+        version: created.version,
+      });
+    } catch (error) {
+      await input.projects.remove(ownerId, created.id).catch(() => undefined);
+      throw error;
+    }
+  }
+
+  function memberFrom(row: StudioRow): TeamMember {
+    const data = row.data;
+    return {
+      id: row.id,
+      email: optionalText(data.email, "team.email", 254),
+      role: oneOf(data.role, "team.role", TEAM_ROLES),
+      status: oneOf(data.status ?? "invited", "team.status", ["active", "invited", "revoked"] as const),
+      invitedAt: typeof data.invitedAt === "string" ? data.invitedAt : row.createdAt,
+      expiresAt: typeof data.expiresAt === "string" ? data.expiresAt : null,
+    };
+  }
+
+  async function invite(ownerId: string, body: unknown): Promise<TeamMember & { inviteToken: string }> {
+    if (!isRecord(body)) throw new ApiError(400, "INVALID_INVITATION", "An invitation must be a JSON object.");
+    const email = text(body.email, "email", 254);
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+      throw new ApiError(400, "INVALID_INVITATION", "A valid email address is required.");
+    }
+    const role = oneOf(body.role, "role", TEAM_ROLES);
+    const inviteToken = randomBytes(24).toString("base64url");
+    const expiresAt = new Date(now() + 7 * 24 * 60 * 60 * 1000).toISOString();
+    const row = await input.store.create(
+      ownerId,
+      "invitation",
+      createHash("sha256").update(inviteToken).digest("hex"),
+      {
+        email,
+        role,
+        status: "invited",
+        invitedAt: stamp(),
+        expiresAt,
+      },
+    );
+    return { ...memberFrom({ ...row, data: row.data }), inviteToken };
+  }
+
+  async function revokePendingInvitations(ownerId: string, email: string): Promise<void> {
+    const wanted = email.trim().toLowerCase();
+    if (!wanted) return;
+    for (const invitation of await list(ownerId, "invitation")) {
+      if (invitation.data.status !== "invited") continue;
+      if (typeof invitation.data.email !== "string") continue;
+      if (invitation.data.email.trim().toLowerCase() !== wanted) continue;
+      await input.store.update(
+        ownerId,
+        "invitation",
+        invitation.id,
+        { ...invitation.data, status: "revoked" },
+        invitation.version,
+      );
+    }
+  }
+
+  async function acceptInvitation(
+    userId: string,
+    body: unknown,
+  ): Promise<{ workspaceOwnerId: string; member: TeamMember }> {
+    if (!isRecord(body)) throw new ApiError(400, "INVALID_INVITATION", "An invitation acceptance must be a JSON object.");
+    const token = text(body.token ?? body.inviteToken, "token", 200);
+    const invitation = await input.store.findByRecordKey(
+      "invitation",
+      createHash("sha256").update(token).digest("hex"),
+    );
+    if (!invitation || invitation.data.status !== "invited") {
+      throw new ApiError(404, "INVITATION_NOT_FOUND", "That invitation is invalid, expired, or already used.");
+    }
+    if (typeof invitation.data.expiresAt === "string" && Date.parse(invitation.data.expiresAt) <= now()) {
+      await input.store.update(invitation.ownerId, "invitation", invitation.id, {
+        ...invitation.data,
+        status: "revoked",
+      }, invitation.version).catch(() => undefined);
+      throw new ApiError(410, "INVITATION_EXPIRED", "That invitation has expired.");
+    }
+    const workspaceOwnerId = invitation.ownerId;
+    const role = oneOf(invitation.data.role, "role", TEAM_ROLES);
+    const email = optionalText(invitation.data.email, "email", 254);
+    const existingMembership = await input.store.findByKey(userId, "workspace_member", workspaceOwnerId);
+    const existingMember = existingMembership
+      ? await input.store.get(workspaceOwnerId, "team_member", String(existingMembership.data.memberId ?? ""))
+      : null;
+    if (existingMember?.data.status === "active" && existingMember.data.userId === userId) {
+      // Accepting again is idempotent, but the fresh token is still one-time.
+      await input.store.remove(workspaceOwnerId, "invitation", invitation.id);
+      return { workspaceOwnerId, member: memberFrom(existingMember) };
+    }
+
+    // A failed revoke can leave a stale workspace_member row while the
+    // authoritative team_member row is revoked. Prepare the member without
+    // access, point the membership at it, then activate it. Activating last
+    // keeps every earlier failure closed. A failed final invitation delete is
+    // safe to retry through the active-member branch above.
+    const memberKey = `member-${userId}`;
+    const memberFields = { email, role, userId, expiresAt: null };
+    const previous = await input.store.findByKey(workspaceOwnerId, "team_member", memberKey);
+    const prepared = previous
+      ? previous
+      : await input.store.create(workspaceOwnerId, "team_member", memberKey, {
+          ...memberFields,
+          status: "invited",
+          invitedAt:
+            typeof invitation.data.invitedAt === "string" ? invitation.data.invitedAt : invitation.createdAt,
+        });
+    const membership = { workspaceOwnerId, role, memberId: prepared.id, email };
+    if (existingMembership) {
+      await input.store.update(
+        userId,
+        "workspace_member",
+        existingMembership.id,
+        membership,
+        existingMembership.version,
+      );
+    } else {
+      await input.store.create(userId, "workspace_member", workspaceOwnerId, membership);
+    }
+    const member = await input.store.update(
+      workspaceOwnerId,
+      "team_member",
+      prepared.id,
+      { ...prepared.data, ...memberFields, status: "active" },
+      prepared.version,
+    );
+    await input.store.remove(workspaceOwnerId, "invitation", invitation.id);
+    return { workspaceOwnerId, member: memberFrom(member) };
+  }
+
+  async function comments(access: ProjectAccessContext, projectId: string): Promise<ProjectComment[]> {
+    access.require("read");
+    await input.projects.get(access.ownerId, projectId);
+    return (await list(access.ownerId, "comment"))
+      .filter((row) => row.data.projectId === projectId)
+      .map((row) => ({
+        id: row.id,
+        projectId,
+        body: text(row.data.body, "comment.body", 4000),
+        authorRole: oneOf(row.data.authorRole ?? "owner", "comment.authorRole", ["owner", ...TEAM_ROLES] as const),
+        fingerprint: text(row.data.fingerprint, "comment.fingerprint", 64),
+        reviewStatus: row.data.reviewStatus === "resolved" ? "resolved" : "open",
+        createdAt: row.createdAt,
+      }));
+  }
+
+  async function addComment(
+    access: ProjectAccessContext,
+    projectId: string,
+    body: unknown,
+  ): Promise<ProjectComment> {
+    access.require("review");
+    if (!isRecord(body)) throw new ApiError(400, "INVALID_COMMENT", "A comment must be a JSON object.");
+    const project = await input.projects.get(access.ownerId, projectId);
+    const id = randomUUID();
+    const row = await input.store.create(access.ownerId, "comment", id, {
+      projectId,
+      body: text(body.body, "body", 4000),
+      authorRole: access.role,
+      fingerprint: fingerprint(project.document),
+      reviewStatus: "open",
+    });
+    return {
+      id: row.id,
+      projectId,
+      body: String(row.data.body),
+      authorRole: access.role,
+      fingerprint: String(row.data.fingerprint),
+      reviewStatus: "open",
+      createdAt: row.createdAt,
+    };
+  }
+
+  async function approve(
+    access: ProjectAccessContext,
+    projectId: string,
+    body: unknown,
+  ): Promise<ProjectApproval> {
+    access.require("review");
+    if (!isRecord(body)) throw new ApiError(400, "INVALID_APPROVAL", "An approval must be a JSON object.");
+    const expected = text(body.fingerprint, "fingerprint", 64);
+    const project = await input.projects.get(access.ownerId, projectId);
+    const current = fingerprint(project.document);
+    if (current !== expected) {
+      throw new ApiError(409, "APPROVAL_FINGERPRINT_STALE", "The project changed; review the current content before approving.");
+    }
+    const id = randomUUID();
+    const row = await input.store.create(access.ownerId, "approval", id, {
+      projectId,
+      fingerprint: current,
+      approvedAt: stamp(),
+    });
+    return {
+      id: row.id,
+      projectId,
+      fingerprint: current,
+      approvedAt: String(row.data.approvedAt),
+    };
+  }
+
+  async function planFormat(
+    access: ProjectAccessContext,
+    projectId: string,
+    body: unknown,
+  ): Promise<FormatPlan> {
+    access.require("edit");
+    if (!isRecord(body)) throw new ApiError(400, "INVALID_FORMAT_PLAN", "A format request must be a JSON object.");
+    const format = oneOf(body.format, "format", ["vertical", "square", "horizontal"] as const);
+    const project = await input.projects.get(access.ownerId, projectId);
+    const spec = FORMAT_SPECS[format];
+    const warnings: string[] = [];
+    const scenePlans = project.document.scenes.map((scene) => {
+      if (scene.onScreenText.length > spec.textMaxChars) {
+        warnings.push(`Scene "${scene.heading}" has ${scene.onScreenText.length} on-screen characters; ${format} allows ${spec.textMaxChars}.`);
+      }
+      if (project.projectType === "product-ad" && !project.document.productAd) {
+        warnings.push("This product ad has no selected product manifest; product visibility is not established.");
+      }
+      return {
+        sceneId: scene.id,
+        crop: "center" as const,
+        textMaxChars: spec.textMaxChars,
+        productVisible: Boolean(project.document.productAd),
+      };
+    });
+    const id = randomUUID();
+    const row = await input.store.create(access.ownerId, "format_plan", id, {
+      projectId,
+      format,
+      aspectRatio: spec.aspectRatio,
+      width: spec.width,
+      height: spec.height,
+      scenePlans,
+      warnings,
+      fingerprint: fingerprint(project.document),
+    });
+    return {
+      id: row.id,
+      projectId,
+      format,
+      aspectRatio: spec.aspectRatio,
+      width: spec.width,
+      height: spec.height,
+      scenePlans,
+      warnings,
+      fingerprint: String(row.data.fingerprint),
+      createdAt: row.createdAt,
+    };
+  }
+
+  async function formats(access: ProjectAccessContext, projectId: string): Promise<FormatPlan[]> {
+    access.require("read");
+    await input.projects.get(access.ownerId, projectId);
+    return (await list(access.ownerId, "format_plan"))
+      .filter((row) => row.data.projectId === projectId)
+      .map((row) => ({
+        id: row.id,
+        projectId,
+        format: oneOf(row.data.format, "format", ["vertical", "square", "horizontal"] as const),
+        aspectRatio: oneOf(row.data.aspectRatio, "aspectRatio", ["9:16", "1:1", "16:9"] as const),
+        width: integer(row.data.width, "width", 1, 10000),
+        height: integer(row.data.height, "height", 1, 10000),
+        scenePlans: Array.isArray(row.data.scenePlans) ? (row.data.scenePlans as FormatPlan["scenePlans"]) : [],
+        warnings: stringList(row.data.warnings, "warnings", 20, 1000),
+        fingerprint: text(row.data.fingerprint, "fingerprint", 64),
+        createdAt: row.createdAt,
+      }));
+  }
+
+  async function createLanguage(
+    access: ProjectAccessContext,
+    projectId: string,
+    body: unknown,
+  ): Promise<LanguageVariant> {
+    access.require("edit");
+    if (!isRecord(body)) throw new ApiError(400, "INVALID_LANGUAGE_VARIANT", "A language request must be a JSON object.");
+    const language = oneOf(body.language, "language", SUPPORTED_LANGUAGES);
+    const glossary = stringList(body.glossary, "glossary", 50, 100);
+    const project = await input.projects.get(access.ownerId, projectId);
+    const scenes: LanguageVariant["scenes"] = [];
+    const warnings = ["Fake translation is prefixed with a language label; it is not production-quality copy."];
+    for (const scene of project.document.scenes) {
+      const translated = await input.providers.translate({ text: scene.body, language, glossary });
+      scenes.push({ sceneId: scene.id, text: translated.text, timingSeconds: translated.timingSeconds });
+      if (translated.timingSeconds > scene.durationSeconds && scene.durationSeconds > 0) {
+        warnings.push(`Scene "${scene.heading}" needs ${translated.timingSeconds}s but the original is ${scene.durationSeconds}s.`);
+      }
+    }
+    const id = randomUUID();
+    const row = await input.store.create(access.ownerId, "language_variant", id, {
+      projectId,
+      language,
+      translator: "fake",
+      voice: optionalText(body.voice, "voice", 80) || `${language}-fake`,
+      originalPreserved: true,
+      scenes,
+      glossary,
+      warnings,
+    });
+    return {
+      id: row.id,
+      projectId,
+      language,
+      translator: "fake",
+      voice: String(row.data.voice),
+      originalPreserved: true,
+      scenes,
+      glossary,
+      warnings,
+      createdAt: row.createdAt,
+    };
+  }
+
+  async function languages(access: ProjectAccessContext, projectId: string): Promise<LanguageVariant[]> {
+    access.require("read");
+    await input.projects.get(access.ownerId, projectId);
+    return (await list(access.ownerId, "language_variant"))
+      .filter((row) => row.data.projectId === projectId)
+      .map((row) => ({
+        id: row.id,
+        projectId,
+        language: String(row.data.language),
+        translator: "fake" as const,
+        voice: String(row.data.voice),
+        originalPreserved: true as const,
+        scenes: Array.isArray(row.data.scenes) ? (row.data.scenes as LanguageVariant["scenes"]) : [],
+        glossary: stringList(row.data.glossary, "glossary", 50, 100),
+        warnings: stringList(row.data.warnings, "warnings", 20, 1000),
+        createdAt: row.createdAt,
+      }));
+  }
+
+  function accountFrom(row: StudioRow): PublishingAccount {
+    return {
+      id: row.id,
+      provider: "fake",
+      accountRef: text(row.data.accountRef, "accountRef", 200),
+      displayName: text(row.data.displayName, "displayName", 100),
+      scopes: stringList(row.data.scopes, "scopes", 10, 80),
+      connectedAt: row.createdAt,
+    };
+  }
+
+  async function connectAccount(ownerId: string, body: unknown): Promise<PublishingAccount> {
+    if (!isRecord(body)) throw new ApiError(400, "INVALID_PUBLISHING_ACCOUNT", "An account request must be a JSON object.");
+    const displayName = text(body.displayName, "displayName", 100);
+    const id = randomUUID();
+    const row = await input.store.create(ownerId, "publish_account", id, {
+      provider: "fake",
+      accountRef: `fake_account_${id.slice(0, 8)}`,
+      displayName,
+      scopes: ["publish", "analytics"],
+    });
+    return accountFrom(row);
+  }
+
+  function publicationFrom(row: StudioRow): Publication {
+    const data = row.data;
+    return {
+      id: row.id,
+      projectId: text(data.projectId, "publication.projectId", 80),
+      accountId: text(data.accountId, "publication.accountId", 80),
+      title: text(data.title, "publication.title", 100),
+      description: optionalText(data.description, "publication.description", 5000),
+      visibility: oneOf(data.visibility, "visibility", ["private", "unlisted", "public"] as const),
+      scheduledAt: text(data.scheduledAt, "scheduledAt", 80),
+      timezone: text(data.timezone, "timezone", 80),
+      projectVersion: integer(data.projectVersion, "projectVersion", 1, 1_000_000),
+      renderFingerprint: text(data.renderFingerprint, "renderFingerprint", 64),
+      status: oneOf(data.status, "status", ["draft", "published", "ambiguous"] as const),
+      providerPostId: typeof data.providerPostId === "string" ? data.providerPostId : null,
+      providerUrl: typeof data.providerUrl === "string" ? data.providerUrl : null,
+      confirmedAt: typeof data.confirmedAt === "string" ? data.confirmedAt : null,
+      demo: true,
+    };
+  }
+
+  async function draftPublication(accessForProject: ProjectAccessResolver, body: unknown): Promise<Publication> {
+    if (!isRecord(body)) throw new ApiError(400, "INVALID_PUBLICATION", "A publication draft must be a JSON object.");
+    const projectId = text(body.projectId, "projectId", 80);
+    const accountId = text(body.accountId, "accountId", 80);
+    const access = await accessForProject(projectId);
+    access.require("edit");
+    const project = await input.projects.get(access.ownerId, projectId);
+    const account = await input.store.get(access.actorId, "publish_account", accountId);
+    if (!account) throw new ApiError(404, "PUBLISHING_ACCOUNT_NOT_FOUND", "Connect that publishing account first.");
+    const scheduledAt = text(body.scheduledAt, "scheduledAt", 80);
+    if (Number.isNaN(Date.parse(scheduledAt))) {
+      throw new ApiError(400, "INVALID_PUBLICATION", "scheduledAt must be an ISO timestamp.");
+    }
+    const id = randomUUID();
+    const row = await input.store.create(access.actorId, "publication", id, {
+      projectId,
+      accountId,
+      title: text(body.title, "title", 100),
+      description: optionalText(body.description, "description", 5000),
+      visibility: oneOf(body.visibility, "visibility", ["private", "unlisted", "public"] as const),
+      scheduledAt,
+      timezone: text(body.timezone, "timezone", 80),
+      projectVersion: project.version,
+      renderFingerprint: fingerprint({ version: project.version, document: project.document }),
+      status: "draft",
+      providerPostId: null,
+      providerUrl: null,
+      confirmedAt: null,
+    });
+    return publicationFrom(row);
+  }
+
+  async function confirmPublication(
+    accessForProject: ProjectAccessResolver,
+    actorId: string,
+    id: string,
+    body: unknown,
+  ): Promise<Publication> {
+    if (!isRecord(body) || body.confirmed !== true) {
+      throw new ApiError(400, "PUBLICATION_CONFIRMATION_REQUIRED", "Explicit user confirmation is required before publishing.");
+    }
+    const expected = text(body.expectedFingerprint, "expectedFingerprint", 64);
+    const row = await input.store.get(actorId, "publication", id);
+    if (!row) throw new ApiError(404, "PUBLICATION_NOT_FOUND", "No publication draft with that id belongs to this account.");
+    if (row.data.status === "published") return publicationFrom(row);
+    const projectId = String(row.data.projectId);
+    const access = await accessForProject(projectId);
+    access.require("edit");
+    const project = await input.projects.get(access.ownerId, projectId);
+    const current = fingerprint({ version: project.version, document: project.document });
+    if (current !== expected || current !== row.data.renderFingerprint) {
+      throw new ApiError(409, "PUBLICATION_STALE", "The project changed after this draft; review it again before publishing.");
+    }
+    const account = await input.store.get(actorId, "publish_account", String(row.data.accountId));
+    if (!account) throw new ApiError(404, "PUBLISHING_ACCOUNT_NOT_FOUND", "The connected account no longer exists.");
+    try {
+      const published = await input.providers.publish({
+        accountRef: String(account.data.accountRef),
+        title: String(row.data.title),
+        description: String(row.data.description ?? ""),
+        visibility: String(row.data.visibility),
+        scheduledAt: String(row.data.scheduledAt),
+        timezone: String(row.data.timezone),
+        fingerprint: current,
+      });
+      const updated = await input.store.update(actorId, "publication", row.id, {
+        ...row.data,
+        status: "published",
+        providerPostId: published.postId,
+        providerUrl: published.url,
+        confirmedAt: stamp(),
+      }, row.version);
+      return publicationFrom(updated);
+    } catch {
+      await input.store.update(actorId, "publication", row.id, {
+        ...row.data,
+        status: "ambiguous",
+      }, row.version).catch(() => undefined);
+      throw new ApiError(502, "PUBLICATION_AMBIGUOUS", "The fake provider did not confirm the publication; reconcile before retrying.");
+    }
+  }
+
+  async function analytics(ownerId: string, id: string): Promise<AnalyticsObservation[]> {
+    const row = await input.store.get(ownerId, "publication", id);
+    if (!row) throw new ApiError(404, "PUBLICATION_NOT_FOUND", "No publication with that id belongs to this account.");
+    if (row.data.status !== "published" || typeof row.data.providerPostId !== "string") {
+      throw new ApiError(409, "ANALYTICS_NOT_AVAILABLE", "Analytics are available only for a confirmed publication.");
+    }
+    return input.providers.analytics(row.data.providerPostId, now());
+  }
+
+  function keyView(row: StudioRow): ApiKeyView {
+    return {
+      id: row.id,
+      label: text(row.data.label, "apiKey.label", 100),
+      scopes: stringList(row.data.scopes, "apiKey.scopes", 10, 80),
+      createdAt: row.createdAt,
+      lastUsedAt: typeof row.data.lastUsedAt === "string" ? row.data.lastUsedAt : null,
+      revokedAt: typeof row.data.revokedAt === "string" ? row.data.revokedAt : null,
+    };
+  }
+
+  async function createApiKey(ownerId: string, body: unknown): Promise<ApiKeyCreated> {
+    if (!isRecord(body)) throw new ApiError(400, "INVALID_API_KEY", "An API key request must be a JSON object.");
+    const token = `sf_${randomBytes(32).toString("base64url")}`;
+    const webhookUrl =
+      body.webhookUrl === undefined || body.webhookUrl === null || body.webhookUrl === ""
+        ? null
+        : text(body.webhookUrl, "webhookUrl", 1000);
+    if (webhookUrl && !/^https?:\/\//i.test(webhookUrl)) {
+      throw new ApiError(400, "INVALID_API_KEY", "webhookUrl must be an http(s) URL.");
+    }
+    const webhookSecret = webhookUrl ? `whsec_${randomBytes(24).toString("base64url")}` : null;
+    const row = await input.store.create(ownerId, "api_key", createHash("sha256").update(token).digest("hex"), {
+      label: text(body.label, "label", 100),
+      scopes: stringList(body.scopes, "scopes", 10, 80).length
+        ? stringList(body.scopes, "scopes", 10, 80)
+        : ["projects:read", "projects:write", "jobs:read", "jobs:write"],
+      dailyQuota: integer(body.dailyQuota ?? 20, "dailyQuota", 1, 10000),
+      webhookUrl,
+      webhookSecret,
+      lastUsedAt: null,
+      revokedAt: null,
+    });
+    return { ...keyView(row), token, webhookSecret };
+  }
+
+  async function verifyApiToken(token: string): Promise<{
+    ownerId: string;
+    scopes: string[];
+    apiKeyId: string;
+    dailyQuota: number;
+  }> {
+    if (!token.startsWith("sf_")) throw new ApiError(401, "INVALID_API_KEY", "The API key is invalid.");
+    const row = await input.store.findByRecordKey("api_key", createHash("sha256").update(token).digest("hex"));
+    if (!row || typeof row.data.revokedAt === "string") {
+      throw new ApiError(401, "INVALID_API_KEY", "The API key is invalid or revoked.");
+    }
+    await input.store.update(row.ownerId, "api_key", row.id, { ...row.data, lastUsedAt: stamp() }, row.version).catch(() => undefined);
+    return {
+      ownerId: row.ownerId,
+      scopes: stringList(row.data.scopes, "scopes", 10, 80),
+      apiKeyId: row.id,
+      dailyQuota: integer(row.data.dailyQuota ?? 20, "dailyQuota", 1, 10000),
+    };
+  }
+
+  function publicJobFrom(row: StudioRow): PublicJob {
+    const result = isRecord(row.data.result) ? row.data.result : {};
+    return {
+      id: row.id,
+      projectId: text(row.data.projectId, "publicJob.projectId", 80),
+      kind: oneOf(row.data.kind, "publicJob.kind", ["render", "clip", "image"] as const),
+      status: "succeeded",
+      demo: true,
+      result: {
+        demo: true,
+        message: optionalText(result.message, "publicJob.result.message", 500) || "Fake job completed locally.",
+      },
+      webhook: isRecord(row.data.webhook)
+        ? {
+            url: text(row.data.webhook.url, "publicJob.webhook.url", 1000),
+            signature: text(row.data.webhook.signature, "publicJob.webhook.signature", 200),
+            status: "queued" as const,
+          }
+        : null,
+      createdAt: row.createdAt,
+    };
+  }
+
+  async function createPublicJob(
+    access: ProjectAccessContext,
+    apiKeyId: string,
+    body: unknown,
+    dailyQuota: number,
+  ): Promise<PublicJob> {
+    access.require("spend");
+    if (!isRecord(body)) throw new ApiError(400, "INVALID_PUBLIC_JOB", "A job request must be a JSON object.");
+    const idempotencyKey = text(body.idempotencyKey, "idempotencyKey", 200);
+    const kind = oneOf(body.kind, "kind", ["render", "clip", "image"] as const);
+    const existing = await input.store.findByKey(access.ownerId, "public_job", idempotencyKey);
+    if (existing) return publicJobFrom(existing);
+    const projectId = text(body.projectId, "projectId", 80);
+    // Public keys never resolve workspace membership; this is the raw owner scope.
+    await input.ownerProjects.get(access.ownerId, projectId);
+    const today = stamp().slice(0, 10);
+    const used = (await list(access.ownerId, "public_job")).filter((row) => row.createdAt.slice(0, 10) === today).length;
+    if (used >= dailyQuota) {
+      throw new ApiError(429, "PUBLIC_API_QUOTA_EXCEEDED", `This API key has used its ${dailyQuota} daily jobs.`);
+    }
+    const keyRow = await input.store.get(access.ownerId, "api_key", apiKeyId);
+    const webhookUrl = typeof keyRow?.data.webhookUrl === "string" ? keyRow.data.webhookUrl : null;
+    const webhookSecret = typeof keyRow?.data.webhookSecret === "string" ? keyRow.data.webhookSecret : null;
+    let row = await input.store.create(access.ownerId, "public_job", idempotencyKey, {
+      projectId,
+      kind,
+      status: "succeeded",
+      demo: true,
+      result: { demo: true, message: "Fake job completed locally; no provider was called." },
+      webhook: null,
+    });
+    if (webhookUrl && webhookSecret) {
+      const signature = `sha256=${createHmac("sha256", webhookSecret)
+        .update(JSON.stringify({ event: "job.succeeded", jobId: row.id, createdAt: row.createdAt }))
+        .digest("hex")}`;
+      row = await input.store.update(access.ownerId, "public_job", row.id, {
+        ...row.data,
+        webhook: { url: webhookUrl, signature, status: "queued" },
+      }, row.version);
+    }
+    return publicJobFrom(row);
+  }
+
+  async function getPublicJob(ownerId: string, id: string): Promise<PublicJob> {
+    const row = await input.store.get(ownerId, "public_job", id);
+    if (!row) throw new ApiError(404, "PUBLIC_JOB_NOT_FOUND", "No public job with that id belongs to this account.");
+    return publicJobFrom(row);
+  }
+
+  function sanitizeDocument(document: ProjectDocumentV2): ProjectDocumentV2 {
+    const copy = JSON.parse(JSON.stringify(document)) as ProjectDocumentV2;
+    for (const scene of copy.scenes) {
+      scene.assetIds = [];
+      scene.approved = false;
+      scene.approvedFingerprint = null;
+      scene.id = `scene-${randomUUID()}`;
+    }
+    delete copy.productAd;
+    return copy;
+  }
+
+  async function createTemplate(accessForProject: ProjectAccessResolver, body: unknown): Promise<StudioTemplate> {
+    if (!isRecord(body)) throw new ApiError(400, "INVALID_TEMPLATE", "A template request must be a JSON object.");
+    const projectId = text(body.projectId, "projectId", 80);
+    const access = await accessForProject(projectId);
+    access.require("edit");
+    const project = await input.projects.get(access.ownerId, projectId);
+    const id = randomUUID();
+    const document = sanitizeDocument(project.document);
+    const row = await input.store.create(access.actorId, "template", id, {
+      name: text(body.name, "name", 100),
+      projectType: project.projectType,
+      document,
+      sceneCount: document.scenes.length,
+    });
+    return {
+      id: row.id,
+      name: String(row.data.name),
+      projectType: project.projectType,
+      sceneCount: document.scenes.length,
+      createdAt: row.createdAt,
+    };
+  }
+
+  async function applyTemplate(ownerId: string, id: string): Promise<ProjectRecord> {
+    const row = await input.store.get(ownerId, "template", id);
+    if (!row) throw new ApiError(404, "TEMPLATE_NOT_FOUND", "No template with that id belongs to this account.");
+    const document = sanitizeDocument(row.data.document as unknown as ProjectDocumentV2);
+    return input.projects.create(ownerId, {
+      projectType: row.data.projectType as ProjectType,
+      title: `${String(row.data.name)} copy`.slice(0, 120),
+      document,
+    });
+  }
+
+  return {
+    preferences: currentPreferences,
+    putPreferences: async (ownerId, body) => setPreferences(ownerId, preferencesFrom(body)),
+    discover,
+    refresh,
+    savedIdeas: async (ownerId) =>
+      (await list(ownerId, "idea"))
+        .filter((row) => row.data.state === "saved")
+        .map(ideaFrom),
+    feedback,
+    replaceIdea,
+    createProjectFromIdea,
+
+    brands: async (ownerId) => (await list(ownerId, "brand")).map(brandFrom),
+    createBrand,
+    deleteBrand: async (ownerId, id) => {
+      const row = await input.store.get(ownerId, "brand", id);
+      if (!row) throw new ApiError(404, "BRAND_NOT_FOUND", "No brand recipe with that id belongs to this account.");
+      await input.store.remove(ownerId, "brand", id);
+    },
+
+    exportBackup,
+    importBackup,
+
+    team: async (ownerId) => {
+      const members = (await list(ownerId, "team_member")).map(memberFrom);
+      const pending = (await list(ownerId, "invitation")).map(memberFrom);
+      return [...members, ...pending].sort((a, b) => a.invitedAt.localeCompare(b.invitedAt));
+    },
+    invite,
+    acceptInvitation,
+    revokeMember: async (ownerId, id) => {
+      const member = await input.store.get(ownerId, "team_member", id);
+      if (member) {
+        // Invalidate pending tokens before revoking the member. If this fails,
+        // the member is still active and the whole revoke can be retried; once
+        // the status is revoked, no leftover token can revive them.
+        await revokePendingInvitations(
+          ownerId,
+          typeof member.data.email === "string" ? member.data.email : "",
+        );
+        // Access resolution refuses a workspace_member row whose team_member is
+        // not active, so a failed cleanup delete below cannot leave access.
+        await input.store.update(ownerId, "team_member", id, { ...member.data, status: "revoked" }, member.version);
+        if (typeof member.data.userId === "string") {
+          const membership = await input.store.findByKey(member.data.userId, "workspace_member", ownerId);
+          if (membership) await input.store.remove(member.data.userId, "workspace_member", membership.id);
+        }
+        return;
+      }
+      const invitation = await input.store.get(ownerId, "invitation", id);
+      if (!invitation) throw new ApiError(404, "TEAM_MEMBER_NOT_FOUND", "No member with that id belongs to this workspace.");
+      await input.store.update(ownerId, "invitation", id, { ...invitation.data, status: "revoked" }, invitation.version);
+    },
+    comments,
+    addComment,
+    approve,
+
+    formats,
+    planFormat,
+    languages,
+    createLanguage,
+
+    publishingAccounts: async (ownerId) => (await list(ownerId, "publish_account")).map(accountFrom),
+    connectAccount,
+    publications: async (ownerId) => (await list(ownerId, "publication")).map(publicationFrom),
+    draftPublication,
+    confirmPublication,
+    analytics,
+
+    apiKeys: async (ownerId) => (await list(ownerId, "api_key")).map(keyView),
+    createApiKey,
+    revokeApiKey: async (ownerId, id) => {
+      const row = await input.store.get(ownerId, "api_key", id);
+      if (!row) throw new ApiError(404, "API_KEY_NOT_FOUND", "No API key with that id belongs to this account.");
+      await input.store.update(ownerId, "api_key", id, { ...row.data, revokedAt: stamp() }, row.version);
+    },
+    verifyApiToken,
+    createPublicJob,
+    getPublicJob,
+
+    templates: async (ownerId) =>
+      (await list(ownerId, "template")).map((row) => ({
+        id: row.id,
+        name: String(row.data.name),
+        projectType: row.data.projectType as ProjectType,
+        sceneCount: Number(row.data.sceneCount ?? 0),
+        createdAt: row.createdAt,
+      })),
+    createTemplate,
+    applyTemplate,
+  };
+}

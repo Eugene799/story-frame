@@ -2,6 +2,8 @@ import { useEffect, useState } from "react";
 import type { ProjectDocumentV2, ProjectRecord } from "../../shared/project-contract";
 import { AiRequestError, getProject, updateProject } from "../api";
 import { BriefPanel } from "./BriefPanel";
+import { EditPlanPanel } from "./EditPlanPanel";
+import { FootagePanel } from "./FootagePanel";
 import { GeneratePanel } from "./GeneratePanel";
 import { MediaPanel } from "./MediaPanel";
 import { NarrationPanel } from "./NarrationPanel";
@@ -17,10 +19,12 @@ type EditorTab =
   | "sources"
   | "plan"
   | "script"
+  | "edit"
   | "storyboard"
   | "narration"
   | "generate"
   | "media"
+  | "footage"
   | "preview"
   | "settings";
 
@@ -29,10 +33,12 @@ const TABS: { id: EditorTab; label: string }[] = [
   { id: "sources", label: "Sources" },
   { id: "plan", label: "Plan" },
   { id: "script", label: "Script" },
+  { id: "edit", label: "Scoped edit" },
   { id: "storyboard", label: "Storyboard" },
   { id: "narration", label: "Narration" },
   { id: "generate", label: "Generate" },
   { id: "media", label: "Media" },
+  { id: "footage", label: "Footage" },
   { id: "preview", label: "Preview" },
   { id: "settings", label: "Settings" },
 ];
@@ -289,6 +295,22 @@ export function ProjectEditor({
             onChange={(scenes) => setDraft({ ...draft, scenes })}
           />
         )}
+        {tab === "edit" && (
+          <EditPlanPanel
+            project={saved}
+            dirty={dirty}
+            getAccessToken={getAccessToken}
+            onBusyChange={setPlanBusy}
+            onApplied={(updated, undoRevision) => {
+              setSaved(updated);
+              setDraft(updated.document);
+              setTitle(updated.title);
+              setConflict(false);
+              setNotice(`Applied a scoped edit. Revision ${undoRevision} is the undo point.`);
+              onSaved?.(updated);
+            }}
+          />
+        )}
         {tab === "storyboard" && (
           <StoryboardPanel
             scenes={draft.scenes}
@@ -319,6 +341,13 @@ export function ProjectEditor({
             getAccessToken={getAccessToken}
             onAttachAsset={attachAsset}
             onDetachAsset={detachAsset}
+            onBusyChange={setMediaBusy}
+          />
+        )}
+        {tab === "footage" && (
+          <FootagePanel
+            projectId={saved.id}
+            getAccessToken={getAccessToken}
             onBusyChange={setMediaBusy}
           />
         )}

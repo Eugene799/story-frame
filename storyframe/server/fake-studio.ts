@@ -1,0 +1,239 @@
+import { createHash } from "node:crypto";
+import type {
+  DiscoveryEvidence,
+  DiscoveryFormat,
+  DiscoveryPreferences,
+  AnalyticsObservation,
+} from "../shared/studio-contract";
+
+export interface IdeaDraft {
+  title: string;
+  hook: string;
+  angle: string;
+  audienceFit: string;
+  durationSeconds: number;
+  contentGoal: string;
+  prompt: string;
+  outline: string[];
+  evidenceIds: string[];
+  evidenceClass: "demo" | "none";
+  limitations: string[];
+}
+
+export interface StudioProviders {
+  readonly name: "fake";
+  evidence(preferences: DiscoveryPreferences, now: number): Promise<DiscoveryEvidence[]>;
+  ideas(input: {
+    preferences: DiscoveryPreferences;
+    evidence: DiscoveryEvidence[];
+    format: DiscoveryFormat;
+    count: number;
+    avoid: string[];
+  }): Promise<IdeaDraft[]>;
+  translate(input: {
+    text: string;
+    language: string;
+    glossary: string[];
+  }): Promise<{ text: string; glossary: string[]; timingSeconds: number }>;
+  publish(input: {
+    accountRef: string;
+    title: string;
+    description: string;
+    visibility: string;
+    scheduledAt: string;
+    timezone: string;
+    fingerprint: string;
+  }): Promise<{ postId: string; url: string }>;
+  analytics(postId: string, now: number): Promise<AnalyticsObservation[]>;
+}
+
+function hash(value: string): string {
+  return createHash("sha256").update(value).digest("hex").slice(0, 12);
+}
+
+function minutes(value: number): number {
+  return Math.max(30, Math.round(value));
+}
+
+const LANGUAGE_LABELS: Record<string, string> = {
+  es: "Español",
+  fr: "Français",
+  de: "Deutsch",
+  pt: "Português",
+  ja: "日本語",
+};
+
+/**
+ * Deterministic local stand-in for trend, idea, translation, publishing, and
+ * analytics providers. It never fetches a URL or posts to an account. Every
+ * returned evidence/idea is labeled demo so no trend claim can be mistaken for
+ * a live provider observation.
+ */
+export function createFakeStudioProviders(): StudioProviders {
+  return {
+    name: "fake",
+
+    async evidence(preferences, now) {
+      const stamp = new Date(now).toISOString();
+      const expires = new Date(now + 6 * 60 * 60 * 1000).toISOString();
+      const topics = [
+        ["A practical question", "Why does this topic matter now?"],
+        ["A common mistake", "The mistake almost everyone repeats"],
+        ["A small experiment", "What happens when you try it this way"],
+        ["A beginner walkthrough", "A clear first step for a newcomer"],
+        ["A surprising comparison", "Two approaches, one measurable difference"],
+        ["A field note", "What practitioners actually do"],
+      ];
+      return topics.map(([title, angle], index) => ({
+        id: `evidence-demo-${hash(`${preferences.niche}:${index}`)}`,
+        provider: "fake-demo",
+        sourceUrl: `https://example.invalid/demo/${encodeURIComponent(preferences.niche)}/${index + 1}`,
+        sourceId: `demo-${index + 1}`,
+        title: `${title}: ${preferences.niche}`,
+        publishedAt: null,
+        retrievedAt: stamp,
+        region: preferences.region,
+        language: preferences.language,
+        metrics: {},
+        metricObservedAt: null,
+        expiresAt: expires,
+        demo: true,
+      }));
+    },
+
+    async ideas({ preferences, evidence, format, count, avoid }) {
+      const duration =
+        format === "short"
+          ? minutes(preferences.shortFormDurationSeconds)
+          : Math.max(180, minutes(preferences.longFormDurationSeconds));
+      const avoidSet = new Set(avoid.map((value) => value.toLowerCase()));
+      const angles = [
+        ["The one decision that changes the outcome", "Start with the decision, not the tool."],
+        ["What most people get wrong first", "Name the common failure and repair it."],
+        ["A 10-minute field test", "Show one bounded experiment and its result."],
+        ["The trade-off nobody mentions", "Compare two valid choices honestly."],
+        ["A checklist for the first attempt", "Turn the topic into a repeatable first pass."],
+        ["The question to ask before spending", "Put cost and evidence before action."],
+      ];
+      return Array.from({ length: count }, (_, index) => {
+        const angle = angles[index % angles.length];
+        const topic = `${angle[0]} — ${preferences.niche}`;
+        if (avoidSet.has(topic.toLowerCase())) {
+          return {
+            title: `An evergreen reset for ${preferences.niche}`,
+            hook: `A broader, useful angle when the specific topic is off-limits.`,
+            angle: "Offer a safe evergreen alternative instead of repeating an avoided topic.",
+            audienceFit: `For ${preferences.audience || "a new viewer"} who needs the basics.`,
+            durationSeconds: duration,
+            contentGoal: preferences.contentGoal,
+            prompt: `Make a ${format === "short" ? "short" : "long-form"} video about ${preferences.niche} for ${preferences.audience}. Keep the tone ${preferences.tone}. Use only demo evidence and do not invent metrics.`,
+            outline:
+              format === "short"
+                ? ["Open with the reset question.", "Give one concrete first step.", "Close with a simple next action."]
+                : [
+                    "Open with the reset question.",
+                    "Explain the trade-off.",
+                    "Walk through a first attempt.",
+                    "List the research gaps.",
+                    "Close with a next action.",
+                  ],
+            evidenceIds: evidence.slice(0, 2).map((item) => item.id),
+            evidenceClass: "demo" as const,
+            limitations: [
+              "Demo content: no live trend provider was queried.",
+              "Popularity is not a factual claim about the video script.",
+            ],
+          };
+        }
+        const evidenceIds = evidence.slice(index, index + 2).map((item) => item.id);
+        return {
+          title: topic,
+          hook: `A direct opening: ${angle[1]}`,
+          angle: `${angle[1]} This angle is original to this demo batch and is not copied from a provider title.`,
+          audienceFit: `For ${preferences.audience || "a curious viewer"} in ${preferences.region}.`,
+          durationSeconds: duration,
+          contentGoal: preferences.contentGoal,
+          prompt: `Make a ${format === "short" ? "short" : "long-form"} video about "${topic}" for ${preferences.audience}. Tone: ${preferences.tone}. Use the supplied demo evidence only as topic inspiration, not as fact-checking.`,
+          outline:
+            format === "short"
+              ? [
+                  `Hook: ${angle[1]}`,
+                  `One concrete example about ${preferences.niche}.`,
+                  "A clear takeaway the viewer can use today.",
+                ]
+              : [
+                  `Central question: ${angle[0]}?`,
+                  `Viewer takeaway: ${angle[1]}`,
+                  "Chapter 1: the setup and the common mistake.",
+                  "Chapter 2: a bounded test or comparison.",
+                  "Chapter 3: what the evidence does and does not show.",
+                  "Research gaps and visual opportunities.",
+                  "A related short-form concept.",
+                ],
+          evidenceIds,
+          evidenceClass: "demo" as const,
+          limitations: [
+            "Demo content: no live trends, metrics, or provider quota were used.",
+            "A source about topic popularity is not evidence that script claims are true.",
+          ],
+        };
+      });
+    },
+
+    async translate({ text, language, glossary }) {
+      const label = LANGUAGE_LABELS[language] ?? language;
+      const words = text.trim().split(/\s+/).filter(Boolean).length;
+      return {
+        text: `[${label} · demo] ${text}`,
+        glossary: glossary.filter((term) => text.toLowerCase().includes(term.toLowerCase())),
+        timingSeconds: Math.max(1, Math.round((words / 2.5) * 10) / 10),
+      };
+    },
+
+    async publish(input) {
+      const id = `fake_post_${hash(
+        `${input.accountRef}:${input.fingerprint}:${input.scheduledAt}:${input.title}`,
+      )}`;
+      return {
+        postId: id,
+        url: `https://example.invalid/fake-publish/${id}`,
+      };
+    },
+
+    async analytics(_postId, now) {
+      const observedAt = new Date(now).toISOString();
+      const windowStart = new Date(now - 7 * 24 * 60 * 60 * 1000).toISOString();
+      const definition = "Demo only: no real account was queried; this is not public performance evidence.";
+      const observations: AnalyticsObservation[] = [
+        {
+          metric: "views",
+          value: 0,
+          definition,
+          windowStart,
+          windowEnd: observedAt,
+          observedAt,
+          demo: true,
+        },
+        {
+          metric: "likes",
+          value: 0,
+          definition,
+          windowStart,
+          windowEnd: observedAt,
+          observedAt,
+          demo: true,
+        },
+        {
+          metric: "comments",
+          value: 0,
+          definition,
+          windowStart,
+          windowEnd: observedAt,
+          observedAt,
+          demo: true,
+        },
+      ];
+      return observations;
+    },
+  };
+}

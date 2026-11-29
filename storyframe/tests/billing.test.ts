@@ -1,0 +1,273 @@
+import { createHmac, randomUUID } from "node:crypto";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type {
+  BillingCheckoutResponse,
+  BillingStateResponse,
+} from "../shared/billing-contract";
+import { USER_A, USER_B } from "./fake-supabase";
+import { apiRequest, startTestServer, type TestApp } from "./server-helpers";
+import { createBillingService, type BillingStore } from "../server/billing";
+import { DEFAULT_BILLING_PLANS } from "../server/billing-plans";
+import { createFakeBillingProvider } from "../server/fake-billing";
+
+const SECRET = "TEST_ONLY_FAKE_BILLING_WEBHOOK_SECRET";
+
+function event(type: string, data: Record<string, unknown>, id = randomUUID()): string {
+  return JSON.stringify({
+    id: `evt_${id}`,
+    type,
+    created_at: new Date().toISOString(),
+    data,
+  });
+}
+
+function signature(raw: string): string {
+  return `sha256=${createHmac("sha256", SECRET).update(raw, "utf8").digest("hex")}`;
+}
+
+async function postWebhook(app: TestApp, raw: string): Promise<Response> {
+  return fetch(`${app.url}/api/billing/webhook`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "x-storyframe-signature": signature(raw),
+    },
+    body: raw,
+  });
+}
+
+async function subscribe(app: TestApp, planId = "creator"): Promise<BillingCheckoutResponse> {
+  const response = await apiRequest(
+    app.url,
+    "/api/billing/checkout",
+    {
+      method: "POST",
+      headers: { "Idempotency-Key": `billing-${planId}-1` },
+      body: JSON.stringify({ planId, term: "month", seats: 1 }),
+    },
+    USER_A.token,
+  );
+  expect(response.status).toBe(201);
+  return (await response.json()) as BillingCheckoutResponse;
+}
+
+describe("billing plans and fake checkout", () => {
+  let app: TestApp;
+
+  beforeEach(async () => {
+    app = await startTestServer();
+  });
+
+  afterEach(async () => {
+    await app.close();
+  });
+
+  it("returns the provisional plan catalog only to a signed-in account", async () => {
+    const anonymous = await apiRequest(app.url, "/api/billing/plans", {}, null);
+    expect(anonymous.status).toBe(401);
+
+    const response = await apiRequest(app.url, "/api/billing/plans");
+    expect(response.status).toBe(200);
+    const body = (await response.json()) as {
+      ok: true;
+      plans: { id: string; prices: { month: number; year: number }; provisional: boolean }[];
+      fakeProvider: boolean;
+    };
+    expect(body.fakeProvider).toBe(true);
+    expect(body.plans.map((plan) => plan.id)).toEqual(["creator", "pro", "studio"]);
+    expect(body.plans.map((plan) => plan.prices.month)).toEqual([29, 79, 199]);
+    expect(body.plans.map((plan) => plan.prices.year)).toEqual([290, 790, 1990]);
+    expect(body.plans.every((plan) => plan.provisional)).toBe(true);
+  });
+
+  it("creates one idempotent fake checkout and validates seats", async () => {
+    const first = await subscribe(app);
+    expect(first.replayed).toBe(false);
+    expect(first.checkout).toMatchObject({
+      planId: "creator",
+      term: "month",
+      seats: 1,
+      amountUsd: 29,
+      status: "pending",
+    });
+    expect(first.checkout.checkoutUrl).toContain("/api/billing/fake-checkout/");
+
+    const replay = await apiRequest(
+      app.url,
+      "/api/billing/checkout",
+      {
+        method: "POST",
+        headers: { "Idempotency-Key": "billing-creator-1" },
+        body: JSON.stringify({ planId: "creator", term: "month", seats: 1 }),
+      },
+      USER_A.token,
+    );
+    expect(replay.status).toBe(200);
+    const replayBody = (await replay.json()) as BillingCheckoutResponse;
+    expect(replayBody.replayed).toBe(true);
+    expect(replayBody.checkout.id).toBe(first.checkout.id);
+    expect(app.supabase.billingCheckouts).toHaveLength(1);
+
+    const tooManySeats = await apiRequest(
+      app.url,
+      "/api/billing/checkout",
+      {
+        method: "POST",
+        headers: { "Idempotency-Key": "billing-creator-seats-1" },
+        body: JSON.stringify({ planId: "creator", term: "month", seats: 2 }),
+      },
+      USER_A.token,
+    );
+    expect(tooManySeats.status).toBe(400);
+    expect((await tooManySeats.json()) as { error?: { code?: string } }).toMatchObject({
+      error: { code: "INVALID_BILLING_SEATS" },
+    });
+  });
+
+  it("activates entitlements only from a verified, idempotent webhook", async () => {
+    const checkout = await subscribe(app);
+    const raw = event("checkout.session.completed", {
+      providerSessionId: `fake_cs_${checkout.checkout.id}`,
+    });
+
+    const invalid = await fetch(`${app.url}/api/billing/webhook`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "x-storyframe-signature": "sha256=bad" },
+      body: raw,
+    });
+    expect(invalid.status).toBe(401);
+    const before = await apiRequest(app.url, "/api/billing/subscription");
+    expect(((await before.json()) as BillingStateResponse).subscription).toBeNull();
+
+    const accepted = await postWebhook(app, raw);
+    expect(accepted.status).toBe(200);
+    expect(await accepted.json()).toMatchObject({ ok: true, processed: true, duplicate: false });
+
+    const response = await apiRequest(app.url, "/api/billing/subscription");
+    const state = (await response.json()) as BillingStateResponse;
+    expect(state.subscription).toMatchObject({
+      planId: "creator",
+      planName: "Creator",
+      term: "month",
+      status: "active",
+      seats: 1,
+      cancelAtPeriodEnd: false,
+    });
+    expect(state.usage).toMatchObject({ renderCreditsUsed: 0, renderCreditsLimit: 120 });
+
+    const duplicate = await postWebhook(app, raw);
+    expect(await duplicate.json()).toMatchObject({ processed: true, duplicate: true });
+    expect(app.supabase.billingSubscriptions).toHaveLength(1);
+
+    const otherAccount = await apiRequest(
+      app.url,
+      "/api/billing/subscription",
+      {},
+      USER_B.token,
+    );
+    expect(((await otherAccount.json()) as BillingStateResponse).subscription).toBeNull();
+  });
+
+  it("completes a fake checkout through the signed server path, not a browser success claim", async () => {
+    const checkout = await subscribe(app);
+    const completed = await apiRequest(
+      app.url,
+      `/api/billing/fake-checkout/${checkout.checkout.id}/complete`,
+      { method: "POST" },
+      USER_A.token,
+    );
+    expect(completed.status).toBe(200);
+    const state = (await completed.json()) as BillingStateResponse;
+    expect(state.subscription).toMatchObject({ planId: "creator", status: "active" });
+    expect(state.fakeProvider).toBe(true);
+    expect(app.supabase.billingSubscriptions).toHaveLength(1);
+
+    const replay = await apiRequest(
+      app.url,
+      `/api/billing/fake-checkout/${checkout.checkout.id}/complete`,
+      { method: "POST" },
+      USER_A.token,
+    );
+    expect(replay.status).toBe(200);
+    expect(app.supabase.billingSubscriptions).toHaveLength(1);
+  });
+
+  it("handles payment failure, cancellation, and deletion without a browser success claim", async () => {
+    const checkout = await subscribe(app);
+    const completed = event("checkout.session.completed", {
+      providerSessionId: `fake_cs_${checkout.checkout.id}`,
+    });
+    expect((await postWebhook(app, completed)).status).toBe(200);
+
+    const subscriptionId = String(app.supabase.billingSubscriptions[0]?.provider_subscription_id);
+    const failed = event("invoice.payment_failed", { providerSubscriptionId: subscriptionId });
+    expect((await postWebhook(app, failed)).status).toBe(200);
+    let response = await apiRequest(app.url, "/api/billing/subscription");
+    expect(((await response.json()) as BillingStateResponse).subscription?.status).toBe("past_due");
+
+    const canceled = await apiRequest(
+      app.url,
+      "/api/billing/subscription/cancel",
+      { method: "POST" },
+      USER_A.token,
+    );
+    expect(canceled.status).toBe(200);
+    expect(((await canceled.json()) as { subscription: { cancelAtPeriodEnd: boolean } }).subscription.cancelAtPeriodEnd).toBe(true);
+
+    const deleted = event("customer.subscription.deleted", { providerSubscriptionId: subscriptionId });
+    expect((await postWebhook(app, deleted)).status).toBe(200);
+    response = await apiRequest(app.url, "/api/billing/subscription");
+    expect(((await response.json()) as BillingStateResponse).subscription?.status).toBe("canceled");
+  });
+});
+
+describe("billing entitlement guards", () => {
+  it("blocks a render that would cross the period allowance and an oversized batch", async () => {
+    const store: BillingStore = {
+      getSubscription: vi.fn(async () => ({
+        ownerId: "user-guard",
+        planId: "creator" as const,
+        term: "month" as const,
+        status: "active" as const,
+        seats: 1,
+        currentPeriodStart: "2026-11-01T00:00:00.000Z",
+        currentPeriodEnd: "2026-12-01T00:00:00.000Z",
+        cancelAtPeriodEnd: false,
+        provider: "fake",
+        providerCustomerId: null,
+        providerSubscriptionId: "fake_sub_guard",
+        createdAt: "2026-11-01T00:00:00.000Z",
+        updatedAt: "2026-11-01T00:00:00.000Z",
+      })),
+      findSubscriptionByProviderId: vi.fn(async () => null),
+      findCheckout: vi.fn(async () => null),
+      findCheckoutByKey: vi.fn(async () => null),
+      findCheckoutByProviderSession: vi.fn(async () => null),
+      createCheckout: vi.fn(async (row) => row),
+      completeCheckout: vi.fn(async () => true),
+      upsertSubscription: vi.fn(async () => undefined),
+      recordEvent: vi.fn(async () => true),
+      eventProcessed: vi.fn(async () => false),
+      markEventProcessed: vi.fn(async () => undefined),
+      renderCreditsSince: vi.fn(async () => 120),
+    };
+    const service = createBillingService({
+      store,
+      plans: DEFAULT_BILLING_PLANS.map((plan) => ({ ...plan })),
+      provider: createFakeBillingProvider({
+        webhookSecret: SECRET,
+        checkoutBaseUrl: "https://storyframe.test",
+      }),
+      webhookSecret: SECRET,
+    });
+
+    await expect(service.assertRenderAllowance("user-guard", 1)).rejects.toMatchObject({
+      status: 429,
+      code: "BILLING_RENDER_QUOTA_EXCEEDED",
+    });
+    await expect(service.assertBatchSize("user-guard", 4)).rejects.toMatchObject({
+      status: 400,
+      code: "BILLING_BATCH_LIMIT",
+    });
+  });
+});

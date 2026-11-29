@@ -137,6 +137,51 @@ const requiredColumns: RequiredColumn[] = [
     column: "variant_index",
     migration: "20261127130000_allow_ad_concept_variants.sql",
   },
+  {
+    table: "footage_sources",
+    column: "audio_channels",
+    migration: "20261128130000_add_footage_transcripts.sql",
+  },
+  {
+    table: "footage_transcripts",
+    column: "current_revision",
+    migration: "20261128130000_add_footage_transcripts.sql",
+  },
+  {
+    table: "footage_transcript_revisions",
+    column: "body",
+    migration: "20261128130000_add_footage_transcripts.sql",
+  },
+  {
+    table: "footage_transcription_usage",
+    column: "idempotency_key",
+    migration: "20261128130000_add_footage_transcripts.sql",
+  },
+  {
+    table: "footage_clip_proposals",
+    column: "transcript_revision",
+    migration: "20261128140000_add_footage_clip_proposals.sql",
+  },
+  {
+    table: "render_snapshots",
+    column: "footage_id",
+    migration: "20261128150000_add_footage_clip_exports.sql",
+  },
+  {
+    table: "render_snapshots",
+    column: "captions_srt",
+    migration: "20261128150000_add_footage_clip_exports.sql",
+  },
+  {
+    table: "edit_plans",
+    column: "base_fingerprint",
+    migration: "20261128160000_add_edit_plans.sql",
+  },
+  {
+    table: "account_credit_ledger",
+    column: "amount",
+    migration: "20261128170000_add_account_credits.sql",
+  },
 ];
 
 // The spend views are intentionally not columns on a table, so they need their
@@ -151,6 +196,7 @@ const requiredViews = [
   { name: "project_spend_breakdown", migration: spendProvenanceMigration },
   { name: "project_r2_storage", migration: r2AccountingMigration },
   { name: "project_r2_operations", migration: r2AccountingMigration },
+  { name: "project_credit_summary", migration: "20261128170000_add_account_credits.sql" },
 ];
 
 const supabaseUrl = value("SUPABASE_URL")?.replace(/\/+$/, "") ?? null;

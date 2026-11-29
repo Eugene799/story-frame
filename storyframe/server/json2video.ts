@@ -62,10 +62,20 @@ export class Json2VideoError extends ApiError {
 export interface Json2VideoVisualElement {
   type: "image" | "video";
   src: string;
-  duration: -2;
+  /** -2 fills the scene; a positive value is a trimmed clip length. */
+  duration: number;
+  /** Source offset in seconds, used by the Phase 12D clip export. */
+  seek?: number;
   resize: "cover";
   position: "center-center";
   muted?: true;
+}
+
+/** Movie-level burned-in captions supplied as SRT/VTT/ASS text. */
+export interface Json2VideoSubtitlesElement {
+  type: "subtitles";
+  captions: string;
+  language?: string;
 }
 
 export interface Json2VideoTextElement {
@@ -100,7 +110,8 @@ export type Json2VideoElement =
   | Json2VideoVisualElement
   | Json2VideoTextElement
   | Json2VideoImageElement
-  | Json2VideoAudioElement;
+  | Json2VideoAudioElement
+  | Json2VideoSubtitlesElement;
 
 export interface Json2VideoScene {
   duration: number;

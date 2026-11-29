@@ -10,7 +10,7 @@ import {
   type FakeSupabase,
   type FakeSupabaseOptions,
 } from "./fake-supabase";
-import { startFakeR2, type FakeR2 } from "./fake-r2";
+import { startFakeR2, type FakeR2, type FakeR2Options } from "./fake-r2";
 
 /** Fake Ollama key. Not a real credential. */
 export const FAKE_KEY = "TEST_ONLY_FAKE_OLLAMA_KEY";
@@ -40,11 +40,12 @@ export async function startTestServer(
   options: Omit<ServerOptions, "env"> & {
     env?: NodeJS.ProcessEnv;
     supabase?: FakeSupabaseOptions;
+    r2?: FakeR2Options;
   } = {},
 ): Promise<TestApp> {
-  const { supabase: supabaseOptions, ...serverOptions } = options;
+  const { supabase: supabaseOptions, r2: r2Options, ...serverOptions } = options;
   const supabase = await startFakeSupabase(supabaseOptions);
-  const r2 = await startFakeR2();
+  const r2 = await startFakeR2("storyframe-test-media", r2Options);
   const server = createStoryframeServer({
     ...serverOptions,
     env: {
@@ -59,6 +60,9 @@ export async function startTestServer(
       R2_SECRET_ACCESS_KEY: "test-secret-access-key",
       MEDIA_SWEEP_INTERVAL_MS: "0",
       IMAGE_PENDING_SWEEP_INTERVAL_MS: "0",
+      BILLING_FAKE_PROVIDER: "true",
+      BILLING_WEBHOOK_SECRET: "TEST_ONLY_FAKE_BILLING_WEBHOOK_SECRET",
+      APP_ORIGIN: "https://storyframe.test",
       ...serverOptions.env,
     },
   });

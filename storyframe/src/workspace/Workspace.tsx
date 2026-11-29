@@ -1,6 +1,8 @@
 import { useEffect, useState } from "react";
 import type { ProjectRecord, ProjectSummary, ProjectType } from "../../shared/project-contract";
 import { AiRequestError, createProject, getProject, listProjects } from "../api";
+import { BillingPanel } from "./BillingPanel";
+import { StudioPanel } from "./StudioPanel";
 import { CatalogPanel } from "./CatalogPanel";
 import { ProjectEditor } from "./ProjectEditor";
 import { PROJECT_TYPE_LABELS, createDocument } from "./model";
@@ -27,6 +29,8 @@ export function Workspace({ getAccessToken, onBusyChange }: WorkspaceProps) {
   const [creating, setCreating] = useState(false);
   const [openingId, setOpeningId] = useState<string | null>(null);
   const [showCatalog, setShowCatalog] = useState(false);
+  const [showBilling, setShowBilling] = useState(false);
+  const [showStudio, setShowStudio] = useState(false);
 
   async function refresh() {
     try {
@@ -149,7 +153,36 @@ export function Workspace({ getAccessToken, onBusyChange }: WorkspaceProps) {
           <button type="button" className="button-secondary" onClick={() => setShowCatalog(true)}>
             Open product catalog
           </button>
+          <button
+            type="button"
+            className="button-secondary"
+            aria-expanded={showBilling}
+            onClick={() => setShowBilling((shown) => !shown)}
+          >
+            {showBilling ? "Hide plans & billing" : "Plans & billing"}
+          </button>
+          <button
+            type="button"
+            className="button-secondary"
+            aria-expanded={showStudio}
+            onClick={() => setShowStudio((shown) => !shown)}
+          >
+            {showStudio ? "Hide studio" : "Discover & studio"}
+          </button>
         </div>
+
+        {showBilling && <BillingPanel getAccessToken={getAccessToken} onBusyChange={onBusyChange} />}
+        {showStudio && (
+          <StudioPanel
+            getAccessToken={getAccessToken}
+            onBusyChange={onBusyChange}
+            onProjectCreated={(created) => {
+              setProject(created);
+              setShowStudio(false);
+              void refresh();
+            }}
+          />
+        )}
 
         <div className="create-row">
           <label className="field" htmlFor="create-type">

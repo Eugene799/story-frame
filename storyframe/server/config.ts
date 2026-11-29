@@ -1,5 +1,6 @@
 import { resolveModels, type ResolvedModel } from "./models";
 import { loadMediaLimits, type MediaLimits } from "./media";
+import { FOOTAGE_MAX_SECONDS } from "../shared/footage-contract";
 import { loadStockLimits, type StockLimits } from "./stock";
 import { resolveVideoResolution } from "./json2video";
 import type { VideoLimits } from "./video-exports";
@@ -11,6 +12,9 @@ import {
   type ResolvedPlanningRoute,
 } from "./planning";
 import type { R2Config } from "./r2";
+
+/** Keep the source readable after the provider call can no longer run. */
+const FOOTAGE_TRANSCRIPTION_SOURCE_URL_MARGIN_MS = 60_000;
 
 export interface AppConfig {
   apiKey: string | null;
@@ -30,6 +34,20 @@ export interface AppConfig {
   models: ResolvedModel[];
   r2: R2Config | null;
   media: MediaLimits;
+  /** Phase 12A ingest bounds. The video byte cap is the storage bound too. */
+  footage: {
+    maxSeconds: number;
+    maxBytes: number;
+    streamTimeoutMs: number;
+  };
+  /** Phase 12B transcription bounds and rolling per-account guard. */
+  footageTranscription: {
+    timeoutMs: number;
+    sourceUrlSeconds: number;
+    dailyMinutes: number;
+    dailyUsd: number;
+    usageWindowMs: number;
+  };
   /** Phase 6 provider keys, cache windows, and import bounds. */
   stock: StockLimits;
   /** Phase 7 generation bounds, polling, and the per-user spending guard. */
@@ -159,6 +177,13 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
   );
 
   const media = loadMediaLimits(env);
+  const footageTranscriptionTimeoutMs = intEnv(
+    env,
+    "FOOTAGE_TRANSCRIPTION_TIMEOUT_MS",
+    300_000,
+    30_000,
+    600_000,
+  );
 
   return {
     apiKey: stringEnv(env, "OLLAMA_API_KEY"),
@@ -178,6 +203,24 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     models: resolveModels(env),
     r2: r2Config(env),
     media,
+    footage: {
+      // A source is also a trim input, so the video cap and its own duration
+      // ceiling both apply before any provider is called.
+      maxSeconds: intEnv(env, "FOOTAGE_MAX_SECONDS", FOOTAGE_MAX_SECONDS, 1, FOOTAGE_MAX_SECONDS),
+      maxBytes: media.videoBytes,
+      streamTimeoutMs: intEnv(env, "FOOTAGE_STREAM_TIMEOUT_MS", 120_000, 10_000, 600_000),
+    },
+    footageTranscription: {
+      timeoutMs: footageTranscriptionTimeoutMs,
+      sourceUrlSeconds: Math.ceil(
+        (footageTranscriptionTimeoutMs + FOOTAGE_TRANSCRIPTION_SOURCE_URL_MARGIN_MS) / 1000,
+      ),
+      // Conservative rolling defaults; zero disables that dimension. A 10-minute
+      // stereo source costs about $0.086, so the minute cap bites first.
+      dailyMinutes: intEnv(env, "FOOTAGE_TRANSCRIPTION_DAILY_MINUTES", 60, 0, 100_000),
+      dailyUsd: usdEnv(env, "FOOTAGE_TRANSCRIPTION_DAILY_USD", 1, 0, 10_000),
+      usageWindowMs: 24 * 60 * 60 * 1000,
+    },
     stock: loadStockLimits(env, media),
     image: {
       pollIntervalMs: intEnv(env, "IMAGE_POLL_INTERVAL_MS", 1500, 100, 10000),

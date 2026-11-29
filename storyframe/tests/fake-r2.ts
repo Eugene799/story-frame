@@ -11,11 +11,18 @@ export interface FakeR2Object {
   contentType: string;
 }
 
+export interface FakeR2Options {
+  /** Return a corrupted slice for byte ranges that start past the object head. */
+  corruptRanges?: boolean;
+}
+
 export interface FakeR2 {
   url: string;
   bucket: string;
   objects: Map<string, FakeR2Object>;
   puts: number;
+  gets: number;
+  rangeGets: number;
   close: () => Promise<void>;
 }
 
@@ -23,9 +30,14 @@ function xmlEscape(value: string): string {
   return value.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 }
 
-export async function startFakeR2(bucket = "storyframe-test-media"): Promise<FakeR2> {
+export async function startFakeR2(
+  bucket = "storyframe-test-media",
+  options: FakeR2Options = {},
+): Promise<FakeR2> {
   const objects = new Map<string, FakeR2Object>();
   let puts = 0;
+  let gets = 0;
+  let rangeGets = 0;
 
   const server = createServer(async (request, response) => {
     const url = new URL(request.url ?? "/", "http://localhost");
@@ -70,6 +82,24 @@ export async function startFakeR2(bucket = "storyframe-test-media"): Promise<Fak
     const key = decodeURIComponent(url.pathname.slice(prefix.length));
 
     if (request.method === "PUT") {
+      // S3 CopyObject: the destination is written by the server, not by a
+      // presigned upload, and the source bytes are preserved exactly.
+      const copySource = request.headers["x-amz-copy-source"];
+      if (typeof copySource === "string") {
+        const decoded = decodeURIComponent(copySource);
+        const sourcePrefix = `/${bucket}/`;
+        const source = decoded.startsWith(sourcePrefix)
+          ? objects.get(decoded.slice(sourcePrefix.length))
+          : undefined;
+        if (!source) {
+          response.writeHead(404).end();
+          return;
+        }
+        objects.set(key, { body: Buffer.from(source.body), contentType: source.contentType });
+        response.writeHead(200, { "Content-Type": "application/xml" }).end("<CopyObjectResult/>");
+        return;
+      }
+
       const chunks: Buffer[] = [];
       for await (const chunk of request) chunks.push(Buffer.from(chunk));
       objects.set(key, {
@@ -105,7 +135,13 @@ export async function startFakeR2(bucket = "storyframe-test-media"): Promise<Fak
         if (match) {
           const start = Number(match[1]);
           const end = match[2] ? Math.min(Number(match[2]), object.body.length - 1) : object.body.length - 1;
-          const slice = object.body.subarray(start, end + 1);
+          const slice = Buffer.from(object.body.subarray(start, end + 1));
+          rangeGets += 1;
+          // Large slices only: the box probe reads small headers at offsets and
+          // must keep working, while the 64 KiB verification slice must not.
+          if (options.corruptRanges && start > 0 && slice.length >= 1024) {
+            slice[slice.length - 1] ^= 0xff;
+          }
           response
             .writeHead(206, {
               "Content-Length": String(slice.length),
@@ -116,6 +152,7 @@ export async function startFakeR2(bucket = "storyframe-test-media"): Promise<Fak
           return;
         }
       }
+      gets += 1;
       response.writeHead(200, { "Content-Length": String(object.body.length) }).end(object.body);
       return;
     }
@@ -138,6 +175,12 @@ export async function startFakeR2(bucket = "storyframe-test-media"): Promise<Fak
     objects,
     get puts() {
       return puts;
+    },
+    get gets() {
+      return gets;
+    },
+    get rangeGets() {
+      return rangeGets;
     },
     close: () =>
       new Promise<void>((resolve, reject) => {
