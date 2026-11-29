@@ -310,6 +310,54 @@ describe("studio fake expansion", () => {
     expect(variant.glossary).toContain("home coffee");
   });
 
+  it("imports a pre-long-form backup with its project-only checksum", async () => {
+    // Fixed fixture: a schema-1 export from before longForm was added. The
+    // checksum deliberately covers the project payload alone.
+    const legacyBundle: BackupBundle = {
+      schemaVersion: 1,
+      exportedAt: "2026-01-01T00:00:00.000Z",
+      checksum: "45ad7e9b5ae1e50500b82d63a4f517ead0b48ce50303684bca8952cfa169c8c1",
+      appVersion: "storyframe-fake-0",
+      project: {
+        title: "Legacy backup",
+        projectType: "story",
+        schemaVersion: 2,
+        document: {
+          schemaVersion: 2,
+          summary: "Imported from before long-form plans existed.",
+          brief: {
+            topic: "",
+            audience: "",
+            goal: "",
+            mode: "fiction",
+            targetDurationSeconds: 60,
+            tone: "Warm",
+            preset: "Story short",
+            voicePreference: "warm",
+            planningBudgetUsd: 0,
+          },
+          scenes: [],
+        },
+      },
+      media: [],
+      mediaBytesIncluded: true,
+      warnings: [],
+    };
+
+    const imported = await apiRequest(app.url, "/api/studio/backups/import", {
+      method: "POST",
+      body: JSON.stringify(legacyBundle),
+    });
+    expect(imported.status).toBe(201);
+    const project = ((await imported.json()) as { project: ProjectRecord }).project;
+    expect(project.title).toBe("Legacy backup");
+    expect(project.document.scenes).toEqual([]);
+
+    const planResponse = await apiRequest(app.url, `/api/studio/projects/${project.id}/long-form`);
+    expect(planResponse.status).toBe(200);
+    expect(((await planResponse.json()) as { plan: unknown }).plan).toBeNull();
+  });
+
   it("includes referenced media bytes in a backup and restores them with the project", async () => {
     const project = await createProject(app);
     const media = await uploadImage(app, project.id);

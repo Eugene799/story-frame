@@ -114,7 +114,7 @@ export interface BackupLongFormPlan {
 export interface BackupBundle {
   schemaVersion: 1;
   exportedAt: string;
-  /** Covers the project and long-form plan; legacy backups without a plan use the project-only form. */
+  /** Covers the project and long-form plan; pre-Phase 18 backups use the project-only form. */
   checksum: string;
   appVersion: string;
   project: {

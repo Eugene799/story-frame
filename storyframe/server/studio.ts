@@ -97,6 +97,11 @@ function fingerprint(value: unknown): string {
   return createHash("sha256").update(canonical(value)).digest("hex");
 }
 
+/** Binds the restorable project state to one checksum for new exports. */
+function backupChecksum(project: unknown, longForm: unknown): string {
+  return fingerprint({ project, longForm: longForm ?? null });
+}
+
 function canonical(value: unknown): string {
   if (Array.isArray(value)) return `[${value.map(canonical).join(",")}]`;
   if (isRecord(value)) {
@@ -714,10 +719,7 @@ export function createStudioService(input: {
     const bundle: BackupBundle = {
       schemaVersion: 1,
       exportedAt: stamp(),
-      // The checksum covers both halves of the restorable state. Backups from
-      // before long-form support have no `longForm` field and keep their
-      // project-only checksum; import accepts that legacy form explicitly.
-      checksum: fingerprint({ project: projectPart, longForm }),
+      checksum: backupChecksum(projectPart, longForm),
       appVersion: "storyframe-fake-1",
       project: projectPart,
       media,
@@ -843,10 +845,12 @@ export function createStudioService(input: {
       throw new ApiError(400, "INVALID_BACKUP", "A schemaVersion 1 backup bundle is required.");
     }
     const projectPart = body.project;
-    const checksumPayload = { project: projectPart, longForm: body.longForm ?? null };
-    const checksumMatches = fingerprint(checksumPayload) === body.checksum;
-    const legacyChecksumMatches = body.longForm === undefined && fingerprint(projectPart) === body.checksum;
-    if (!checksumMatches && !legacyChecksumMatches) {
+    const checksumMatches = backupChecksum(projectPart, body.longForm) === body.checksum;
+    // Exports made before long-form support have no `longForm` field and were
+    // checked against the project alone. Keep accepting those downloaded files.
+    const projectOnlyChecksumMatches =
+      body.longForm === undefined && fingerprint(projectPart) === body.checksum;
+    if (!checksumMatches && !projectOnlyChecksumMatches) {
       throw new ApiError(400, "BACKUP_CHECKSUM_MISMATCH", "The backup checksum does not match its project or long-form payload.");
     }
     const projectType = oneOf(projectPart.projectType, "projectType", ["story", "product-ad", "repurpose"] as const);

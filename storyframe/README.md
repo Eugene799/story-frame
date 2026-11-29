@@ -1292,13 +1292,13 @@ fake slices. All external adapters are local and named `fake`:
 - **16A backups:** `GET /api/studio/projects/:id/backup` exports a schema-1 bundle
   with the project document, every referenced scene/logo media file's bytes as
   base64 plus its content type, size, and SHA-256, and `mediaBytesIncluded` true
-  when all references were readable. Import validates the project checksum and
+  when all references were readable. Import validates the bundle checksum and
   each media hash/size, restores the bytes as new ready media under the new
   project, remaps scene asset ids and the product logo, and never overwrites an
-  existing project. The checksum covers the project and its long-form plan when
-  present; backups created before long-form support keep their project-only
-  checksum compatibility. The JSON envelope is bounded at 32 MiB; the normal
-  per-media limits still apply on restore.
+  existing project. New checksums cover the project and its long-form plan;
+  pre-Phase 18 backups have no `longForm` field and keep their original
+  project-only checksum, so earlier exports remain importable. The JSON envelope
+  is bounded at 32 MiB; the normal per-media limits still apply on restore.
 - **16B teams/review:** expiring invitations, roles, revocation, project comments,
   and approvals bound to the exact document fingerprint. `POST /api/studio/team/accept`
   requires the signed-in user's verified email to match the invitation, rejects
