@@ -138,6 +138,10 @@ export function Workspace({ getAccessToken, onBusyChange }: WorkspaceProps) {
         }}
         onSaved={() => void refresh()}
         onBusyChange={onBusyChange}
+        onOpenBilling={() => {
+          setProject(null);
+          setShowBilling(true);
+        }}
       />
     );
   }

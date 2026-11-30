@@ -41,11 +41,13 @@ export async function startTestServer(
     env?: NodeJS.ProcessEnv;
     supabase?: FakeSupabaseOptions;
     r2?: FakeR2Options;
+    /** Reuse another test server's stores so two instances share durable state. */
+    shared?: { supabase: FakeSupabase; r2: FakeR2 };
   } = {},
 ): Promise<TestApp> {
-  const { supabase: supabaseOptions, r2: r2Options, ...serverOptions } = options;
-  const supabase = await startFakeSupabase(supabaseOptions);
-  const r2 = await startFakeR2("storyframe-test-media", r2Options);
+  const { supabase: supabaseOptions, r2: r2Options, shared, ...serverOptions } = options;
+  const supabase = shared?.supabase ?? (await startFakeSupabase(supabaseOptions));
+  const r2 = shared?.r2 ?? (await startFakeR2("storyframe-test-media", r2Options));
   const server = createStoryframeServer({
     ...serverOptions,
     env: {
@@ -82,8 +84,10 @@ export async function startTestServer(
       await new Promise<void>((resolve, reject) => {
         server.close((error) => (error ? reject(error) : resolve()));
       });
-      await supabase.close();
-      await r2.close();
+      if (!shared) {
+        await supabase.close();
+        await r2.close();
+      }
     },
   };
 }

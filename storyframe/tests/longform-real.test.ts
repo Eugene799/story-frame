@@ -101,7 +101,7 @@ interface RealApp extends TestApp {
   holdDeepgram: () => () => void;
 }
 
-async function startRealApp(): Promise<RealApp> {
+async function startRealApp(shared?: Pick<TestApp, "supabase" | "r2">): Promise<RealApp> {
   // JSON2Video only accepts https inputs. Sign against an https origin and
   // forward those requests to the local fake bucket.
   let r2Base = "";
@@ -168,6 +168,7 @@ async function startRealApp(): Promise<RealApp> {
 
   const app = await startTestServer({
     fetchImpl,
+    shared,
     env: {
       R2_ENDPOINT: "https://r2.example.test",
       LONG_FORM_PROVIDER: "real",
@@ -386,8 +387,11 @@ describe("real long-form production", () => {
   });
 
   let app: RealApp;
+  let secondApp: RealApp | null = null;
 
   afterEach(async () => {
+    await secondApp?.close();
+    secondApp = null;
     await app?.close();
   });
 
@@ -516,6 +520,51 @@ describe("real long-form production", () => {
 
     // Neither blocked request reached the planning provider.
     expect(app.supabase.usage).toHaveLength(usageRows);
+  });
+
+  it("refuses an assembly on a second server instance until the first releases the durable lease", async () => {
+    app = await startRealApp();
+    const second = await startRealApp({ supabase: app.supabase, r2: app.r2 });
+    secondApp = second;
+
+    const firstProject = await createProject(app);
+    const secondProject = await createProject(app);
+    const firstPlan = await readyPlan(app, firstProject);
+    const secondPlan = await readyPlan(app, secondProject);
+
+    const release = app.holdDeepgram();
+    try {
+      const firstRequest = assembleRequest(app, firstProject, firstPlan.version);
+      // Wait until the first instance owns the durable claim and is parked in
+      // paid narration, so the second request is testing the lease, not timing.
+      const deadline = Date.now() + 5_000;
+      while (app.calls.deepgram === 0) {
+        if (Date.now() > deadline) throw new Error("The first instance never started narration.");
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+
+      const blocked = await assembleRequest(second, secondProject, secondPlan.version);
+      expect(blocked.status).toBe(409);
+      expect(await blocked.json()).toMatchObject({
+        error: { code: "LONG_FORM_ASSEMBLY_IN_FLIGHT" },
+      });
+      // The second instance was refused before it could narrate or render.
+      expect(second.calls.deepgram).toBe(0);
+      expect(second.calls.renderSubmits).toBe(0);
+
+      release();
+      const firstResponse = await firstRequest;
+      expect(firstResponse.status).toBe(200);
+      expect(app.calls.renderSubmits).toBe(1);
+    } finally {
+      release();
+    }
+
+    // The first assembly released its durable claim, so the second instance
+    // can now assemble the other project.
+    const retry = await assembleRequest(second, secondProject, secondPlan.version);
+    expect(retry.status).toBe(200);
+    expect(second.calls.renderSubmits).toBe(1);
   });
 
   it("refuses a second concurrent assembly for the same owner", async () => {

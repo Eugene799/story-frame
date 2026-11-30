@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { emptyDocument } from "../shared/project-defaults";
 import type { ProjectDocumentV2, ProjectRecord } from "../shared/project-contract";
-import type { LongFormPlan } from "../shared/longform-contract";
+import type { LongFormEntitlementResponse, LongFormPlan } from "../shared/longform-contract";
 import type { BackupBundle, TeamMember } from "../shared/studio-contract";
 import { USER_A, USER_B } from "./fake-supabase";
 import { apiRequest, startTestServer, type TestApp } from "./server-helpers";
@@ -45,6 +45,7 @@ async function plan(
   app: TestApp,
   project: ProjectRecord,
   input: { chapterCount?: number; targetDurationSeconds?: number; projectVersion?: number } = {},
+  token = USER_A.token,
 ): Promise<LongFormPlan> {
   const response = await apiRequest(
     app.url,
@@ -57,16 +58,23 @@ async function plan(
         targetDurationSeconds: input.targetDurationSeconds ?? 240,
       }),
     },
+    token,
   );
   expect(response.status).toBe(201);
   return ((await response.json()) as { plan: LongFormPlan }).plan;
 }
 
-async function approve(app: TestApp, project: ProjectRecord, planVersion: number): Promise<LongFormPlan> {
+async function approve(
+  app: TestApp,
+  project: ProjectRecord,
+  planVersion: number,
+  token = USER_A.token,
+): Promise<LongFormPlan> {
   const response = await apiRequest(
     app.url,
     `/api/studio/projects/${project.id}/long-form/approve`,
     { method: "POST", body: JSON.stringify({ planVersion }) },
+    token,
   );
   expect(response.status).toBe(200);
   return ((await response.json()) as { plan: LongFormPlan }).plan;
@@ -77,11 +85,13 @@ async function generate(
   project: ProjectRecord,
   chapterId: string,
   planVersion: number,
+  token = USER_A.token,
 ): Promise<Response> {
   return apiRequest(
     app.url,
     `/api/studio/projects/${project.id}/long-form/chapters/${chapterId}/generate`,
     { method: "POST", body: JSON.stringify({ planVersion }) },
+    token,
   );
 }
 
@@ -90,26 +100,95 @@ async function review(
   project: ProjectRecord,
   chapterId: string,
   planVersion: number,
+  token = USER_A.token,
 ): Promise<LongFormPlan> {
   const response = await apiRequest(
     app.url,
     `/api/studio/projects/${project.id}/long-form/chapters/${chapterId}/review`,
     { method: "POST", body: JSON.stringify({ planVersion }) },
+    token,
   );
   expect(response.status).toBe(200);
   return ((await response.json()) as { plan: LongFormPlan }).plan;
 }
 
-async function assemble(app: TestApp, project: ProjectRecord, planVersion: number): Promise<Response> {
+async function assemble(
+  app: TestApp,
+  project: ProjectRecord,
+  planVersion: number,
+  token = USER_A.token,
+): Promise<Response> {
   return apiRequest(
     app.url,
     `/api/studio/projects/${project.id}/long-form/assemble`,
     { method: "POST", body: JSON.stringify({ planVersion }) },
+    token,
   );
 }
 
 async function errorCode(response: Response): Promise<string> {
   return ((await response.json()) as { error?: { code?: string } }).error?.code ?? "";
+}
+
+let subscriptionSequence = 0;
+
+async function subscribe(
+  app: TestApp,
+  token: string,
+  planId: "creator" | "pro",
+  term: "month" | "year" = "month",
+): Promise<void> {
+  subscriptionSequence += 1;
+  const checkout = await apiRequest(
+    app.url,
+    "/api/billing/checkout",
+    {
+      method: "POST",
+      headers: { "Idempotency-Key": `longform-owner-member-${subscriptionSequence}` },
+      body: JSON.stringify({ planId, term, seats: 1 }),
+    },
+    token,
+  );
+  expect(checkout.status).toBe(201);
+  const body = (await checkout.json()) as { checkout: { id: string } };
+  const completed = await apiRequest(
+    app.url,
+    `/api/billing/fake-checkout/${body.checkout.id}/complete`,
+    { method: "POST" },
+    token,
+  );
+  expect(completed.status).toBe(200);
+}
+
+async function addEditor(app: TestApp): Promise<void> {
+  const invite = await apiRequest(app.url, "/api/studio/team/invitations", {
+    method: "POST",
+    body: JSON.stringify({ email: USER_B.email, role: "editor" }),
+  });
+  expect(invite.status).toBe(201);
+  const invitation = ((await invite.json()) as { member: TeamMember & { inviteToken: string } }).member;
+  const accepted = await apiRequest(
+    app.url,
+    "/api/studio/team/accept",
+    { method: "POST", body: JSON.stringify({ token: invitation.inviteToken }) },
+    USER_B.token,
+  );
+  expect(accepted.status).toBe(200);
+}
+
+async function entitlement(
+  app: TestApp,
+  project: ProjectRecord,
+  token = USER_A.token,
+): Promise<LongFormEntitlementResponse> {
+  const response = await apiRequest(
+    app.url,
+    `/api/studio/projects/${project.id}/long-form/entitlement`,
+    {},
+    token,
+  );
+  expect(response.status).toBe(200);
+  return (await response.json()) as LongFormEntitlementResponse;
 }
 
 describe("fake long-form production", () => {
@@ -438,5 +517,124 @@ describe("fake long-form production", () => {
       USER_B.token,
     );
     expect(write.status).toBe(403);
+  });
+
+  it("gates a member's plan, chapter, and assembly on the project owner's Creator plan", async () => {
+    const planProject = await createProject(app);
+    const generateProject = await createProject(app);
+    const assembleProject = await createProject(app);
+    await addEditor(app);
+
+    // Set up generation and assembly before the owner subscribes, so the
+    // owner's later Creator plan is the only thing under test.
+    const generateDraft = await plan(app, generateProject);
+    const approved = await approve(app, generateProject, generateDraft.version);
+    const assemblyDraft = await plan(app, assembleProject);
+    let ready = await approve(app, assembleProject, assemblyDraft.version);
+    for (const chapter of ready.chapters) {
+      const generated = await generate(app, assembleProject, chapter.id, ready.version);
+      expect(generated.status).toBe(200);
+      ready = ((await generated.json()) as { plan: LongFormPlan }).plan;
+    }
+    for (const chapter of ready.chapters) {
+      ready = await review(app, assembleProject, chapter.id, ready.version);
+    }
+
+    // The member has Pro; the project owner has Creator. The owner's plan must
+    // win, so none of the member's long-form actions may start work.
+    await subscribe(app, USER_A.token, "creator");
+    await subscribe(app, USER_B.token, "pro");
+
+    const gate = await entitlement(app, planProject, USER_B.token);
+    expect(gate.callerOwnsProject).toBe(false);
+    expect(gate.entitlement).toMatchObject({
+      allowed: false,
+      planId: "creator",
+      planName: "Creator",
+      reason: "creator",
+    });
+    const ownerGate = await entitlement(app, planProject);
+    expect(ownerGate.callerOwnsProject).toBe(true);
+    expect(ownerGate.entitlement).toMatchObject({ allowed: false, reason: "creator" });
+
+    const planAttempt = await apiRequest(
+      app.url,
+      `/api/studio/projects/${planProject.id}/long-form/plan`,
+      { method: "POST", body: JSON.stringify({ projectVersion: planProject.version }) },
+      USER_B.token,
+    );
+    expect(planAttempt.status).toBe(403);
+    expect(await errorCode(planAttempt)).toBe("BILLING_PLAN_UPGRADE_REQUIRED");
+
+    const generateAttempt = await generate(
+      app,
+      generateProject,
+      approved.chapters[0]!.id,
+      approved.version,
+      USER_B.token,
+    );
+    expect(generateAttempt.status).toBe(403);
+    expect(await errorCode(generateAttempt)).toBe("BILLING_PLAN_UPGRADE_REQUIRED");
+
+    const assembleAttempt = await assemble(app, assembleProject, ready.version, USER_B.token);
+    expect(assembleAttempt.status).toBe(403);
+    expect(await errorCode(assembleAttempt)).toBe("BILLING_PLAN_UPGRADE_REQUIRED");
+    // The entitlement gate runs before the durable assembly claim, so a
+    // refused request never holds the owner's lock.
+    expect(
+      app.supabase.jobLeaseClaims.some(
+        (claim) => claim.name === `long-form-assembly:${USER_A.id}`,
+      ),
+    ).toBe(false);
+  });
+
+  it("uses the project owner's Pro plan for a Creator member", async () => {
+    const project = await createProject(app);
+    await addEditor(app);
+    await subscribe(app, USER_A.token, "pro");
+    await subscribe(app, USER_B.token, "creator");
+
+    const gate = await entitlement(app, project, USER_B.token);
+    expect(gate.callerOwnsProject).toBe(false);
+    expect(gate.entitlement).toMatchObject({
+      allowed: true,
+      planId: "pro",
+      planName: "Pro",
+      reason: null,
+    });
+
+    // The member's own Creator plan must not block work on the owner's Pro
+    // workspace: plan, chapters, review, and assembly all use the owner gate.
+    const draft = await plan(app, project, {}, USER_B.token);
+    let current = await approve(app, project, draft.version, USER_B.token);
+    for (const chapter of current.chapters) {
+      const generated = await generate(app, project, chapter.id, current.version, USER_B.token);
+      expect(generated.status).toBe(200);
+      current = ((await generated.json()) as { plan: LongFormPlan }).plan;
+    }
+    for (const chapter of current.chapters) {
+      current = await review(app, project, chapter.id, current.version, USER_B.token);
+    }
+
+    const assembled = await assemble(app, project, current.version, USER_B.token);
+    expect(assembled.status).toBe(200);
+    const planBody = ((await assembled.json()) as { plan: LongFormPlan }).plan;
+    expect(planBody.status).toBe("assembled");
+  });
+
+  it("reports an unready plan before the owner's Creator gate", async () => {
+    const project = await createProject(app);
+    const draft = await plan(app, project);
+    const approved = await approve(app, project, draft.version);
+    await subscribe(app, USER_A.token, "creator");
+
+    const response = await assemble(app, project, approved.version);
+    expect(response.status).toBe(409);
+    expect(await errorCode(response)).toBe("LONG_FORM_NOT_READY");
+    expect(
+      app.supabase.jobLeaseClaims.some(
+        (claim) => claim.name === `long-form-assembly:${USER_A.id}`,
+      ),
+    ).toBe(false);
   });
 });

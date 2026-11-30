@@ -1524,8 +1524,8 @@ export function createStoryframeServer(options: ServerOptions = {}): Server {
 
   // The whole assembly is owner-exclusive: narration and the render submit
   // both spend, and two concurrent assemblies could each pass the allowance
-  // check before either render is recorded.
-  const longFormAssemblyInFlight = new Set<string>();
+  // check before either render is recorded. The claim lives in `job_leases`
+  // (see jobLeaseFor) so a second server instance is refused too.
 
   // A long-form assembly is a render. Check readiness first, then the owner's
   // allowance before the first paid narration call rather than after the work
@@ -1536,31 +1536,27 @@ export function createStoryframeServer(options: ServerOptions = {}): Server {
       // Readiness is a pure check: an unready plan must report that error even
       // when the owner is busy or out of credits.
       assertLongFormReady(data);
-      if (longFormAssemblyInFlight.has(ownerId)) {
-        throw new HttpError(
-          409,
-          "LONG_FORM_ASSEMBLY_IN_FLIGHT",
-          "Another long-form assembly is already running for this account. Wait for it to finish and retry.",
+      // A retry that already checkpointed its render has nothing new to
+      // spend; re-checking would block completion of work already paid for.
+      if (!data.renderExportId) {
+        // Long-form production is a Pro/Studio entitlement. Check it before
+        // the credit allowance so a Creator with annual credits is refused
+        // by plan, not by quota.
+        await billing?.assertLongFormAllowed(ownerId);
+        await billing?.assertRenderAllowance(
+          ownerId,
+          Math.ceil(data.totalDurationSeconds * VIDEO_CREDITS_PER_SECOND),
         );
       }
-      longFormAssemblyInFlight.add(ownerId);
-      try {
-        // A retry that already checkpointed its render has nothing new to
-        // spend; re-checking would block completion of work already paid for.
-        if (!data.renderExportId) {
-          // Long-form production is a Pro/Studio entitlement. Check it before
-          // the credit allowance so a Creator with annual credits is refused
-          // by plan, not by quota.
-          await billing?.assertLongFormAllowed(ownerId);
-          await billing?.assertRenderAllowance(
-            ownerId,
-            Math.ceil(data.totalDurationSeconds * VIDEO_CREDITS_PER_SECOND),
-          );
-        }
-        return await longFormProduction.assemble(ownerId, project, data, planId, voiceModel, checkpoint);
-      } finally {
-        longFormAssemblyInFlight.delete(ownerId);
-      }
+      // Claim only after readiness and the billing checks: a refused request
+      // must not briefly hold the owner's lock or turn its entitlement/quota
+      // error into LONG_FORM_ASSEMBLY_IN_FLIGHT for a concurrent request.
+      const lease = await claimLongFormAssemblyLease(ownerId);
+      // The claim is renewed while the provider works and released when it
+      // settles, so a crashed instance's lock expires and a retry can take it.
+      return withLeaseRenewal(lease, () =>
+        longFormProduction.assemble(ownerId, project, data, planId, voiceModel, checkpoint),
+      );
     },
   };
 
@@ -1577,6 +1573,10 @@ export function createStoryframeServer(options: ServerOptions = {}): Server {
           assertLongFormAllowed: async (ownerId) => {
             await billing?.assertLongFormAllowed(ownerId);
           },
+          longFormEntitlement: async (ownerId) =>
+            billing
+              ? billing.longFormEntitlement(ownerId)
+              : { allowed: true, planId: null, planName: null, status: null, reason: null },
           backupMedia: studioBackupMedia,
           backupMaxBytes: options.backupBundleMaxBytes,
           now,
@@ -1735,6 +1735,41 @@ export function createStoryframeServer(options: ServerOptions = {}): Server {
       name,
       ttlMs: config.jobs.leaseTtlMs,
     });
+  }
+
+  /**
+   * Claims the owner-exclusive assembly slot. The caller runs readiness and
+   * billing checks first, so a refused request never holds the slot; a live
+   * claim means another request or instance is already assembling for this
+   * account. An unreachable store fails closed before any paid narration.
+   */
+  async function claimLongFormAssemblyLease(ownerId: string): Promise<JobLease> {
+    const lease = jobLeaseFor(`long-form-assembly:${ownerId}`);
+    if (!lease) {
+      throw new HttpError(
+        503,
+        "LONG_FORM_ASSEMBLY_UNAVAILABLE",
+        "The durable assembly lock is not configured, so long-form assembly was not started.",
+      );
+    }
+    try {
+      if (!(await lease.claim())) {
+        throw new HttpError(
+          409,
+          "LONG_FORM_ASSEMBLY_IN_FLIGHT",
+          "Another long-form assembly is already running for this account. Wait for it to finish and retry.",
+        );
+      }
+    } catch (cause) {
+      if (cause instanceof HttpError) throw cause;
+      log.error("[long-form] ASSEMBLY_LEASE_UNAVAILABLE");
+      throw new HttpError(
+        503,
+        "LONG_FORM_ASSEMBLY_UNAVAILABLE",
+        "The durable assembly lock could not be reached, so long-form assembly was not started.",
+      );
+    }
+    return lease;
   }
 
   /**
@@ -3398,6 +3433,13 @@ export function createStoryframeServer(options: ServerOptions = {}): Server {
       if (segments[2] === "long-form") {
         if (segments.length === 3 && method === "GET") {
           sendJson(response, 200, { ok: true, plan: await service.longForm(access, projectId) });
+          return;
+        }
+        if (segments.length === 4 && segments[3] === "entitlement" && method === "GET") {
+          sendJson(response, 200, {
+            ok: true,
+            ...(await service.longFormEntitlement(access, projectId)),
+          });
           return;
         }
         if (segments.length === 4 && segments[3] === "plan" && method === "POST") {

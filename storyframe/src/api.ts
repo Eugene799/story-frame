@@ -27,7 +27,11 @@ import type {
   BillingCheckoutResponse,
   BillingStateResponse,
 } from "../shared/billing-contract";
-import type { LongFormPlan, LongFormPlanInput } from "../shared/longform-contract";
+import type {
+  LongFormEntitlementResponse,
+  LongFormPlan,
+  LongFormPlanInput,
+} from "../shared/longform-contract";
 import type {
   AnalyticsObservation,
   ApiKeyCreated,
@@ -525,6 +529,16 @@ export async function revokeApiKey(accessToken: string, keyId: string): Promise<
     `/api/studio/api-keys/${encodeURIComponent(keyId)}`,
     accessToken,
     { method: "DELETE" },
+  );
+}
+
+export async function getLongFormEntitlement(
+  accessToken: string,
+  projectId: string,
+): Promise<LongFormEntitlementResponse> {
+  return authorizedJson<LongFormEntitlementResponse>(
+    `/api/studio/projects/${projectId}/long-form/entitlement`,
+    accessToken,
   );
 }
 

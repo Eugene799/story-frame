@@ -2,10 +2,15 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { emptyDocument } from "../shared/project-defaults";
-import type { LongFormChapter, LongFormPlan } from "../shared/longform-contract";
+import type {
+  LongFormChapter,
+  LongFormEntitlementResponse,
+  LongFormPlan,
+} from "../shared/longform-contract";
 import type { ProjectRecord } from "../shared/project-contract";
 
 const apiMocks = vi.hoisted(() => ({
+  getLongFormEntitlement: vi.fn(),
   getLongFormPlan: vi.fn(),
   planLongFormProject: vi.fn(),
   approveLongFormOutline: vi.fn(),
@@ -104,8 +109,27 @@ const ASSEMBLED = plan({
   manifestHash: HASH,
 });
 
+function entitlement(
+  overrides: Partial<LongFormEntitlementResponse["entitlement"]> = {},
+  callerOwnsProject = true,
+): LongFormEntitlementResponse {
+  return {
+    ok: true,
+    entitlement: {
+      allowed: true,
+      planId: "pro",
+      planName: "Pro",
+      status: "active",
+      reason: null,
+      ...overrides,
+    },
+    callerOwnsProject,
+  };
+}
+
 describe("LongFormPanel", () => {
   beforeEach(() => {
+    apiMocks.getLongFormEntitlement.mockResolvedValue(entitlement());
     apiMocks.getLongFormPlan.mockResolvedValue(DRAFT);
     apiMocks.planLongFormProject.mockResolvedValue(DRAFT);
     apiMocks.approveLongFormOutline.mockResolvedValue(APPROVED);
@@ -123,7 +147,10 @@ describe("LongFormPanel", () => {
     render(<LongFormPanel project={PROJECT} dirty={false} getAccessToken={async () => "token"} />);
 
     expect(await screen.findByText("1. Opening")).toBeTruthy();
-    fireEvent.click(screen.getByRole("button", { name: "Rebuild outline" }));
+    expect(apiMocks.getLongFormEntitlement).toHaveBeenCalledWith("token", PROJECT.id);
+    const rebuild = await screen.findByRole("button", { name: "Rebuild outline" });
+    await waitFor(() => expect((rebuild as HTMLButtonElement).disabled).toBe(false));
+    fireEvent.click(rebuild);
 
     await waitFor(() =>
       expect(apiMocks.planLongFormProject).toHaveBeenCalledWith("token", PROJECT.id, {
@@ -158,5 +185,57 @@ describe("LongFormPanel", () => {
     expect(await screen.findByText(/Fake assembly complete/)).toBeTruthy();
     expect(screen.getByRole("button", { name: "Fake cut assembled" })).toBeTruthy();
     expect(screen.getByText("reviewed")).toBeTruthy();
+  });
+
+  it("shows an active Creator the Pro/Studio requirement before they start", async () => {
+    apiMocks.getLongFormEntitlement.mockResolvedValue(
+      entitlement({ allowed: false, planId: "creator", planName: "Creator", reason: "creator" }),
+    );
+    const onOpenBilling = vi.fn();
+    render(
+      <LongFormPanel
+        project={PROJECT}
+        dirty={false}
+        getAccessToken={async () => "token"}
+        onOpenBilling={onOpenBilling}
+      />,
+    );
+
+    expect(await screen.findByText("Pro or Studio required")).toBeTruthy();
+    const rebuild = screen.getByRole("button", { name: "Rebuild outline" }) as HTMLButtonElement;
+    expect(rebuild.disabled).toBe(true);
+    fireEvent.click(rebuild);
+    expect(apiMocks.planLongFormProject).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByRole("button", { name: "View plans & billing" }));
+    expect(onOpenBilling).toHaveBeenCalledTimes(1);
+  });
+
+  it("tells a member to ask the owner instead of showing the member's billing", async () => {
+    apiMocks.getLongFormEntitlement.mockResolvedValue(
+      entitlement(
+        { allowed: false, planId: "creator", planName: "Creator", reason: "creator" },
+        false,
+      ),
+    );
+    const onOpenBilling = vi.fn();
+    render(
+      <LongFormPanel
+        project={PROJECT}
+        dirty={false}
+        getAccessToken={async () => "token"}
+        onOpenBilling={onOpenBilling}
+      />,
+    );
+
+    expect(await screen.findByText("Pro or Studio required")).toBeTruthy();
+    expect(
+      screen.getByText("Ask the project owner to upgrade to Pro or Studio."),
+    ).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "View plans & billing" })).toBeNull();
+    const rebuild = screen.getByRole("button", { name: "Rebuild outline" }) as HTMLButtonElement;
+    expect(rebuild.disabled).toBe(true);
+    expect(apiMocks.planLongFormProject).not.toHaveBeenCalled();
+    expect(onOpenBilling).not.toHaveBeenCalled();
   });
 });

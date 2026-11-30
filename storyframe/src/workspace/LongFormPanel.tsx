@@ -1,11 +1,16 @@
 import { useEffect, useState } from "react";
-import type { LongFormPlan } from "../../shared/longform-contract";
+import type {
+  LongFormEntitlement,
+  LongFormEntitlementResponse,
+  LongFormPlan,
+} from "../../shared/longform-contract";
 import type { ProjectRecord } from "../../shared/project-contract";
 import {
   AiRequestError,
   approveLongFormOutline,
   assembleLongFormPlan,
   generateLongFormChapter,
+  getLongFormEntitlement,
   getLongFormPlan,
   planLongFormProject,
   reviewLongFormChapter,
@@ -16,6 +21,7 @@ interface LongFormPanelProps {
   dirty: boolean;
   getAccessToken: () => Promise<string>;
   onBusyChange?: (busy: boolean) => void;
+  onOpenBilling?: () => void;
 }
 
 function messageFor(cause: unknown): string {
@@ -23,8 +29,51 @@ function messageFor(cause: unknown): string {
   return cause instanceof Error ? cause.message : "The request could not be completed.";
 }
 
+interface BillingNotice {
+  title: string;
+  detail: string;
+  memberHint: string;
+}
+
+function billingNoticeFor(
+  entitlement: LongFormEntitlement | null,
+  callerOwnsProject: boolean,
+): BillingNotice | null {
+  if (!entitlement || entitlement.allowed) return null;
+  if (entitlement.reason === "creator") {
+    return {
+      title: "Pro or Studio required",
+      detail: callerOwnsProject
+        ? "Long-form production is available on Pro and Studio. Your Creator plan cannot build, generate, or assemble long-form chapters, even when render credits remain."
+        : "This project is covered by the owner's Creator plan, which does not include long-form production. A member's own plan does not change this project's entitlement.",
+      memberHint: "Ask the project owner to upgrade to Pro or Studio.",
+    };
+  }
+  if (entitlement.reason === "past_due") {
+    return {
+      title: "Payment required",
+      detail: "The project owner's subscription has a failed payment, so long-form production is paused.",
+      memberHint: "Ask the project owner to resolve the workspace billing.",
+    };
+  }
+  if (entitlement.reason === "inactive") {
+    return {
+      title: "Subscription inactive",
+      detail: "The project owner's subscription is not active, so long-form production is paused.",
+      memberHint: "Ask the project owner to choose an active plan.",
+    };
+  }
+  return null;
+}
+
 /** Phase 18 long-form chapter workflow. Fake plans are labeled from plan.demo. */
-export function LongFormPanel({ project, dirty, getAccessToken, onBusyChange }: LongFormPanelProps) {
+export function LongFormPanel({
+  project,
+  dirty,
+  getAccessToken,
+  onBusyChange,
+  onOpenBilling,
+}: LongFormPanelProps) {
   const [plan, setPlan] = useState<LongFormPlan | null>(null);
   const [chapterCount, setChapterCount] = useState(4);
   const [targetDurationSeconds, setTargetDurationSeconds] = useState(240);
@@ -32,6 +81,9 @@ export function LongFormPanel({ project, dirty, getAccessToken, onBusyChange }: 
   const [working, setWorking] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+  const [entitlementView, setEntitlementView] = useState<LongFormEntitlementResponse | null>(null);
+  const [entitlementLoading, setEntitlementLoading] = useState(true);
+  const [entitlementError, setEntitlementError] = useState<string | null>(null);
 
   useEffect(() => {
     let cancelled = false;
@@ -53,6 +105,27 @@ export function LongFormPanel({ project, dirty, getAccessToken, onBusyChange }: 
   }, [getAccessToken, project.id, project.version]);
 
   useEffect(() => {
+    let cancelled = false;
+    setEntitlementLoading(true);
+    void (async () => {
+      try {
+        const loaded = await getLongFormEntitlement(await getAccessToken(), project.id);
+        if (!cancelled) {
+          setEntitlementView(loaded);
+          setEntitlementError(null);
+        }
+      } catch (cause) {
+        if (!cancelled) setEntitlementError(messageFor(cause));
+      } finally {
+        if (!cancelled) setEntitlementLoading(false);
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [getAccessToken, project.id]);
+
+  useEffect(() => {
     onBusyChange?.(working);
   }, [onBusyChange, working]);
 
@@ -62,7 +135,7 @@ export function LongFormPanel({ project, dirty, getAccessToken, onBusyChange }: 
     action: () => Promise<LongFormPlan>,
     success: (next: LongFormPlan) => string,
   ): Promise<void> {
-    if (working || dirty) return;
+    if (working || dirty || actionsBlocked) return;
     setWorking(true);
     setError(null);
     setNotice(null);
@@ -130,6 +203,14 @@ export function LongFormPanel({ project, dirty, getAccessToken, onBusyChange }: 
     );
   }
 
+  // The server resolves the project owner's plan, not the caller's. Mirror
+  // that projection so a member sees the workspace's entitlement, not their
+  // own subscription.
+  const entitlement = entitlementView?.entitlement ?? null;
+  const callerOwnsProject = entitlementView?.callerOwnsProject === true;
+  const actionsBlocked = entitlementLoading || entitlement?.allowed === false;
+  const billingNotice = billingNoticeFor(entitlement, callerOwnsProject);
+
   const allReviewed = Boolean(
     plan &&
       plan.chapters.length > 0 &&
@@ -150,6 +231,32 @@ export function LongFormPanel({ project, dirty, getAccessToken, onBusyChange }: 
           ? "This saved plan is deterministic fake content: no model, narration, or render provider was called."
           : "Build a 3–5 minute chapter outline, approve it, generate each chapter, and assemble the narrated render. The server's configured planning, narration, and render providers are used; tests run the deterministic fake."}
       </p>
+
+      {entitlementLoading && <p className="hint">Checking the project owner's plan...</p>}
+      {entitlementError && (
+        <p className="hint">
+          Could not check the project owner's plan ({entitlementError}). The server will still enforce its
+          billing rules.
+        </p>
+      )}
+      {billingNotice && (
+        <div className="alert" role="alert">
+          <strong>{billingNotice.title}</strong>
+          <p>{billingNotice.detail}</p>
+          {callerOwnsProject ? (
+            onOpenBilling && (
+              <div className="button-row">
+                <button type="button" className="button-small" onClick={onOpenBilling} disabled={dirty}>
+                  View plans &amp; billing
+                </button>
+                {dirty && <span className="hint">Save the project first.</span>}
+              </div>
+            )
+          ) : (
+            <p className="hint">{billingNotice.memberHint}</p>
+          )}
+        </div>
+      )}
 
       {dirty && (
         <div className="alert" role="alert">
@@ -175,7 +282,7 @@ export function LongFormPanel({ project, dirty, getAccessToken, onBusyChange }: 
           <select
             value={chapterCount}
             onChange={(event) => setChapterCount(Number(event.target.value))}
-            disabled={working}
+            disabled={working || actionsBlocked}
           >
             {[3, 4, 5, 6, 7, 8].map((count) => (
               <option key={count} value={count}>
@@ -189,14 +296,14 @@ export function LongFormPanel({ project, dirty, getAccessToken, onBusyChange }: 
           <select
             value={targetDurationSeconds}
             onChange={(event) => setTargetDurationSeconds(Number(event.target.value))}
-            disabled={working}
+            disabled={working || actionsBlocked}
           >
             <option value={180}>3 minutes</option>
             <option value={240}>4 minutes</option>
             <option value={300}>5 minutes</option>
           </select>
         </label>
-        <button type="button" onClick={buildPlan} disabled={working || dirty}>
+        <button type="button" onClick={buildPlan} disabled={working || dirty || actionsBlocked}>
           {working ? "Working..." : plan ? "Rebuild outline" : "Build outline"}
         </button>
       </div>
@@ -230,7 +337,7 @@ export function LongFormPanel({ project, dirty, getAccessToken, onBusyChange }: 
               type="button"
               className="button-secondary"
               onClick={approve}
-              disabled={working || dirty || plan.stale}
+              disabled={working || dirty || plan.stale || actionsBlocked}
             >
               Approve outline
             </button>
@@ -251,7 +358,7 @@ export function LongFormPanel({ project, dirty, getAccessToken, onBusyChange }: 
                     type="button"
                     className="button-secondary button-small"
                     onClick={() => generate(chapter.id)}
-                    disabled={working || dirty || plan.stale || !plan.outlineApproved}
+                    disabled={working || dirty || plan.stale || !plan.outlineApproved || actionsBlocked}
                   >
                     Generate chapter
                   </button>
@@ -277,7 +384,7 @@ export function LongFormPanel({ project, dirty, getAccessToken, onBusyChange }: 
                         type="button"
                         className="button-secondary button-small"
                         onClick={() => review(chapter.id)}
-                        disabled={working || dirty || plan.stale}
+                        disabled={working || dirty || plan.stale || actionsBlocked}
                       >
                         Mark chapter reviewed
                       </button>
@@ -292,7 +399,9 @@ export function LongFormPanel({ project, dirty, getAccessToken, onBusyChange }: 
             <button
               type="button"
               onClick={assemble}
-              disabled={working || dirty || plan.stale || !allReviewed || plan.status === "assembled"}
+              disabled={
+                working || dirty || plan.stale || !allReviewed || plan.status === "assembled" || actionsBlocked
+              }
             >
               {plan.status === "assembled"
                 ? plan.demo

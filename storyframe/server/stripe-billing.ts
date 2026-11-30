@@ -148,6 +148,12 @@ function validEvent(payload: unknown): BillingWebhookEvent {
     if (subscription) data.providerSubscriptionId = subscription;
     const customer = optionalId(object.customer);
     if (customer) data.providerCustomerId = customer;
+    // Delayed payment methods first send `checkout.session.completed` with
+    // `payment_status=unpaid`; the entitlement must wait for the async success
+    // event. Card checkouts normally arrive already paid.
+    if (typeof object.payment_status === "string" && object.payment_status.length > 0) {
+      data.paymentStatus = object.payment_status;
+    }
   } else if (type === "invoice.payment_failed") {
     const subscription = invoiceSubscriptionId(object);
     if (subscription) data.providerSubscriptionId = subscription;

@@ -56,6 +56,7 @@ interface ProjectEditorProps {
   onDeleted: () => void;
   onSaved?: (project: ProjectRecord) => void;
   onBusyChange?: (busy: boolean) => void;
+  onOpenBilling?: () => void;
 }
 
 function toRequestError(cause: unknown): AiRequestError {
@@ -74,6 +75,7 @@ export function ProjectEditor({
   onDeleted,
   onSaved,
   onBusyChange,
+  onOpenBilling,
 }: ProjectEditorProps) {
   const [saved, setSaved] = useState(project);
   const [title, setTitle] = useState(project.title);
@@ -363,6 +365,7 @@ export function ProjectEditor({
             dirty={dirty}
             getAccessToken={getAccessToken}
             onBusyChange={setMediaBusy}
+            onOpenBilling={onOpenBilling}
           />
         )}
         {tab === "review" && (

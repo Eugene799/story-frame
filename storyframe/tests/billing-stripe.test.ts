@@ -103,16 +103,22 @@ function stripeSignature(raw: string, secret = WEBHOOK_SECRET, at = Math.floor(D
   return `t=${at},v1=${digest}`;
 }
 
-function checkoutEvent(rawId = "evt_stripe_checkout_1"): string {
+function checkoutEvent(
+  rawId = "evt_stripe_checkout_1",
+  type: "checkout.session.completed" | "checkout.session.async_payment_succeeded" =
+    "checkout.session.completed",
+  paymentStatus: "paid" | "unpaid" | "no_payment_required" = "paid",
+): string {
   return JSON.stringify({
     id: rawId,
-    type: "checkout.session.completed",
+    type,
     created: Math.floor(Date.now() / 1000),
     data: {
       object: {
         id: "cs_test_123",
         subscription: "sub_test_123",
         customer: "cus_test_123",
+        payment_status: paymentStatus,
       },
     },
   });
@@ -285,6 +291,60 @@ describe("Stripe billing provider", () => {
     });
 
     const duplicate = await postWebhook(app, raw, stripeSignature(raw));
+    expect(await duplicate.json()).toMatchObject({ processed: true, duplicate: true });
+    expect(app.supabase.billingSubscriptions).toHaveLength(1);
+  });
+
+  it("holds an unpaid completed checkout until the signed async success arrives", async () => {
+    const started = await startStripeApp();
+    app = started.app;
+    const checkoutResponse = await apiRequest(
+      app.url,
+      "/api/billing/checkout",
+      {
+        method: "POST",
+        headers: { "Idempotency-Key": "stripe-checkout-async-1" },
+        body: JSON.stringify({ planId: "creator", term: "month", seats: 1 }),
+      },
+      USER_A.token,
+    );
+    expect(checkoutResponse.status).toBe(201);
+
+    const completedRaw = checkoutEvent(
+      "evt_stripe_checkout_async_unpaid_1",
+      "checkout.session.completed",
+      "unpaid",
+    );
+    const completed = await postWebhook(app, completedRaw, stripeSignature(completedRaw));
+    expect(completed.status).toBe(200);
+    expect(await completed.json()).toMatchObject({ ok: true, processed: true, duplicate: false });
+
+    let stateResponse = await apiRequest(app.url, "/api/billing/subscription");
+    let state = (await stateResponse.json()) as BillingStateResponse;
+    expect(state.subscription).toBeNull();
+    expect(app.supabase.billingCheckouts[0]).toMatchObject({ status: "pending" });
+    expect(app.supabase.billingSubscriptions).toHaveLength(0);
+
+    const asyncRaw = checkoutEvent(
+      "evt_stripe_checkout_async_succeeded_1",
+      "checkout.session.async_payment_succeeded",
+      "paid",
+    );
+    const accepted = await postWebhook(app, asyncRaw, stripeSignature(asyncRaw));
+    expect(accepted.status).toBe(200);
+    expect(await accepted.json()).toMatchObject({ ok: true, processed: true, duplicate: false });
+
+    stateResponse = await apiRequest(app.url, "/api/billing/subscription");
+    state = (await stateResponse.json()) as BillingStateResponse;
+    expect(state.subscription).toMatchObject({
+      planId: "creator",
+      status: "active",
+      provider: "stripe",
+    });
+    expect(app.supabase.billingCheckouts[0]).toMatchObject({ status: "completed" });
+    expect(app.supabase.billingSubscriptions).toHaveLength(1);
+
+    const duplicate = await postWebhook(app, asyncRaw, stripeSignature(asyncRaw));
     expect(await duplicate.json()).toMatchObject({ processed: true, duplicate: true });
     expect(app.supabase.billingSubscriptions).toHaveLength(1);
   });

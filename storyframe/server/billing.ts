@@ -10,6 +10,7 @@ import type {
   BillingSubscription,
   BillingTerm,
 } from "../shared/billing-contract";
+import type { LongFormEntitlement } from "../shared/longform-contract";
 import { ApiError } from "./api-error";
 import type { BillingProvider, BillingWebhookEvent } from "./billing-provider";
 import { findBillingPlan, renderCreditsPerPeriod } from "./billing-plans";
@@ -100,6 +101,7 @@ export interface BillingService {
   handleWebhook(rawBody: string, signature: string | null): Promise<{ processed: boolean; duplicate: boolean }>;
   completeFakeCheckout(ownerId: string, checkoutId: string): Promise<BillingStateResponse>;
   cancel(ownerId: string): Promise<BillingSubscription>;
+  longFormEntitlement(ownerId: string): Promise<LongFormEntitlement>;
   assertLongFormAllowed(ownerId: string): Promise<void>;
   assertRenderAllowance(ownerId: string, requestedCredits: number): Promise<void>;
   assertBatchSize(ownerId: string, requestedItems: number): Promise<void>;
@@ -689,7 +691,15 @@ export function createBillingService(input: {
     await input.store.recordEvent(event);
 
     const at = now();
-    if (event.type === "checkout.session.completed") {
+    const isCheckoutCompletion =
+      event.type === "checkout.session.completed" ||
+      event.type === "checkout.session.async_payment_succeeded";
+    // A delayed payment first arrives as completed with `unpaid`; leave the
+    // checkout pending and let checkout.session.async_payment_succeeded grant it.
+    const awaitingAsyncPayment =
+      event.type === "checkout.session.completed" &&
+      optionalStringData(event, "paymentStatus") === "unpaid";
+    if (isCheckoutCompletion && !awaitingAsyncPayment) {
       const providerSessionId = stringData(event, "providerSessionId");
       const checkout = await input.store.findCheckoutByProviderSession(providerSessionId);
       if (!checkout) {
@@ -871,16 +881,33 @@ export function createBillingService(input: {
     return { row, plan };
   }
 
+  async function longFormEntitlement(ownerId: string): Promise<LongFormEntitlement> {
+    const row = await input.store.getSubscription(ownerId);
+    if (!row) {
+      return { allowed: true, planId: null, planName: null, status: null, reason: null };
+    }
+    const plan = planFor(row.planId);
+    const projection = { planId: row.planId, planName: plan.name, status: row.status };
+    if (row.status === "past_due") return { ...projection, allowed: false, reason: "past_due" };
+    if (row.status !== "active") return { ...projection, allowed: false, reason: "inactive" };
+    if (row.planId === "creator") return { ...projection, allowed: false, reason: "creator" };
+    return { ...projection, allowed: true, reason: null };
+  }
+
   async function assertLongFormAllowed(ownerId: string): Promise<void> {
-    const active = await activeSubscription(ownerId);
-    if (!active) return; // No subscription keeps the existing open behavior.
-    if (active.row.planId === "creator") {
+    const entitlement = await longFormEntitlement(ownerId);
+    if (entitlement.allowed) return; // No subscription keeps the existing open behavior.
+    if (entitlement.reason === "creator") {
       throw new ApiError(
         403,
         "BILLING_PLAN_UPGRADE_REQUIRED",
         "Long-form production requires the Pro or Studio plan. Upgrade this Creator account to assemble long-form video.",
       );
     }
+    if (entitlement.reason === "past_due") {
+      throw new ApiError(402, "BILLING_PAST_DUE", "The subscription has a failed payment. Update billing to resume work.");
+    }
+    throw new ApiError(403, "BILLING_SUBSCRIPTION_INACTIVE", "The subscription is not active.");
   }
 
   async function assertRenderAllowance(ownerId: string, requestedCredits: number): Promise<void> {
@@ -919,6 +946,7 @@ export function createBillingService(input: {
     handleWebhook,
     completeFakeCheckout,
     cancel,
+    longFormEntitlement,
     assertLongFormAllowed,
     assertRenderAllowance,
     assertBatchSize,

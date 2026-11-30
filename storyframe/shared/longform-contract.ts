@@ -1,3 +1,5 @@
+import type { BillingPlanId, BillingStatus } from "./billing-contract";
+
 /** Phase 18 long-form production: chapter plans, scripts, narration, and assembly. */
 
 export const LONG_FORM_CHAPTER_STATUSES = ["planned", "scripted"] as const;
@@ -93,4 +95,23 @@ export interface LongFormPlanVersionInput {
 export interface LongFormAssembleInput extends LongFormPlanVersionInput {
   /** Optional Deepgram voice for the real narration path. */
   voiceModel?: string;
+}
+
+/** Why the project owner's subscription cannot use long-form production. */
+export type LongFormEntitlementReason = "creator" | "past_due" | "inactive";
+
+/** The project owner's plan projection; safe to show to workspace members. */
+export interface LongFormEntitlement {
+  allowed: boolean;
+  planId: BillingPlanId | null;
+  planName: string | null;
+  status: BillingStatus | null;
+  reason: LongFormEntitlementReason | null;
+}
+
+export interface LongFormEntitlementResponse {
+  ok: true;
+  entitlement: LongFormEntitlement;
+  /** True when the signed-in caller owns the project and can change its plan. */
+  callerOwnsProject: boolean;
 }

@@ -31,6 +31,7 @@ import type {
 import type { ProjectDocumentV2, ProjectRecord, ProjectType } from "../shared/project-contract";
 import type {
   LongFormChapter,
+  LongFormEntitlement,
   LongFormNarration,
   LongFormPlan,
   LongFormPlanStatus,
@@ -270,6 +271,10 @@ export interface StudioService {
   languages(access: ProjectAccessContext, projectId: string): Promise<LanguageVariant[]>;
   createLanguage(access: ProjectAccessContext, projectId: string, input: unknown): Promise<LanguageVariant>;
   longForm(access: ProjectAccessContext, projectId: string): Promise<LongFormPlan | null>;
+  longFormEntitlement(
+    access: ProjectAccessContext,
+    projectId: string,
+  ): Promise<{ entitlement: LongFormEntitlement; callerOwnsProject: boolean }>;
   planLongForm(access: ProjectAccessContext, projectId: string, input: unknown): Promise<LongFormPlan>;
   approveLongForm(access: ProjectAccessContext, projectId: string, input: unknown): Promise<LongFormPlan>;
   generateLongFormChapter(
@@ -337,6 +342,8 @@ export function createStudioService(input: {
   longFormProduction: LongFormProduction;
   /** Plan-tier gate for creating or generating long-form content. */
   assertLongFormAllowed?: (ownerId: string) => Promise<void>;
+  /** The project owner's plan projection for the long-form panel. */
+  longFormEntitlement: (ownerId: string) => Promise<LongFormEntitlement>;
   backupMedia?: BackupMediaAdapter;
   /** Bounds the whole JSON envelope; import refuses anything larger. */
   backupMaxBytes?: number;
@@ -1605,6 +1612,18 @@ export function createStudioService(input: {
     return render ? { ...plan, render } : plan;
   }
 
+  async function longFormEntitlementForProject(
+    access: ProjectAccessContext,
+    projectId: string,
+  ): Promise<{ entitlement: LongFormEntitlement; callerOwnsProject: boolean }> {
+    access.require("read");
+    // Resolve the project first so an unknown project is a 404, not a plan
+    // projection for an account that merely guessed the id.
+    await input.projects.get(access.ownerId, projectId);
+    const entitlement = await input.longFormEntitlement(access.ownerId);
+    return { entitlement, callerOwnsProject: access.role === "owner" };
+  }
+
   async function planLongForm(
     access: ProjectAccessContext,
     projectId: string,
@@ -2243,6 +2262,7 @@ export function createStudioService(input: {
     languages,
     createLanguage,
     longForm,
+    longFormEntitlement: longFormEntitlementForProject,
     planLongForm,
     approveLongForm,
     generateLongFormChapter: generateLongFormChapterPlan,
