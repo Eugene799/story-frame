@@ -122,6 +122,7 @@ npm run verify:clip-edit-live # read-only preflight: migrations, source/proposal
 npm run verify:clip-edit-live -- --approve # opt-in: one real JSON2Video clip plus one edit-plan apply
 npm run verify:sql        # apply every migration to in-memory PostgreSQL and assert RLS, triggers, cascades
 npm run audit:media       # read-only bucket-vs-database orphan audit (needs hosted Supabase + R2 values)
+npm run audit:billing -- --owner <uuid> # read-only Stripe-vs-local subscription check
 npm run start:server      # server without watch
 npm start                 # production start, after npm run build
 ```
@@ -1342,7 +1343,12 @@ and requires `BILLING_WEBHOOK_SECRET`; `stripe` uses Checkout Sessions and requi
 fallback from `stripe` to the fake adapter. `GET /api/billing/plans` and
 `GET /api/billing/subscription` return the public plan/subscription projection;
 `POST /api/billing/checkout` requires an `Idempotency-Key` and returns the exact
-amount before work starts. A second checkout is refused with
+amount before work starts. `npm run audit:billing -- --owner <uuid>` is a
+read-only operator check: it requires `BILLING_PROVIDER=stripe`,
+`STRIPE_SECRET_KEY`, `SUPABASE_URL`, and `SUPABASE_SERVICE_ROLE_KEY`, compares
+one account's stored subscription with Stripe, and prints drift without repairing
+or writing anything. Exit codes: `0` clean, `1` drift or an incomplete check,
+`2` missing configuration or usage. A second checkout is refused with
 `409 BILLING_SUBSCRIPTION_ACTIVE` while a subscription is still in effect. If one
 completes anyway, the stored provider subscription id is kept and the duplicate is
 canceled at the provider instead of replacing it. The canceled duplicate is

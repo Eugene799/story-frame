@@ -38,6 +38,7 @@
     "verify:youtube-gate": "tsx scripts/verify-youtube-gate.ts",
     "verify:local-gates": "vitest run tests/local-gates.test.ts",
     "audit:media": "tsx scripts/audit-media.ts",
+    "audit:billing": "tsx scripts/audit-billing.ts",
     "measure:memory": "tsx scripts/measure-memory.ts",
     "start:server": "tsx server/index.ts",
     "start": "node --import tsx server/index.ts",
