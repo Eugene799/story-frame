@@ -38,7 +38,7 @@ evidence of a live provider, hosted migration, or production capacity check.
 | 18 | Implemented | Fake and real long-form plans, owner-scoped Pro/Studio gate, durable assembly lease, chapter review, narration/render. | Live long-form render verification against hosted providers. |
 | 19 | Fake-backed | Translation variants preserve the original, glossary, timing warnings. | Real translation. ElevenLabs is required only when Portuguese localized narration ships. Localized narration also needs non-English Aura-2 models; `server/narration.ts` is currently English-only. |
 | 20 | Fake-backed | Account connection, exact draft preview, confirmation, stale refusal, demo analytics with definitions/windows. **Publishing** tab lists drafts and loads demo analytics. | Real OAuth/publishing/analytics adapters; OAuth verification and the Cloud quota/audit gate. Manual/export is the default unless every gate input is green and Data Access is approved. |
-| 21 | Fake-backed | Hashed API keys, scoped public project/job routes, quotas, signed webhook payload, sanitized templates. **Developer** Studio tab added. | Real webhook delivery, key rotation policy, and external-client acceptance tests. |
+| 21 | Fake-backed | Hashed API keys, scoped public project/job routes, quotas, sanitized templates, and durable signed webhook delivery with HTTPS/SSRF destination checks pinned to the validated address, idempotency, exponential retries, keyset-paginated lease-backed sweeps, and persisted failure records. **Developer** Studio tab added. | Live endpoint acceptance, key rotation policy, and external-client acceptance tests. The public job result itself remains explicitly fake. |
 | 22 | **Open gate** | Local concurrent-read smoke and backup restore into a fresh fake instance. | Measured hosted load, multi-instance behavior, isolated disaster-recovery restore, and documented RPO/RTO. |
 | D1–D5 | Fake-backed | Preferences, demo evidence cards, save/dismiss/replace/feedback, refresh, conversion with provenance. | Real evidence via YouTube Data API under the D1–D5 quota budget. SerpApi Google Trends is deferred unless search-interest is in launch scope. Production discovery policy remains. |
 | D6 | **Open gate** | Local discovery audit checks every idea/evidence item is demo-labeled and conversion provenance is retained. | Production provider audit, metric definitions, source licensing, and claim review. |
@@ -115,9 +115,12 @@ read them yet.
   models and tests using `DEEPGRAM_API_KEY`; no ElevenLabs account is needed under this
   scope. The fake language picker still lists `pt`, which is outside the four-language launch
   scope; hide it or keep it explicitly demo-only until Portuguese narration is approved.
-- [ ] **6. Webhook delivery — Phase 21** — no vendor account. Implement outbound HTTPS POST
-  with the existing per-key HMAC secret, retries/backoff, idempotency, and a failure record.
-  Use a customer endpoint, webhook.site, or a local tunnel for acceptance.
+- [ ] **6. Webhook delivery — Phase 21** — no vendor account. The outbound HTTPS POST,
+  per-key HMAC signature, idempotency key, exponential retries, HTTPS/SSRF destination
+  checks pinned to the validated address, keyset-paginated lease-backed sweep, and
+  persisted failure record are implemented and tested locally. Use a public customer
+  endpoint or webhook.site to verify delivery and retry behavior once; localhost and
+  private destinations are intentionally refused.
 - [ ] **7. Live long-form verification — Phase 18** — `OLLAMA_API_KEY`,
   `DEEPGRAM_API_KEY`, `JSON2VIDEO_API_KEY`, `SUPABASE_URL`,
   `SUPABASE_PUBLISHABLE_KEY` (or `SUPABASE_ANON_KEY`), `SUPABASE_SERVICE_ROLE_KEY`,

@@ -75,6 +75,11 @@ import {
 import { createSupabaseStudioStore } from "./studio-store";
 import { createFakeStudioProviders } from "./fake-studio";
 import {
+  createHttpWebhookTransport,
+  createWebhookDispatcher,
+  type WebhookHttpsRequest,
+} from "./webhook-delivery";
+import {
   PROJECT_LIMITS,
   PROJECT_LIST_LIMIT,
   PROJECT_NOT_FOUND_MESSAGE,
@@ -376,6 +381,8 @@ export interface ServerOptions {
   backupBundleMaxBytes?: number;
   /** DNS resolver for stock import checks; tests inject a deterministic one. */
   hostLookup?: HostLookup;
+  /** Pinned HTTPS POST for webhook delivery; tests inject a local double. */
+  webhookRequest?: WebhookHttpsRequest;
 }
 
 class HttpError extends Error {
@@ -815,6 +822,21 @@ export function createStoryframeServer(options: ServerOptions = {}): Server {
           timeoutMs: config.authTimeoutMs,
         })
       : null;
+  const webhookDispatcher = studioStore
+    ? createWebhookDispatcher({
+        store: studioStore,
+        transport: createHttpWebhookTransport({
+          request: options.webhookRequest,
+          timeoutMs: config.webhook.timeoutMs,
+          hostLookup: options.hostLookup,
+        }),
+        now,
+        maxAttempts: config.webhook.maxAttempts,
+        baseDelayMs: config.webhook.baseDelayMs,
+        maxDelayMs: config.webhook.maxDelayMs,
+        logger: log,
+      })
+    : null;
   // Project rows stay owner-scoped. Accepted workspace members get an
   // effective-owner lookup, so every existing project route keeps its owner
   // check while a member can read/update the shared project.
@@ -1767,6 +1789,22 @@ export function createStoryframeServer(options: ServerOptions = {}): Server {
       })
     : null;
   if (lipsyncJobs) server.on("close", () => lipsyncJobs.stop());
+
+  // Webhook delivery is durable in the public_job row and retried under the
+  // same lease pattern as the other sweeps.
+  const webhookJobs = webhookDispatcher
+    ? startJobScheduler({
+        label: "webhook",
+        code: "WEBHOOK_SWEEP",
+        intervalMs: config.webhook.sweepIntervalMs,
+        run: async () => {
+          await webhookDispatcher.sweep();
+        },
+        lease: jobLeaseFor("webhook-sweep"),
+        logger: log,
+      })
+    : null;
+  if (webhookJobs) server.on("close", () => webhookJobs.stop());
 
   // Pending image jobs expire even if no request ever asks about them again.
   const imageJobs = imageStore

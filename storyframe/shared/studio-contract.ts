@@ -255,7 +255,16 @@ export interface PublicJob {
   status: "succeeded";
   demo: true;
   result: { demo: true; message: string };
-  webhook: { url: string; signature: string; status: "queued" } | null;
+  webhook: {
+    url: string;
+    signature: string;
+    status: "queued" | "retrying" | "delivered" | "failed";
+    attempts: number;
+    nextAttemptAt: string | null;
+    deliveredAt: string | null;
+    lastStatusCode: number | null;
+    lastError: string | null;
+  } | null;
   createdAt: string;
 }
 

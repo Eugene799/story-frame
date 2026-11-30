@@ -1,5 +1,7 @@
 import { createHash, createHmac, randomBytes, randomUUID } from "node:crypto";
+import { isIP } from "node:net";
 import { ApiError } from "./api-error";
+import { isPrivateAddress, isUnsafeHostname } from "./host-safety";
 import { defaultBriefFor, emptyDocument } from "../shared/project-defaults";
 import { BACKUP_BUNDLE_MAX_BYTES } from "../shared/studio-contract";
 import type {
@@ -1922,8 +1924,28 @@ export function createStudioService(input: {
       body.webhookUrl === undefined || body.webhookUrl === null || body.webhookUrl === ""
         ? null
         : text(body.webhookUrl, "webhookUrl", 1000);
-    if (webhookUrl && !/^https?:\/\//i.test(webhookUrl)) {
-      throw new ApiError(400, "INVALID_API_KEY", "webhookUrl must be an http(s) URL.");
+    if (webhookUrl) {
+      let parsed: URL;
+      try {
+        parsed = new URL(webhookUrl);
+      } catch {
+        throw new ApiError(400, "INVALID_API_KEY", "webhookUrl must be an https URL.");
+      }
+      const hostname = parsed.hostname.replace(/^\[|\]$/g, "").toLowerCase();
+      if (
+        parsed.protocol !== "https:" ||
+        parsed.username ||
+        parsed.password ||
+        parsed.port !== "" ||
+        isUnsafeHostname(hostname) ||
+        (isIP(hostname) !== 0 && isPrivateAddress(hostname))
+      ) {
+        throw new ApiError(
+          400,
+          "INVALID_API_KEY",
+          "webhookUrl must be a public https URL without credentials or a custom port.",
+        );
+      }
     }
     const webhookSecret = webhookUrl ? `whsec_${randomBytes(24).toString("base64url")}` : null;
     const row = await input.store.create(ownerId, "api_key", createHash("sha256").update(token).digest("hex"), {
@@ -1976,7 +1998,28 @@ export function createStudioService(input: {
         ? {
             url: text(row.data.webhook.url, "publicJob.webhook.url", 1000),
             signature: text(row.data.webhook.signature, "publicJob.webhook.signature", 200),
-            status: "queued" as const,
+            status: oneOf(row.data.webhook.status ?? "queued", "publicJob.webhook.status", [
+              "queued",
+              "retrying",
+              "delivered",
+              "failed",
+            ] as const),
+            attempts:
+              typeof row.data.webhook.attempts === "number" && row.data.webhook.attempts >= 0
+                ? Math.floor(row.data.webhook.attempts)
+                : 0,
+            nextAttemptAt:
+              typeof row.data.webhook.nextAttemptAt === "string"
+                ? row.data.webhook.nextAttemptAt
+                : null,
+            deliveredAt:
+              typeof row.data.webhook.deliveredAt === "string" ? row.data.webhook.deliveredAt : null,
+            lastStatusCode:
+              typeof row.data.webhook.lastStatusCode === "number"
+                ? row.data.webhook.lastStatusCode
+                : null,
+            lastError:
+              typeof row.data.webhook.lastError === "string" ? row.data.webhook.lastError : null,
           }
         : null,
       createdAt: row.createdAt,
@@ -2015,12 +2058,21 @@ export function createStudioService(input: {
       webhook: null,
     });
     if (webhookUrl && webhookSecret) {
-      const signature = `sha256=${createHmac("sha256", webhookSecret)
-        .update(JSON.stringify({ event: "job.succeeded", jobId: row.id, createdAt: row.createdAt }))
-        .digest("hex")}`;
+      const body = JSON.stringify({ event: "job.succeeded", jobId: row.id, createdAt: row.createdAt });
+      const signature = `sha256=${createHmac("sha256", webhookSecret).update(body).digest("hex")}`;
       row = await input.store.update(access.ownerId, "public_job", row.id, {
         ...row.data,
-        webhook: { url: webhookUrl, signature, status: "queued" },
+        webhook: {
+          url: webhookUrl,
+          signature,
+          body,
+          status: "queued",
+          attempts: 0,
+          nextAttemptAt: stamp(),
+          deliveredAt: null,
+          lastStatusCode: null,
+          lastError: null,
+        },
       }, row.version);
     }
     return publicJobFrom(row);

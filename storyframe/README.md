@@ -281,6 +281,7 @@ in the dashboard and never committed.
 | Lip sync | `EVERYPIXEL_CLIENT_ID`, `EVERYPIXEL_SECRET_ID` |
 | Stock search | `PEXELS_API_KEY`, `PIXABAY_API_KEY` |
 | Image generation | `CLOUDFLARE_ACCOUNT_ID`, `CLOUDFLARE_AI_API_TOKEN`, `LEONARDO_API_KEY` |
+| Webhook delivery | `WEBHOOK_SWEEP_INTERVAL_MS`, `WEBHOOK_TIMEOUT_MS`, `WEBHOOK_MAX_ATTEMPTS`, `WEBHOOK_RETRY_BASE_MS`, `WEBHOOK_RETRY_MAX_MS` (all have defaults); destinations must be public HTTPS URLs |
 
 [`render.yaml`](render.yaml) also pins `NODE_ENV=production`, `HOST=0.0.0.0`, and the three measured caps
 (`VIDEO_MAX_BYTES`, `LIPSYNC_MAX_INPUT_BYTES`, `LIPSYNC_MAX_OUTPUT_BYTES` — see [Instance size](#instance-size)), and
@@ -708,6 +709,7 @@ needs the Supabase dashboard; the service-role key cannot edit URL configuration
 | `MEDIA_DELETED_RETENTION_MS`, `MEDIA_UNREFERENCED_RETENTION_MS` | Retention windows for deleted rows and unreferenced ready assets. |
 | `MEDIA_SWEEP_INTERVAL_MS` | Background sweep cadence and the minimum gap between opportunistic request-triggered passes (default 60000). `0` turns the background timer off. |
 | `PEXELS_API_KEY`, `PIXABAY_API_KEY` | Stock provider keys. Read only in the Node process; a Pixabay key is sent as a query parameter and is redacted from logs and errors. |
+| `WEBHOOK_SWEEP_INTERVAL_MS`, `WEBHOOK_TIMEOUT_MS`, `WEBHOOK_MAX_ATTEMPTS`, `WEBHOOK_RETRY_BASE_MS`, `WEBHOOK_RETRY_MAX_MS` | Phase 21 durable delivery. The sweep interval is 30 seconds by default (0 disables the timer); attempts default to 5 with exponential backoff from 30 seconds up to one hour. |
 | `STOCK_PROVIDER_TIMEOUT_MS`, `STOCK_PAGE_SIZE`, `STOCK_MAX_PAGE`, `STOCK_QUERY_MAX_CHARS` | Provider timeout and search bounds (defaults 8000 ms, 20 results per provider, page 50, 80 characters). |
 | `STOCK_PEXELS_CACHE_SECONDS`, `STOCK_PIXABAY_CACHE_SECONDS` | Durable page-cache windows (defaults 3600 and 86400). Pixabay is never below 86400, the provider's caching requirement. |
 | `STOCK_CACHE_PAYLOAD_BYTES`, `STOCK_CACHE_LEASE_MS`, `STOCK_CACHE_WAIT_MS` | Maximum cached page size, claim-lease length, and how long a concurrent request waits for the claim holder. |
@@ -1397,8 +1399,14 @@ fake slices. All external adapters are local and named `fake`:
   `POST /api/public/jobs` is
   idempotent, enforces the key's daily quota, returns only a clearly labeled fake
   result, and queues a signed `job.succeeded` payload when the key has a webhook
-  URL; templates strip asset ids and product media, then create independent
-  projects with new scene ids.
+  URL. Webhook destinations must be HTTPS without credentials or a custom port; each
+  delivery resolves the hostname, refuses loopback, private, link-local, shared, and
+  reserved addresses, and pins the connection to the validated public address so a
+  second DNS answer cannot move it; redirects are never followed. A lease-backed,
+  keyset-paginated sweep sends the exact stored payload with `Idempotency-Key: job:<id>`,
+  retries failed deliveries with exponential backoff, and persists `delivered`, `retrying`,
+  or `failed` plus attempts and the last safe error on the public job. Templates strip
+  asset ids and product media, then create independent projects with new scene ids.
 - **D1–D5 discovery:** preferences, six demo evidence-backed idea cards, save,
   dismiss, replace, feedback, new-batch refresh, and conversion into an editable
   story project with provenance retained in the idea record. Every card is

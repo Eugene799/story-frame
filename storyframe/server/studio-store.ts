@@ -34,6 +34,13 @@ export interface StudioRow {
 
 export interface StudioStore {
   list(ownerId: string, kind: StudioKind): Promise<StudioRow[]>;
+  /**
+   * Service-role-only scan used by durable background work that must find due
+   * rows across owners (webhook delivery). Never expose this to a browser route.
+   * The id cursor makes the scan keyset-paginated instead of stuck on the same
+   * oldest page.
+   */
+  listAll(kind: StudioKind, options?: { limit?: number; afterId?: string }): Promise<StudioRow[]>;
   get(ownerId: string, kind: StudioKind, id: string): Promise<StudioRow | null>;
   findByKey(ownerId: string, kind: StudioKind, recordKey: string): Promise<StudioRow | null>;
   findByRecordKey(kind: StudioKind, recordKey: string): Promise<StudioRow | null>;
@@ -175,6 +182,23 @@ export function createSupabaseStudioStore(input: {
           }),
           { headers: readHeaders },
           "the studio list read",
+        ),
+      );
+    },
+
+    async listAll(kind, options = {}) {
+      const query: Record<string, string> = {
+        select: COLUMNS,
+        kind: `eq.${kind}`,
+        order: "id.asc",
+        limit: String(Math.max(1, Math.min(500, options.limit ?? 500))),
+      };
+      if (options.afterId) query.id = `gt.${options.afterId}`;
+      return rows(
+        await request(
+          table(query),
+          { headers: readHeaders },
+          "the studio background list read",
         ),
       );
     },

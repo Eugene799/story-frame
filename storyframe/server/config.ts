@@ -79,6 +79,14 @@ export interface AppConfig {
   lipsync: LipsyncLimits;
   /** Durable advancement leases and row deadlines shared by every background sweep. */
   jobs: { leaseTtlMs: number; rowAdvanceDeadlineMs: number };
+  /** Phase 21 durable webhook delivery bounds. */
+  webhook: {
+    sweepIntervalMs: number;
+    timeoutMs: number;
+    maxAttempts: number;
+    baseDelayMs: number;
+    maxDelayMs: number;
+  };
 }
 
 function intEnv(
@@ -280,6 +288,13 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
       // aborted and its claim released, so the next pass retries the row instead
       // of it being held until the process dies.
       rowAdvanceDeadlineMs: intEnv(env, "JOB_ROW_DEADLINE_MS", 300_000, 10_000, 3_600_000),
+    },
+    webhook: {
+      sweepIntervalMs: intEnv(env, "WEBHOOK_SWEEP_INTERVAL_MS", 30_000, 0, 600_000),
+      timeoutMs: intEnv(env, "WEBHOOK_TIMEOUT_MS", 10_000, 1_000, 60_000),
+      maxAttempts: intEnv(env, "WEBHOOK_MAX_ATTEMPTS", 5, 1, 20),
+      baseDelayMs: intEnv(env, "WEBHOOK_RETRY_BASE_MS", 30_000, 1_000, 600_000),
+      maxDelayMs: intEnv(env, "WEBHOOK_RETRY_MAX_MS", 3_600_000, 1_000, 86_400_000),
     },
     lipsync: {
       timeoutMs: intEnv(env, "LIPSYNC_TIMEOUT_MS", 60_000, 5_000, 180_000),
