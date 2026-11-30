@@ -255,6 +255,9 @@ export function createStripeBillingProvider(input: {
       }
       const form = new URLSearchParams();
       form.set("mode", "subscription");
+      // Managed Payments (on by default for some accounts) requires a product
+      // tax code; StoryFrame does not use it, so opt out for this session.
+      form.set("managed_payments[enabled]", "false");
       form.set("success_url", `${appOrigin}/app?billing=success&checkout=${encodeURIComponent(checkout.checkoutId)}`);
       form.set("cancel_url", `${appOrigin}/app?billing=canceled`);
       form.set("client_reference_id", checkout.checkoutId);

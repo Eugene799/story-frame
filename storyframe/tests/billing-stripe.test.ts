@@ -251,6 +251,7 @@ describe("Stripe billing provider", () => {
     expect(create.idempotencyKey).toBe(body.checkout.id);
     const form = new URLSearchParams(create.body);
     expect(form.get("mode")).toBe("subscription");
+    expect(form.get("managed_payments[enabled]")).toBe("false");
     expect(form.get("client_reference_id")).toBe(body.checkout.id);
     expect(form.get("line_items[0][price_data][unit_amount]")).toBe("2900");
     expect(form.get("line_items[0][price_data][recurring][interval]")).toBe("month");
