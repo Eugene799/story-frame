@@ -132,6 +132,8 @@ export interface FakeSupabase {
   billingSubscriptions: Record<string, unknown>[];
   billingCheckouts: Record<string, unknown>[];
   billingEvents: Record<string, unknown>[];
+  /** Provider subscriptions deliberately left without a local row. */
+  billingOrphanedSubscriptions: Record<string, unknown>[];
   /** Server-only rate-card rows used by the spend views. */
   providerRates: Record<string, unknown>[];
   products: Record<string, unknown>[];
@@ -236,6 +238,7 @@ export async function startFakeSupabase(
   const billingSubscriptions: Record<string, unknown>[] = [];
   const billingCheckouts: Record<string, unknown>[] = [];
   const billingEvents: Record<string, unknown>[] = [];
+  const billingOrphanedSubscriptions: Record<string, unknown>[] = [];
   const providerRates: Record<string, unknown>[] = [];
   const products: Record<string, unknown>[] = [];
   const campaigns: Record<string, unknown>[] = [];
@@ -271,6 +274,7 @@ export async function startFakeSupabase(
     billing_subscriptions: billingSubscriptions,
     billing_checkout_sessions: billingCheckouts,
     billing_events: billingEvents,
+    billing_orphaned_subscriptions: billingOrphanedSubscriptions,
     provider_rate_card: providerRates,
     products,
     campaigns,
@@ -2126,6 +2130,7 @@ export async function startFakeSupabase(
     billingSubscriptions,
     billingCheckouts,
     billingEvents,
+    billingOrphanedSubscriptions,
     providerRates,
     products,
     campaigns,

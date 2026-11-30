@@ -105,7 +105,7 @@ pages; a client secret never belongs in it.
 | Everypixel Labs | Lip sync | Video and audio inputs | Live code path. |
 | Pexels / Pixabay | Stock media search | Search queries and selected media | Live code path. |
 | Cloudflare Workers AI / Leonardo | Image generation | Image prompts and generated images | Live code path. |
-| Stripe | Checkout, subscriptions, webhooks | Billing contact, subscription, invoice, payment status | Adapter exists; migrations 35–38 are local/unapplied and no checkout has been verified. |
+| Stripe | Checkout, subscriptions, webhooks | Billing contact, subscription, invoice, payment status | Adapter exists; migrations 35–38 are local/unapplied, migration 39 is applied, and no checkout has been verified. |
 | Resend | Transactional invitation email | Recipient email, invitation link | Adapter exists and is tested against a local double; `RESEND_FROM_EMAIL` is missing, so no live send has been verified. |
 | Google / YouTube | OAuth, uploads, status, analytics | Channel identity, video metadata, OAuth tokens, analytics | OAuth callback, token storage, refresh, revoke, and a Publishing-tab connection UI exist and are tested against doubles; publishing/analytics adapters, a client secret, and channel authorization are still missing. A read-only Data API key exists for public reads. |
 | ElevenLabs | Localized narration | Narration text and audio | Deferred; SDK and server-only client module installed. Read-only voices/subscription check passed 2026-11-29; no narration wiring or synthesis. |
@@ -121,7 +121,7 @@ pages; a client secret never belongs in it.
 | Disconnecting or revoking deletes the token within the stated window | Implemented: revoke at Google, then delete; a failed revoke leaves a pending marker. Tested against doubles, not live. | Complete a live revocation and deletion check before publishing. |
 | Stored YouTube evidence expires within 30 days | Fake evidence expires in 6 hours; no real adapter or expiry sweep exists. | Implement the real adapter and expiry enforcement. |
 | Analytics come from the YouTube Analytics API | The fake provider returns zeroed demo observations; no Analytics adapter exists. | Implement the real Analytics adapter and complete a live query. |
-| Stripe subscriptions are live | Adapter exists, but migrations 35–38 are unapplied and checkout is unverified. | Apply migrations and complete Stripe test-mode acceptance first. |
+| Stripe subscriptions are live | Adapter exists; migrations 35–38 remain unapplied (migration 39 is applied) and checkout is unverified. | Apply migrations and complete Stripe test-mode acceptance first. |
 | Account deletion by request is available | No route exists; only database cascades. | Add a documented deletion process and an operator runbook. |
 | We do not sell data or use it for advertising | Design intent; no ad code was found. | Confirm no ads, data brokers, or sale arrangements exist. |
 | No human reads YouTube API Data | No review process exists. | Confirm access controls and written policy; document exceptions. |

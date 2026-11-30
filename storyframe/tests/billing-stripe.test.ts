@@ -179,12 +179,17 @@ function subscriptionUpdatedEvent(
   });
 }
 
-function subscriptionDeletedEvent(eventId = "evt_stripe_subscription_deleted_1"): string {
+function subscriptionDeletedEvent(
+  eventId = "evt_stripe_subscription_deleted_1",
+  subscriptionId = "sub_test_123",
+): string {
   return JSON.stringify({
     id: eventId,
     type: "customer.subscription.deleted",
     created: Math.floor(Date.now() / 1000),
-    data: { object: { id: "sub_test_123", object: "subscription", metadata: { owner_id: USER_A.id } } },
+    data: {
+      object: { id: subscriptionId, object: "subscription", metadata: { owner_id: USER_A.id } },
+    },
   });
 }
 
@@ -612,6 +617,39 @@ describe("Stripe billing provider", () => {
     expect(
       started.calls.some((call) => call.url === `${STRIPE_SUBSCRIPTIONS}sub_first`),
     ).toBe(false);
+
+    // The duplicate was deliberately orphaned. Stripe's later deletion event
+    // must be acknowledged, not 404 forever, even though the account exists.
+    const orphanDeleted = subscriptionDeletedEvent(
+      "evt_stripe_duplicate_orphan_deleted",
+      "sub_second",
+    );
+    const orphanResponse = await postWebhook(app, orphanDeleted, stripeSignature(orphanDeleted));
+    expect(orphanResponse.status).toBe(200);
+    expect(await orphanResponse.json()).toMatchObject({
+      ok: true,
+      processed: true,
+      duplicate: false,
+    });
+    expect(app.supabase.billingOrphanedSubscriptions).toContainEqual(
+      expect.objectContaining({
+        provider: "stripe",
+        provider_subscription_id: "sub_second",
+        reason: "duplicate_checkout",
+      }),
+    );
+
+    // A subscription nobody deliberately orphaned still retries for a live
+    // account because the event may simply be out of order.
+    const unknownDeleted = subscriptionDeletedEvent(
+      "evt_stripe_duplicate_unknown_deleted",
+      "sub_never_seen",
+    );
+    const unknownResponse = await postWebhook(app, unknownDeleted, stripeSignature(unknownDeleted));
+    expect(unknownResponse.status).toBe(404);
+    expect(await unknownResponse.json()).toMatchObject({
+      error: { code: "BILLING_SUBSCRIPTION_NOT_FOUND" },
+    });
   });
 
   it("schedules cancellation with Stripe before reporting it locally", async () => {
@@ -823,6 +861,13 @@ describe("Stripe billing provider", () => {
       ),
     ).toBe(true);
     expect(started.calls.some((call) => call.url === `${STRIPE_SESSION}/expire`)).toBe(false);
+    expect(app.supabase.billingOrphanedSubscriptions).toContainEqual(
+      expect.objectContaining({
+        provider: "stripe",
+        provider_subscription_id: "sub_late",
+        reason: "deletion_late_checkout",
+      }),
+    );
   });
 
   it("fails closed when Stripe refuses checkout creation", async () => {

@@ -56,6 +56,18 @@ export interface BillingStore {
   findCheckoutByProviderSession(providerSessionId: string): Promise<BillingCheckoutRow | null>;
   /** Pending local checkouts, oldest first, for account-deletion cleanup. */
   listPendingCheckouts(ownerId: string): Promise<BillingCheckoutRow[]>;
+  /**
+   * Records a provider subscription this server intentionally left without a
+   * local row, so its later provider events are acknowledged rather than
+   * retried forever.
+   */
+  recordOrphanedProviderSubscription(
+    provider: string,
+    providerSubscriptionId: string,
+    reason: string,
+  ): Promise<void>;
+  /** True when the provider subscription was deliberately left without a local row. */
+  isOrphanedProviderSubscription(provider: string, providerSubscriptionId: string): Promise<boolean>;
   createCheckout(row: BillingCheckoutRow): Promise<BillingCheckoutRow>;
   completeCheckout(ownerId: string, checkoutId: string, completedAt: string): Promise<boolean>;
   upsertSubscription(row: BillingSubscriptionRow): Promise<void>;
@@ -354,6 +366,40 @@ export function createSupabaseBillingStore(input: {
         if (pageRows.length < 200) break;
       }
       return found.map(checkoutRow);
+    },
+
+    async recordOrphanedProviderSubscription(provider, providerSubscriptionId, reason) {
+      await request(
+        table("billing_orphaned_subscriptions", {
+          on_conflict: "provider,provider_subscription_id",
+        }),
+        {
+          method: "POST",
+          headers: { ...writeHeaders, Prefer: "resolution=ignore-duplicates,return=minimal" },
+          body: JSON.stringify({
+            provider,
+            provider_subscription_id: providerSubscriptionId,
+            reason,
+          }),
+        },
+        "the orphaned subscription record",
+      );
+    },
+
+    async isOrphanedProviderSubscription(provider, providerSubscriptionId) {
+      const found = rows(
+        await request(
+          table("billing_orphaned_subscriptions", {
+            select: "provider_subscription_id",
+            provider: `eq.${provider}`,
+            provider_subscription_id: `eq.${providerSubscriptionId}`,
+            limit: "1",
+          }),
+          { headers: readHeaders },
+          "the orphaned subscription read",
+        ),
+      );
+      return found.length > 0;
     },
 
     async createCheckout(row) {
@@ -724,6 +770,35 @@ export function createBillingService(input: {
     return { processed: true, duplicate: false };
   }
 
+  /**
+   * A subscription this server deliberately canceled without a local row (a
+   * duplicate checkout, or a checkout that completed during deletion) is
+   * expected to send later provider events. Acknowledge those even while the
+   * account is live. Everything else keeps the 404 so a genuinely out-of-order
+   * event retries instead of being silently dropped.
+   */
+  async function acknowledgeUnknownSubscription(
+    event: BillingWebhookEvent,
+    at: number,
+    providerSubscriptionId: string,
+  ): Promise<{ processed: boolean; duplicate: boolean }> {
+    const message = `[billing] BILLING_SUBSCRIPTION_UNKNOWN type=${event.type} subscription=${providerSubscriptionId}`;
+    if (
+      await input.store.isOrphanedProviderSubscription(input.provider.name, providerSubscriptionId)
+    ) {
+      log.error(message);
+      await input.store.markEventProcessed(event.id, new Date(at).toISOString());
+      return { processed: true, duplicate: false };
+    }
+    const acknowledged = await acknowledgeIfDeleted(event, at, message);
+    if (acknowledged) return acknowledged;
+    throw new ApiError(
+      404,
+      "BILLING_SUBSCRIPTION_NOT_FOUND",
+      "The billing provider named an unknown subscription.",
+    );
+  }
+
   async function handleWebhook(
     rawBody: string,
     signature: string | null,
@@ -795,6 +870,15 @@ export function createBillingService(input: {
         if (duplicateProviderSubscriptionId) {
           log.error(`[billing] BILLING_DUPLICATE_SUBSCRIPTION checkout=${checkout.id}`);
           await input.provider.cancelSubscription(duplicateProviderSubscriptionId);
+          // This subscription is deliberately left without a local row. Keep a
+          // tombstone so its later provider events, including the eventual
+          // deletion, are acknowledged instead of retried forever while the
+          // account still exists.
+          await input.store.recordOrphanedProviderSubscription(
+            input.provider.name,
+            duplicateProviderSubscriptionId,
+            "duplicate_checkout",
+          );
         }
         await input.store.completeCheckout(checkout.ownerId, checkout.id, new Date(at).toISOString());
         if (!duplicateProviderSubscriptionId) {
@@ -823,34 +907,14 @@ export function createBillingService(input: {
       const providerSubscriptionId = stringData(event, "providerSubscriptionId");
       const existing = await input.store.findSubscriptionByProviderId(providerSubscriptionId);
       if (!existing) {
-        const acknowledged = await acknowledgeIfDeleted(
-          event,
-          at,
-          `[billing] BILLING_SUBSCRIPTION_UNKNOWN type=${event.type} subscription=${providerSubscriptionId}`,
-        );
-        if (acknowledged) return acknowledged;
-        throw new ApiError(
-          404,
-          "BILLING_SUBSCRIPTION_NOT_FOUND",
-          "The billing provider named an unknown subscription.",
-        );
+        return acknowledgeUnknownSubscription(event, at, providerSubscriptionId);
       }
       await input.store.upsertSubscription({ ...existing, status: "past_due", updatedAt: new Date(at).toISOString() });
     } else if (event.type === "customer.subscription.updated") {
       const providerSubscriptionId = stringData(event, "providerSubscriptionId");
       const existing = await input.store.findSubscriptionByProviderId(providerSubscriptionId);
       if (!existing) {
-        const acknowledged = await acknowledgeIfDeleted(
-          event,
-          at,
-          `[billing] BILLING_SUBSCRIPTION_UNKNOWN type=${event.type} subscription=${providerSubscriptionId}`,
-        );
-        if (acknowledged) return acknowledged;
-        throw new ApiError(
-          404,
-          "BILLING_SUBSCRIPTION_NOT_FOUND",
-          "The billing provider named an unknown subscription.",
-        );
+        return acknowledgeUnknownSubscription(event, at, providerSubscriptionId);
       }
       // `customer.subscription.deleted` is final, so a late update for the same
       // subscription must not restore an entitlement that already ended. Every
@@ -873,17 +937,7 @@ export function createBillingService(input: {
       const providerSubscriptionId = stringData(event, "providerSubscriptionId");
       const existing = await input.store.findSubscriptionByProviderId(providerSubscriptionId);
       if (!existing) {
-        const acknowledged = await acknowledgeIfDeleted(
-          event,
-          at,
-          `[billing] BILLING_SUBSCRIPTION_UNKNOWN type=${event.type} subscription=${providerSubscriptionId}`,
-        );
-        if (acknowledged) return acknowledged;
-        throw new ApiError(
-          404,
-          "BILLING_SUBSCRIPTION_NOT_FOUND",
-          "The billing provider named an unknown subscription.",
-        );
+        return acknowledgeUnknownSubscription(event, at, providerSubscriptionId);
       }
       await input.store.upsertSubscription({
         ...existing,
@@ -975,8 +1029,14 @@ export function createBillingService(input: {
         continue;
       }
       // The checkout completed just before it could be expired, so this account
-      // has a subscription that is not in the local row yet. Cancel it directly.
+      // has a subscription that is not in the local row yet. Cancel it directly
+      // and keep a tombstone for the provider events that follow.
       await input.provider.cancelSubscription(closed.subscriptionId);
+      await input.store.recordOrphanedProviderSubscription(
+        input.provider.name,
+        closed.subscriptionId,
+        "deletion_late_checkout",
+      );
       canceled.add(closed.subscriptionId);
     }
     if (existing && existing.status !== "canceled") {

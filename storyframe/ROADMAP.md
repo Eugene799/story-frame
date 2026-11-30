@@ -29,7 +29,7 @@ evidence of a live provider, hosted migration, or production capacity check.
 | 12A–12E | Implemented | Footage ingest, transcripts/corrections, clip proposals, private clip exports and batches. | Real provider quota/terms review remains part of Phase 17. |
 | 13 | Implemented | Allowlisted scoped edit plans, conflicts, previews, fingerprint recheck, one-revision undo. | — |
 | 14 | Implemented | Provider spend, storage/operation accounting, customer credits, project spend views. | Hosted rate-card review remains part of Phase 17. |
-| 15 | Fake-backed | Fake checkout, subscriptions, cancellation, payload redaction, webhook verification. Stripe adapter exists. | Stripe test-mode setup, then live keys/webhook; live renewal and allowances. No Stripe Price IDs are needed. Migrations 35–38 are local/unapplied. |
+| 15 | Fake-backed | Fake checkout, subscriptions, cancellation, payload redaction, webhook verification. Stripe adapter exists. | Stripe test-mode setup, then live keys/webhook; live renewal and allowances. No Stripe Price IDs are needed. Migrations 35–38 are local/unapplied; 39 is applied. |
 | 16A | Implemented | Versioned project backup/import with media bytes, checksums, restore remapping. | Large hosted-bundle drill remains part of Phase 22. |
 | 16B | Fake-backed | Invitations, verified-email acceptance, roles, revocation fencing, comments, exact-fingerprint approvals. **Team & review** Studio tab and project **Review** tab added. Resend adapter sends an invitation link and is tested against a local double. | Set `RESEND_FROM_EMAIL` on a verified sending domain, then verify a real invitation. Enterprise SSO is deferred unless launch scope requires it. |
 | 16C | Fake-backed | Reusable brand recipes without private media. | — |
@@ -493,7 +493,7 @@ cd storyframe
 npx vitest run tests/migrations.test.ts
 ```
 
-The test applies migrations through 35, seeds billing rows, then applies 36 through 38 in order.
+The test applies migrations through 35, seeds billing rows, then applies 36 through 39 in order.
 Verify the hosted schema:
 
 ```sql

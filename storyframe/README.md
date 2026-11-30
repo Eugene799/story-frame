@@ -521,7 +521,7 @@ row claim keeps that pass off the row, so the export ends with one media row, on
 hosted project. It discovers every `.sql` file in `supabase/migrations` instead of a hand-maintained
 list, and rejects an empty directory, a malformed filename, or a duplicate timestamp. `tests/migrations.test.ts`
 also applies migrations through 35, seeds representative project, usage, credit, and billing rows, then
-applies 36 through 38 and checks that the new schema and the existing data both survive. They are written for
+applies 36 through 39 and checks that the new schema and the existing data both survive. They are written for
 a project whose `public` schema does not already contain these tables. Apply them in filename order:
 
 1. `20261124090000_create_ai_usage.sql`
@@ -562,6 +562,7 @@ a project whose `public` schema does not already contain these tables. Apply the
 36. `20261128190000_create_studio_records.sql` (Phases 16–D1: server-owned records for backups, teams and workspace memberships, brands, formats, languages, publishing, API keys, templates, and discovery)
 37. `20261128200000_add_long_form_studio_kind.sql` (Phase 18: `long_form` chapter plans in the server-owned record table, plus project-delete cleanup)
 38. `20261129210000_add_youtube_oauth_kind.sql` (Phase 20: the `youtube_oauth` record kind used by the encrypted channel token store)
+39. `20261130120000_create_billing_orphaned_subscriptions.sql` (Phase 15: service-owned tombstones for provider subscriptions deliberately left without a local row)
 
 Run the compatibility check first. It must return no rows:
 
@@ -579,7 +580,7 @@ where table_schema = 'public'
     'footage_sources', 'footage_transcripts', 'footage_transcript_revisions',
     'footage_transcription_usage', 'footage_clip_proposals', 'edit_plans',
     'account_credit_ledger', 'billing_subscriptions', 'billing_checkout_sessions',
-    'billing_events', 'studio_records'
+    'billing_events', 'billing_orphaned_subscriptions', 'studio_records'
   );
 ```
 
@@ -625,7 +626,7 @@ fail. Media upload and playback keep working because their R2 ledger writes are 
 answer `503 TRANSCRIPT_STORE_UNAVAILABLE`, while 12A footage ingest and playback remain unaffected. The thirty-first,
 `20261128140000_add_footage_clip_proposals.sql`, is also **not applied**; until it is, proposal reads/generation answer
 `503 CLIP_PROPOSAL_STORE_UNAVAILABLE`, while transcript routes remain unaffected. `npm run verify:sql` proves all
-thirty-eight files locally; the 12B prerequisite checks cover the migration boundary, additive channel column, nullable legacy state, zero/over-limit rejection, immutable revisions, replay/key-reuse behavior, and the pending-attempt guard. The 12C checks cover the revision-pinned row, exact range, warning-array, authenticated-read denial, and append-only grants. The 12D/12E checks cover the new kinds, one-pending-per-proposal rule, 90-second range cap, required manifest, and service-only grants. The Phase 13 checks cover base-version/fingerprint validation, cascade cleanup, browser denial, and the atomic apply function: one revision, applied status at the returned version, stale-project rollback, double-apply refusal, expiry, and missing-plan/browser denials. The credit checks cover the separate customer/promotional/provider-unit totals, reconciliation counts, idempotency, zero rejection, browser denial, and project-delete preservation. The Phase 15 checks cover one subscription per owner, unique provider ids and checkout idempotency keys, unique provider event ids, and browser denial for all three billing tables. The thirty-fifth migration, `20261128180000_create_billing.sql`, is **not applied**; until it is, billing routes answer `503 BILLING_STORE_UNAVAILABLE` while existing project and render routes keep their legacy guards. The studio checks cover owner/kind/key uniqueness, the kind allowlist (including `long_form`), global API-key and invitation digest uniqueness, and browser denial; the thirty-sixth migration, `20261128190000_create_studio_records.sql`, is **not applied**, so the Studio, discovery, backup, publishing, public API, and long-form routes answer `503 STUDIO_STORE_UNAVAILABLE`. The thirty-seventh migration, `20261128200000_add_long_form_studio_kind.sql`, is also **local/unapplied** and must follow migration 36. The thirty-eighth migration, `20261129210000_add_youtube_oauth_kind.sql`, adds the encrypted YouTube token kind and must follow it as well. After applying the first two Phase 9 migrations a PostgREST probe returned `200` for
+thirty-nine files locally; the 12B prerequisite checks cover the migration boundary, additive channel column, nullable legacy state, zero/over-limit rejection, immutable revisions, replay/key-reuse behavior, and the pending-attempt guard. The 12C checks cover the revision-pinned row, exact range, warning-array, authenticated-read denial, and append-only grants. The 12D/12E checks cover the new kinds, one-pending-per-proposal rule, 90-second range cap, required manifest, and service-only grants. The Phase 13 checks cover base-version/fingerprint validation, cascade cleanup, browser denial, and the atomic apply function: one revision, applied status at the returned version, stale-project rollback, double-apply refusal, expiry, and missing-plan/browser denials. The credit checks cover the separate customer/promotional/provider-unit totals, reconciliation counts, idempotency, zero rejection, browser denial, and project-delete preservation. The Phase 15 checks cover one subscription per owner, unique provider ids and checkout idempotency keys, unique provider event ids, and browser denial for all three billing tables. The thirty-fifth migration, `20261128180000_create_billing.sql`, is **not applied**; until it is, billing routes answer `503 BILLING_STORE_UNAVAILABLE` while existing project and render routes keep their legacy guards. The studio checks cover owner/kind/key uniqueness, the kind allowlist (including `long_form`), global API-key and invitation digest uniqueness, and browser denial; the thirty-sixth migration, `20261128190000_create_studio_records.sql`, is **not applied**, so the Studio, discovery, backup, publishing, public API, and long-form routes answer `503 STUDIO_STORE_UNAVAILABLE`. The thirty-seventh migration, `20261128200000_add_long_form_studio_kind.sql`, is also **local/unapplied** and must follow migration 36. The thirty-eighth migration, `20261129210000_add_youtube_oauth_kind.sql`, adds the encrypted YouTube token kind and must follow it as well. The thirty-ninth migration, `20261130120000_create_billing_orphaned_subscriptions.sql`, was applied through the management API on 2026-11-30: a direct probe confirmed the table, its composite primary key and checks, RLS enabled, an anonymous request refused with `42501`, and a service-role read returning `200 []`. It is independent of migrations 24–38, so billing routes remain `503 BILLING_STORE_UNAVAILABLE` until migration 35 is applied. After applying the first two Phase 9 migrations a PostgREST probe returned `200` for
 `render_snapshots.kind`, `render_snapshots.media_id`, and `video_usage`.** The Phase 6 catalog was
 checked directly after applying it: `media_metadata.provenance` and its object constraint exist,
 `media_metadata_ready_stock_import_key` is a partial unique index on the owner, project, provider, asset id, and
@@ -892,8 +893,9 @@ Both routes require a verified session and use the service role only after the s
   and deletes the account's private R2 objects, then deletes the Supabase auth user (cascading every owner-scoped row).
   A storage or provider failure, including a missing R2 configuration, aborts before the auth user is deleted so the
   request can be retried and no private bytes are orphaned; R2 deletes are idempotent. Late provider webhooks for a
-  deleted checkout or subscription are acknowledged without retries only when the account itself is gone; an
-  out-of-order event for a live account still returns 404 so the provider retries it.
+  deleted checkout or subscription are acknowledged when the account itself is gone. A subscription deliberately
+  orphaned by a canceled duplicate checkout is also recorded and acknowledged; any other out-of-order subscription
+  event for a live account still returns 404 so the provider retries it.
 
 `GET /` is a public landing page; the signed-in workspace is `GET /app`. `GET /privacy` and `GET /terms` are public,
 server-rendered pages sourced from the Markdown in [`docs/youtube-oauth`](docs/youtube-oauth); they are not behind the
@@ -1327,7 +1329,10 @@ fallback from `stripe` to the fake adapter. `GET /api/billing/plans` and
 amount before work starts. A second checkout is refused with
 `409 BILLING_SUBSCRIPTION_ACTIVE` while a subscription is still in effect. If one
 completes anyway, the stored provider subscription id is kept and the duplicate is
-canceled at the provider instead of replacing it.
+canceled at the provider instead of replacing it. The canceled duplicate is
+recorded as a deliberately orphaned provider subscription, so its later update and
+deletion events are acknowledged instead of returning 404 forever while the account
+is live.
 
 The Stripe adapter creates a subscription-mode Checkout Session server-side with
 the exact amount, plan/owner metadata, and the checkout id as Stripe's idempotency
@@ -1474,7 +1479,7 @@ for comments and exact-fingerprint approval.
   story project with provenance retained in the idea record. Every card is
   labeled demo; no live trend source, metric, or claim is fabricated.
 
-Migrations 36 through 38 are **local/unapplied** and must be applied in order. Phase 17
+Migrations 36 through 38 are **local/unapplied** and must be applied in order; migration 39 (the billing orphan tombstones) is applied. Phase 17
 (launch audit), Phase 22 (measured load/disaster recovery), and D6 (production
 discovery audit) remain real gates: they need hosted journeys, real providers,
 measured load, and an isolated restore environment. A local, fake-backed version of

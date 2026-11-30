@@ -8,6 +8,8 @@ import { listMigrations, MIGRATIONS_DIR } from "../scripts/migrations";
 const STUDIO_MIGRATION = "20261128190000_create_studio_records.sql";
 const LONG_FORM_MIGRATION = "20261128200000_add_long_form_studio_kind.sql";
 const YOUTUBE_OAUTH_MIGRATION = "20261129210000_add_youtube_oauth_kind.sql";
+const BILLING_ORPHANED_MIGRATION =
+  "20261130120000_create_billing_orphaned_subscriptions.sql";
 
 const USER_A = "11111111-1111-4111-8111-111111111111";
 const USER_B = "22222222-2222-4222-8222-222222222222";
@@ -263,6 +265,22 @@ describe("studio migration upgrade path", () => {
         const youtubeMigration = upgradeMigrations.shift()!;
         await db.exec(readFileSync(join(MIGRATIONS_DIR, youtubeMigration), "utf8"));
         expect(youtubeMigration).toBe(YOUTUBE_OAUTH_MIGRATION);
+
+        // Migration 39 adds the deliberately orphaned subscription tombstones.
+        const orphanMigration = upgradeMigrations.shift()!;
+        await db.exec(readFileSync(join(MIGRATIONS_DIR, orphanMigration), "utf8"));
+        expect(orphanMigration).toBe(BILLING_ORPHANED_MIGRATION);
+        expect(await tableExists(db, "public.billing_orphaned_subscriptions")).toBe(true);
+        expect(
+          await errorCode(() =>
+            as(
+              db,
+              "authenticated",
+              USER_A,
+              "select count(*) from public.billing_orphaned_subscriptions",
+            ),
+          ),
+        ).toBe("42501");
         expect(upgradeMigrations).toEqual([]);
         expect(await count(db, "studio_records", "true")).toBe(3);
 
