@@ -26,6 +26,8 @@ interface BillingSubscriptionRow {
   currentPeriodEnd: string;
   cancelAtPeriodEnd: boolean;
   provider: string;
+  /** True when this row belongs to the provider's live mode. */
+  livemode: boolean;
   providerCustomerId: string | null;
   providerSubscriptionId: string | null;
   createdAt: string;
@@ -46,6 +48,7 @@ interface BillingCheckoutRow {
   amountUsd: number;
   status: "pending" | "completed" | "expired";
   provider: string;
+  livemode: boolean;
   providerSessionId: string;
   idempotencyKey: string;
   expiresAt: string;
@@ -200,6 +203,7 @@ function subscriptionRow(raw: Record<string, unknown>): BillingSubscriptionRow {
     currentPeriodEnd: text(raw, "current_period_end"),
     cancelAtPeriodEnd: bool(raw, "cancel_at_period_end"),
     provider: text(raw, "provider"),
+    livemode: bool(raw, "livemode"),
     providerCustomerId: nullableText(raw, "provider_customer_id"),
     providerSubscriptionId: nullableText(raw, "provider_subscription_id"),
     createdAt: text(raw, "created_at"),
@@ -229,6 +233,7 @@ function checkoutRow(raw: Record<string, unknown>): BillingCheckoutRow {
     amountUsd: Number(raw.amount_usd),
     status,
     provider: text(raw, "provider"),
+    livemode: bool(raw, "livemode"),
     providerSessionId: text(raw, "provider_session_id"),
     idempotencyKey: text(raw, "idempotency_key"),
     expiresAt: text(raw, "expires_at"),
@@ -251,10 +256,10 @@ export function createSupabaseBillingStore(input: {
   const writeHeaders = { ...authHeaders, "Content-Type": "application/json", Prefer: "return=representation" };
   const subscriptionColumns =
     "owner_id,plan_id,term,status,seats,current_period_start,current_period_end,cancel_at_period_end," +
-    "provider,provider_customer_id,provider_subscription_id,created_at,updated_at";
+    "provider,livemode,provider_customer_id,provider_subscription_id,created_at,updated_at";
   const checkoutColumns =
-    "id,owner_id,plan_id,term,seats,amount_usd,status,provider,provider_session_id,idempotency_key," +
-    "expires_at,created_at,completed_at";
+    "id,owner_id,plan_id,term,seats,amount_usd,status,provider,livemode,provider_session_id," +
+    "idempotency_key,expires_at,created_at,completed_at";
 
   async function request(target: string, init: RequestInit, action: string): Promise<unknown> {
     let response: Response;
@@ -437,6 +442,7 @@ export function createSupabaseBillingStore(input: {
               amount_usd: row.amountUsd,
               status: row.status,
               provider: row.provider,
+              livemode: row.livemode,
               provider_session_id: row.providerSessionId,
               idempotency_key: row.idempotencyKey,
               expires_at: row.expiresAt,
@@ -481,13 +487,17 @@ export function createSupabaseBillingStore(input: {
         current_period_end: row.currentPeriodEnd,
         cancel_at_period_end: row.cancelAtPeriodEnd,
         provider: row.provider,
+        livemode: row.livemode,
         provider_customer_id: row.providerCustomerId,
         provider_subscription_id: row.providerSubscriptionId,
         updated_at: row.updatedAt,
       };
       if (existing) {
         await request(
-          table("billing_subscriptions", { owner_id: `eq.${row.ownerId}` }),
+          table("billing_subscriptions", {
+            owner_id: `eq.${row.ownerId}`,
+            livemode: `eq.${row.livemode}`,
+          }),
           { method: "PATCH", headers: writeHeaders, body: JSON.stringify(body) },
           "the subscription update",
         );
@@ -508,6 +518,7 @@ export function createSupabaseBillingStore(input: {
         await request(
           table("billing_subscriptions", {
             owner_id: `eq.${row.ownerId}`,
+            livemode: `eq.${row.livemode}`,
             status: "neq.canceled",
             updated_at: `lte.${row.updatedAt}`,
           }),
@@ -523,6 +534,7 @@ export function createSupabaseBillingStore(input: {
               current_period_end: row.currentPeriodEnd,
               cancel_at_period_end: row.cancelAtPeriodEnd,
               provider: row.provider,
+              livemode: row.livemode,
               provider_customer_id: row.providerCustomerId,
               provider_subscription_id: row.providerSubscriptionId,
               updated_at: row.updatedAt,
@@ -829,6 +841,7 @@ export function createBillingService(input: {
       amountUsd: plan.prices[request.term],
       status: "pending",
       provider: input.provider.name,
+      livemode: provider.livemode,
       providerSessionId: provider.providerSessionId,
       idempotencyKey,
       expiresAt: provider.expiresAt,
@@ -890,6 +903,22 @@ export function createBillingService(input: {
     );
   }
 
+  /**
+   * A webhook from the wrong provider mode must not mutate stored state.
+   * Acknowledge it so the provider stops retrying, but leave the row untouched.
+   */
+  async function acknowledgeModeMismatch(
+    event: BillingWebhookEvent,
+    at: number,
+    detail: string,
+  ): Promise<{ processed: boolean; duplicate: boolean }> {
+    log.error(
+      `[billing] BILLING_MODE_MISMATCH ${detail} event=${event.id} livemode=${event.livemode}`,
+    );
+    await input.store.markEventProcessed(event.id, new Date(at).toISOString());
+    return { processed: true, duplicate: false };
+  }
+
   async function handleWebhook(
     rawBody: string,
     signature: string | null,
@@ -948,6 +977,9 @@ export function createBillingService(input: {
           "The billing provider named an unknown checkout.",
         );
       }
+      if (checkout.livemode !== event.livemode) {
+        return acknowledgeModeMismatch(event, at, `checkout=${checkout.id}`);
+      }
       if (checkout.status !== "pending") {
         log.error("[billing] BILLING_CHECKOUT_NOT_PENDING");
       } else {
@@ -963,6 +995,13 @@ export function createBillingService(input: {
           );
         }
         const existing = await input.store.getSubscription(checkout.ownerId);
+        if (existing && existing.livemode !== event.livemode) {
+          return acknowledgeModeMismatch(
+            event,
+            at,
+            `subscription=${existing.providerSubscriptionId ?? checkout.ownerId}`,
+          );
+        }
         // A second checkout can complete for an account with a live
         // subscription (for example two checkout tabs opened before the first
         // completed). Replacing the stored provider id would orphan the first
@@ -1003,6 +1042,7 @@ export function createBillingService(input: {
             currentPeriodEnd: new Date(end).toISOString(),
             cancelAtPeriodEnd: false,
             provider: checkout.provider,
+            livemode: checkout.livemode,
             providerCustomerId:
               providerCustomerId ?? existing?.providerCustomerId ?? (fake ? `fake_customer_${checkout.ownerId}` : null),
             providerSubscriptionId:
@@ -1018,6 +1058,9 @@ export function createBillingService(input: {
       if (!existing) {
         return acknowledgeUnknownSubscription(event, at, providerSubscriptionId);
       }
+      if (existing.livemode !== event.livemode) {
+        return acknowledgeModeMismatch(event, at, `subscription=${providerSubscriptionId}`);
+      }
       // Cancellation is terminal, and an older failure must not overwrite a
       // newer active/past-due state. Acknowledging without applying still marks
       // the event processed so the provider stops retrying it.
@@ -1027,6 +1070,7 @@ export function createBillingService(input: {
         await input.store.updateSubscriptionIfNewer({
           ...existing,
           status: "past_due",
+          livemode: event.livemode,
           updatedAt: event.createdAt,
         });
       }
@@ -1036,6 +1080,9 @@ export function createBillingService(input: {
       if (!existing) {
         return acknowledgeUnknownSubscription(event, at, providerSubscriptionId);
       }
+      if (existing.livemode !== event.livemode) {
+        return acknowledgeModeMismatch(event, at, `subscription=${providerSubscriptionId}`);
+      }
       // `customer.subscription.deleted` is final, so a late update for the same
       // subscription must not restore an entitlement that already ended. Every
       // other update syncs the provider's status, scheduled cancellation, and
@@ -1044,6 +1091,7 @@ export function createBillingService(input: {
         await input.store.updateSubscriptionIfNewer({
           ...existing,
           status: billingStatusData(event) ?? existing.status,
+          livemode: event.livemode,
           cancelAtPeriodEnd:
             optionalBooleanData(event, "cancelAtPeriodEnd") ?? existing.cancelAtPeriodEnd,
           currentPeriodStart:
@@ -1059,9 +1107,13 @@ export function createBillingService(input: {
       if (!existing) {
         return acknowledgeUnknownSubscription(event, at, providerSubscriptionId);
       }
+      if (existing.livemode !== event.livemode) {
+        return acknowledgeModeMismatch(event, at, `subscription=${providerSubscriptionId}`);
+      }
       await input.store.upsertSubscription({
         ...existing,
         status: "canceled",
+        livemode: event.livemode,
         cancelAtPeriodEnd: false,
         updatedAt: laterTimestamp(existing.updatedAt, event.createdAt),
       });

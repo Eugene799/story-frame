@@ -28,6 +28,7 @@ function stubStripe(
   status = 200,
   subscriptionStatus = status,
   sessionStatus: "open" | "complete" | "expired" = "open",
+  livemode = false,
 ): { calls: StripeCall[]; fetchImpl: typeof fetch } {
   const calls: StripeCall[] = [];
   const fetchImpl = (async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -103,6 +104,7 @@ function stubStripe(
         JSON.stringify({
           id: "cs_test_123",
           object: "checkout.session",
+          livemode,
           url: STRIPE_URL,
           expires_at: Math.floor(Date.now() / 1000) + 1800,
           status: url === STRIPE_SESSION ? sessionStatus : "open",
@@ -126,14 +128,17 @@ function checkoutEvent(
   type: "checkout.session.completed" | "checkout.session.async_payment_succeeded" =
     "checkout.session.completed",
   paymentStatus: "paid" | "unpaid" | "no_payment_required" = "paid",
+  livemode = false,
+  sessionId = "cs_test_123",
 ): string {
   return JSON.stringify({
     id: rawId,
     type,
     created: Math.floor(Date.now() / 1000),
+    livemode,
     data: {
       object: {
-        id: "cs_test_123",
+        id: sessionId,
         subscription: "sub_test_123",
         customer: "cus_test_123",
         payment_status: paymentStatus,
@@ -150,15 +155,18 @@ function subscriptionUpdatedEvent(
     cancelAtPeriodEnd?: boolean;
     periodStart?: number;
     periodEnd?: number;
+    subscriptionId?: string;
+    livemode?: boolean;
   } = {},
 ): string {
   return JSON.stringify({
     id: input.eventId ?? "evt_stripe_subscription_updated_1",
     type: "customer.subscription.updated",
     created: Math.floor(Date.now() / 1000),
+    livemode: input.livemode ?? false,
     data: {
       object: {
-        id: "sub_test_123",
+        id: input.subscriptionId ?? "sub_test_123",
         object: "subscription",
         status: input.status ?? "active",
         cancel_at_period_end: input.cancelAtPeriodEnd ?? true,
@@ -182,11 +190,13 @@ function subscriptionUpdatedEvent(
 function subscriptionDeletedEvent(
   eventId = "evt_stripe_subscription_deleted_1",
   subscriptionId = "sub_test_123",
+  livemode = false,
 ): string {
   return JSON.stringify({
     id: eventId,
     type: "customer.subscription.deleted",
     created: Math.floor(Date.now() / 1000),
+    livemode,
     data: {
       object: { id: subscriptionId, object: "subscription", metadata: { owner_id: USER_A.id } },
     },
@@ -204,8 +214,9 @@ async function postWebhook(app: TestApp, raw: string, signature: string): Promis
 async function startStripeApp(
   subscriptionStatus = 200,
   sessionStatus: "open" | "complete" | "expired" = "open",
+  livemode = false,
 ): Promise<{ app: TestApp; calls: StripeCall[] }> {
-  const { calls, fetchImpl } = stubStripe(200, subscriptionStatus, sessionStatus);
+  const { calls, fetchImpl } = stubStripe(200, subscriptionStatus, sessionStatus, livemode);
   const app = await startTestServer({
     fetchImpl,
     env: {
@@ -321,12 +332,108 @@ describe("Stripe billing provider", () => {
     });
     expect(app.supabase.billingCheckouts[0]).toMatchObject({
       provider: "stripe",
+      livemode: false,
       status: "completed",
     });
 
     const duplicate = await postWebhook(app, raw, stripeSignature(raw));
     expect(await duplicate.json()).toMatchObject({ processed: true, duplicate: true });
     expect(app.supabase.billingSubscriptions).toHaveLength(1);
+  });
+
+  it("stores live checkout mode and completes a live subscription", async () => {
+    const started = await startStripeApp(200, "open", true);
+    app = started.app;
+    const checkoutResponse = await apiRequest(
+      app.url,
+      "/api/billing/checkout",
+      {
+        method: "POST",
+        headers: { "Idempotency-Key": "stripe-live-checkout-1" },
+        body: JSON.stringify({ planId: "creator", term: "month", seats: 1 }),
+      },
+      USER_A.token,
+    );
+    expect(checkoutResponse.status).toBe(201);
+    expect(app.supabase.billingCheckouts[0]).toMatchObject({ livemode: true });
+
+    const raw = checkoutEvent(
+      "evt_stripe_live_checkout_1",
+      "checkout.session.completed",
+      "paid",
+      true,
+    );
+    const accepted = await postWebhook(app, raw, stripeSignature(raw));
+    expect(accepted.status).toBe(200);
+    expect(app.supabase.billingSubscriptions[0]).toMatchObject({
+      provider: "stripe",
+      livemode: true,
+      status: "active",
+      provider_subscription_id: "sub_test_123",
+    });
+  });
+
+  it("does not let a test-mode Stripe event mutate a live subscription", async () => {
+    const started = await startStripeApp();
+    app = started.app;
+    const originalAt = "2026-11-01T00:00:00.000Z";
+    app.supabase.billingSubscriptions.push({
+      owner_id: USER_A.id,
+      plan_id: "creator",
+      term: "month",
+      status: "active",
+      seats: 1,
+      current_period_start: originalAt,
+      current_period_end: "2026-12-01T00:00:00.000Z",
+      cancel_at_period_end: false,
+      provider: "stripe",
+      livemode: true,
+      provider_customer_id: "cus_live_mode",
+      provider_subscription_id: "sub_test_123",
+      created_at: originalAt,
+      updated_at: originalAt,
+    });
+
+    const testUpdate = subscriptionUpdatedEvent({
+      eventId: "evt_stripe_mode_test_update",
+      subscriptionId: "sub_test_123",
+      status: "past_due",
+      cancelAtPeriodEnd: true,
+      livemode: false,
+    });
+    const testResponse = await postWebhook(app, testUpdate, stripeSignature(testUpdate));
+    expect(testResponse.status).toBe(200);
+    expect(await testResponse.json()).toMatchObject({ processed: true, duplicate: false });
+    expect(app.supabase.billingSubscriptions[0]).toMatchObject({
+      status: "active",
+      cancel_at_period_end: false,
+      updated_at: originalAt,
+      livemode: true,
+    });
+
+    const liveUpdate = subscriptionUpdatedEvent({
+      eventId: "evt_stripe_mode_live_update",
+      subscriptionId: "sub_test_123",
+      status: "past_due",
+      cancelAtPeriodEnd: false,
+      livemode: true,
+    });
+    expect((await postWebhook(app, liveUpdate, stripeSignature(liveUpdate))).status).toBe(200);
+    expect(app.supabase.billingSubscriptions[0]).toMatchObject({
+      status: "past_due",
+      livemode: true,
+    });
+
+    const testDelete = subscriptionDeletedEvent(
+      "evt_stripe_mode_test_delete",
+      "sub_test_123",
+      false,
+    );
+    expect((await postWebhook(app, testDelete, stripeSignature(testDelete))).status).toBe(200);
+    expect(app.supabase.billingSubscriptions[0]).toMatchObject({
+      status: "past_due",
+      livemode: true,
+    });
   });
 
   it("holds an unpaid completed checkout until the signed async success arrives", async () => {
@@ -394,6 +501,7 @@ describe("Stripe billing provider", () => {
       id: "evt_stripe_invoice_1",
       type: "invoice.payment_failed",
       created: Math.floor(Date.now() / 1000),
+      livemode: false,
       data: {
         object: {
           id: "in_test_123",
@@ -406,18 +514,31 @@ describe("Stripe billing provider", () => {
     expect(failed).toMatchObject({
       id: "evt_stripe_invoice_1",
       type: "invoice.payment_failed",
+      livemode: false,
       data: { providerSubscriptionId: "sub_test_123", ownerId: USER_A.id },
     });
 
     const checkoutRaw = checkoutEvent();
     const checkout = provider.verifyWebhook(checkoutRaw, stripeSignature(checkoutRaw));
+    expect(checkout.livemode).toBe(false);
     expect(checkout.data.ownerId).toBe(USER_A.id);
+
+    const missingModeRaw = JSON.stringify({
+      id: "evt_stripe_missing_mode_1",
+      type: "invoice.payment_failed",
+      created: Math.floor(Date.now() / 1000),
+      data: { object: { id: "in_test_missing_mode", subscription: "sub_test_123" } },
+    });
+    expect(() =>
+      provider.verifyWebhook(missingModeRaw, stripeSignature(missingModeRaw)),
+    ).toThrow(/livemode flag/);
 
     // 2025-03-31.basil moved the subscription under the invoice's parent.
     const movedRaw = JSON.stringify({
       id: "evt_stripe_invoice_parent_1",
       type: "invoice.payment_failed",
       created: Math.floor(Date.now() / 1000),
+      livemode: false,
       data: {
         object: {
           id: "in_test_124",
@@ -435,6 +556,7 @@ describe("Stripe billing provider", () => {
       id: "evt_stripe_updated_1",
       type: "customer.subscription.updated",
       created: Math.floor(Date.now() / 1000),
+      livemode: false,
       data: {
         object: {
           id: "sub_test_123",
@@ -463,6 +585,7 @@ describe("Stripe billing provider", () => {
       id: "evt_stripe_updated_items_1",
       type: "customer.subscription.updated",
       created: Math.floor(Date.now() / 1000),
+      livemode: false,
       data: {
         object: {
           id: "sub_test_123",
@@ -497,6 +620,7 @@ describe("Stripe billing provider", () => {
       id: "evt_stripe_deleted_1",
       type: "customer.subscription.deleted",
       created: Math.floor(Date.now() / 1000),
+      livemode: false,
       data: { object: { id: "sub_test_123" } },
     });
     const deleted = provider.verifyWebhook(deletedRaw, stripeSignature(deletedRaw));
@@ -577,6 +701,7 @@ describe("Stripe billing provider", () => {
       provider_session_id: sessionId,
       idempotency_key: key,
       expires_at: expiresAt,
+      livemode: false,
       created_at: createdAt,
       completed_at: null,
     });
@@ -590,6 +715,7 @@ describe("Stripe billing provider", () => {
         id: eventId,
         type: "checkout.session.completed",
         created: Math.floor(Date.now() / 1000),
+        livemode: false,
         data: {
           object: { id: sessionId, subscription: subscriptionId, customer: "cus_test_123" },
         },

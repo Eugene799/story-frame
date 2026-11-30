@@ -22,11 +22,13 @@ function event(
   data: Record<string, unknown>,
   id: string = randomUUID(),
   createdAt = new Date().toISOString(),
+  livemode = false,
 ): string {
   return JSON.stringify({
     id: `evt_${id}`,
     type,
     created_at: createdAt,
+    livemode,
     data,
   });
 }
@@ -114,6 +116,7 @@ describe("billing plans and fake checkout", () => {
       status: "pending",
     });
     expect(first.checkout.checkoutUrl).toContain("/api/billing/fake-checkout/");
+    expect(app.supabase.billingCheckouts[0]).toMatchObject({ livemode: false });
 
     const replay = await apiRequest(
       app.url,
@@ -373,6 +376,161 @@ describe("billing plans and fake checkout", () => {
     });
   });
 
+  it("does not let events from another provider mode mutate a subscription", async () => {
+    const originalAt = "2026-11-01T00:00:00.000Z";
+    const base = {
+      plan_id: "creator",
+      term: "month",
+      status: "active",
+      seats: 1,
+      current_period_start: originalAt,
+      current_period_end: "2026-12-01T00:00:00.000Z",
+      cancel_at_period_end: false,
+      provider: "fake",
+      provider_customer_id: null,
+      created_at: originalAt,
+      updated_at: originalAt,
+    };
+    app.supabase.billingSubscriptions.push(
+      {
+        ...base,
+        owner_id: USER_A.id,
+        livemode: true,
+        provider_subscription_id: "fake_sub_mode_live",
+      },
+      {
+        ...base,
+        owner_id: USER_B.id,
+        livemode: false,
+        provider_subscription_id: "fake_sub_mode_test",
+      },
+    );
+
+    const testEvents = [
+      event(
+        "invoice.payment_failed",
+        { providerSubscriptionId: "fake_sub_mode_live" },
+        "mode-test-failure",
+        "2026-11-30T13:00:00.000Z",
+        false,
+      ),
+      event(
+        "customer.subscription.updated",
+        {
+          providerSubscriptionId: "fake_sub_mode_live",
+          subscriptionStatus: "past_due",
+          cancelAtPeriodEnd: true,
+        },
+        "mode-test-update",
+        "2026-11-30T13:10:00.000Z",
+        false,
+      ),
+      event(
+        "customer.subscription.deleted",
+        { providerSubscriptionId: "fake_sub_mode_live" },
+        "mode-test-delete",
+        "2026-11-30T13:20:00.000Z",
+        false,
+      ),
+    ];
+    for (const raw of testEvents) {
+      const response = await postWebhook(app, raw);
+      expect(response.status).toBe(200);
+      expect(await response.json()).toMatchObject({ processed: true, duplicate: false });
+    }
+    expect(
+      app.supabase.billingSubscriptions.find(
+        (row) => row.provider_subscription_id === "fake_sub_mode_live",
+      ),
+    ).toMatchObject({
+      status: "active",
+      cancel_at_period_end: false,
+      updated_at: originalAt,
+      livemode: true,
+    });
+
+    const liveEventForTest = event(
+      "customer.subscription.updated",
+      {
+        providerSubscriptionId: "fake_sub_mode_test",
+        subscriptionStatus: "past_due",
+      },
+      "mode-live-on-test",
+      "2026-11-30T14:00:00.000Z",
+      true,
+    );
+    expect((await postWebhook(app, liveEventForTest)).status).toBe(200);
+    expect(
+      app.supabase.billingSubscriptions.find(
+        (row) => row.provider_subscription_id === "fake_sub_mode_test",
+      ),
+    ).toMatchObject({ status: "active", livemode: false });
+
+    const liveEvent = event(
+      "customer.subscription.updated",
+      {
+        providerSubscriptionId: "fake_sub_mode_live",
+        subscriptionStatus: "past_due",
+      },
+      "mode-live-on-live",
+      "2026-11-30T14:10:00.000Z",
+      true,
+    );
+    expect((await postWebhook(app, liveEvent)).status).toBe(200);
+    expect(
+      app.supabase.billingSubscriptions.find(
+        (row) => row.provider_subscription_id === "fake_sub_mode_live",
+      ),
+    ).toMatchObject({ status: "past_due", livemode: true });
+  });
+
+  it("does not complete a live checkout from a test-mode event", async () => {
+    const createdAt = "2026-11-01T00:00:00.000Z";
+    const sessionId = "fake_cs_mode_live";
+    app.supabase.billingCheckouts.push({
+      id: "33333333-3333-4333-8333-333333333333",
+      owner_id: USER_A.id,
+      plan_id: "creator",
+      term: "month",
+      seats: 1,
+      amount_usd: 29,
+      status: "pending",
+      provider: "fake",
+      livemode: true,
+      provider_session_id: sessionId,
+      idempotency_key: "mode-live-checkout",
+      expires_at: "2026-12-01T00:00:00.000Z",
+      created_at: createdAt,
+      completed_at: null,
+    });
+
+    const testEvent = event(
+      "checkout.session.completed",
+      { providerSessionId: sessionId },
+      "mode-checkout-test",
+      "2026-11-30T13:00:00.000Z",
+      false,
+    );
+    expect((await postWebhook(app, testEvent)).status).toBe(200);
+    expect(app.supabase.billingCheckouts[0]).toMatchObject({ status: "pending" });
+    expect(app.supabase.billingSubscriptions).toHaveLength(0);
+
+    const liveEvent = event(
+      "checkout.session.completed",
+      { providerSessionId: sessionId },
+      "mode-checkout-live",
+      "2026-11-30T14:00:00.000Z",
+      true,
+    );
+    expect((await postWebhook(app, liveEvent)).status).toBe(200);
+    expect(app.supabase.billingCheckouts[0]).toMatchObject({ status: "completed" });
+    expect(app.supabase.billingSubscriptions[0]).toMatchObject({
+      provider: "fake",
+      livemode: true,
+      status: "active",
+    });
+  });
+
   it("does not move a canceled subscription back to past_due from a late payment failure", async () => {
     const checkout = await subscribe(app);
     const completed = event(
@@ -593,6 +751,7 @@ describe("billing webhook concurrency", () => {
       current_period_end: "2026-12-01T00:00:00.000Z",
       cancel_at_period_end: false,
       provider: "fake",
+      livemode: false,
       provider_customer_id: null,
       provider_subscription_id: providerSubscriptionId,
       created_at: originalAt,
@@ -662,6 +821,7 @@ describe("billing webhook concurrency", () => {
       currentPeriodEnd: "2026-12-01T00:00:00.000Z",
       cancelAtPeriodEnd: false,
       provider: "fake",
+      livemode: false,
       providerCustomerId: null,
       providerSubscriptionId: "fake_sub_race",
       createdAt: "2026-11-01T00:00:00.000Z",
@@ -744,6 +904,7 @@ describe("billing webhook concurrency", () => {
       currentPeriodEnd: "2026-12-01T00:00:00.000Z",
       cancelAtPeriodEnd: false,
       provider: "fake",
+      livemode: false,
       providerCustomerId: null,
       providerSubscriptionId: "fake_sub_stuck",
       createdAt: "2026-11-01T00:00:00.000Z",
@@ -943,6 +1104,7 @@ describe("billing entitlement guards", () => {
           term === "year" ? "2027-11-01T00:00:00.000Z" : "2026-12-01T00:00:00.000Z",
         cancelAtPeriodEnd: false,
         provider: "fake",
+        livemode: false,
         providerCustomerId: null,
         providerSubscriptionId: "fake_sub_guard",
         createdAt: "2026-11-01T00:00:00.000Z",

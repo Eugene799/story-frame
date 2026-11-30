@@ -35,6 +35,14 @@ function stringField(record: Record<string, unknown>, key: string, message: stri
   return value;
 }
 
+function booleanField(record: Record<string, unknown>, key: string, message: string): boolean {
+  const value = record[key];
+  if (typeof value !== "boolean") {
+    throw new ApiError(502, "BILLING_PROVIDER_FAILED", message);
+  }
+  return value;
+}
+
 function optionalId(value: unknown): string | null {
   if (typeof value === "string" && value.length > 0) return value;
   if (isRecord(value) && typeof value.id === "string" && value.id.length > 0) return value.id;
@@ -151,6 +159,10 @@ function validEvent(payload: unknown): BillingWebhookEvent {
   if (typeof created !== "number" || !Number.isFinite(created)) {
     throw new ApiError(400, "INVALID_BILLING_EVENT", "The billing event is missing its created timestamp.");
   }
+  const livemode = payload.livemode;
+  if (typeof livemode !== "boolean") {
+    throw new ApiError(400, "INVALID_BILLING_EVENT", "The billing event is missing its livemode flag.");
+  }
   if (!isRecord(payload.data) || !isRecord(payload.data.object)) {
     throw new ApiError(400, "INVALID_BILLING_EVENT", "The billing event data must contain an object.");
   }
@@ -204,6 +216,7 @@ function validEvent(payload: unknown): BillingWebhookEvent {
     id,
     type,
     createdAt: new Date(created * 1000).toISOString(),
+    livemode,
     data,
   };
 }
@@ -306,7 +319,16 @@ export function createStripeBillingProvider(input: {
         typeof payload.expires_at === "number" && Number.isFinite(payload.expires_at)
           ? new Date(payload.expires_at * 1000).toISOString()
           : checkout.expiresAt;
-      return { providerSessionId: sessionId, checkoutUrl, expiresAt };
+      return {
+        providerSessionId: sessionId,
+        checkoutUrl,
+        expiresAt,
+        livemode: booleanField(
+          payload,
+          "livemode",
+          "The payment provider did not return the checkout mode.",
+        ),
+      };
     },
 
     async checkoutUrl(checkout: BillingProviderCheckoutRef): Promise<string> {

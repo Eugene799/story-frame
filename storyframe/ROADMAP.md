@@ -29,7 +29,7 @@ evidence of a live provider, hosted migration, or production capacity check.
 | 12A–12E | Implemented | Footage ingest, transcripts/corrections, clip proposals, private clip exports and batches. | Real provider quota/terms review remains part of Phase 17. |
 | 13 | Implemented | Allowlisted scoped edit plans, conflicts, previews, fingerprint recheck, one-revision undo. | — |
 | 14 | Implemented | Provider spend, storage/operation accounting, customer credits, project spend views. | Hosted rate-card review remains part of Phase 17. |
-| 15 | Fake-backed | Fake checkout, subscriptions, cancellation, payload redaction, webhook verification. Stripe adapter exists and passed local test-mode acceptance on 2026-11-30. | Hosted test-mode endpoint and keys, then live keys/webhook; live renewal and allowances. No Stripe Price IDs are needed. Migrations 35–39 are applied; 24–34 remain local/unapplied. |
+| 15 | Fake-backed | Fake checkout, subscriptions, cancellation, payload redaction, webhook verification. Stripe adapter exists and passed local test-mode acceptance on 2026-11-30. | Hosted test-mode endpoint and keys, then live keys/webhook; live renewal and allowances. No Stripe Price IDs are needed. Migrations 35–39 are applied; 40 and 24–34 remain local/unapplied. |
 | 16A | Implemented | Versioned project backup/import with media bytes, checksums, restore remapping. | Large hosted-bundle drill remains part of Phase 22. |
 | 16B | Fake-backed | Invitations, verified-email acceptance, roles, revocation fencing, comments, exact-fingerprint approvals. **Team & review** Studio tab and project **Review** tab added. Resend adapter sends an invitation link and is tested against a local double. | Set `RESEND_FROM_EMAIL` on a verified sending domain, then verify a real invitation. Enterprise SSO is deferred unless launch scope requires it. |
 | 16C | Fake-backed | Reusable brand recipes without private media. | — |
@@ -472,12 +472,12 @@ binds `0.0.0.0:3000`) and the API at `http://127.0.0.1:8787`. `APP_ORIGIN` must 
 browser origin exactly, with no path or trailing slash; `localhost` and `127.0.0.1` are
 different origins. These are the defaults from `vite.config.ts` and `server/index.ts`.
 
-### 1. Schema gate — migrations 35–39 applied; 24–34 pending
+### 1. Schema gate — migrations 35–39 applied; 40 and 24–34 pending
 
 Migrations 35–39, the Phase 15/launch additions below, were applied through the Supabase
-management API on 2026-11-30 and verified. Migrations 24–34 remain pending and must be
-applied in filename order before the spend, footage, edit-plan, credit, and other routes
-work. The additions are:
+management API on 2026-11-30 and verified. Migration 40 is local/unapplied; migrations
+24–34 also remain pending and must be applied in filename order before the spend, footage,
+edit-plan, credit, and other routes work. The additions are:
 
 1. `20261128180000_create_billing.sql` — creates `billing_subscriptions`,
    `billing_checkout_sessions`, and `billing_events`, with RLS and service-role grants.
@@ -490,6 +490,9 @@ work. The additions are:
    by the encrypted channel token store.
 5. `20261130120000_create_billing_orphaned_subscriptions.sql` — creates the service-only
    tombstones for provider subscriptions deliberately left without a local row.
+6. `20261130130000_add_billing_livemode.sql` — adds test/live mode tags to billing
+   subscriptions and checkout sessions; it is local and not applied. Apply it before
+   deploying the mode-aware billing code.
 
 Apply any remaining migration in filename order, then verify the schema locally without a
 hosted connection:
@@ -499,7 +502,7 @@ cd storyframe
 npx vitest run tests/migrations.test.ts
 ```
 
-The test applies migrations through 35, seeds billing rows, then applies 36 through 39 in order.
+The test applies migrations through 35, seeds billing rows, then applies 36 through 40 in order.
 Verify the hosted schema:
 
 ```sql

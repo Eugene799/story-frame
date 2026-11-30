@@ -38,10 +38,14 @@ function validEvent(value: unknown): BillingWebhookEvent {
   if (!isRecord(value.data)) {
     throw new ApiError(400, "INVALID_BILLING_EVENT", "The billing event data must be an object.");
   }
+  if (value.livemode !== undefined && typeof value.livemode !== "boolean") {
+    throw new ApiError(400, "INVALID_BILLING_EVENT", "The billing event has an invalid livemode flag.");
+  }
   return {
     id: value.id,
     type: value.type,
     createdAt: typeof value.created_at === "string" ? value.created_at : new Date().toISOString(),
+    livemode: value.livemode === true,
     data: value.data,
   };
 }
@@ -68,6 +72,7 @@ export function createFakeBillingProvider(input: {
         providerSessionId: `fake_cs_${checkoutId}`,
         checkoutUrl: fakeCheckoutUrl(checkoutId),
         expiresAt,
+        livemode: false,
       };
     },
 

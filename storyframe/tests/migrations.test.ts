@@ -10,6 +10,7 @@ const LONG_FORM_MIGRATION = "20261128200000_add_long_form_studio_kind.sql";
 const YOUTUBE_OAUTH_MIGRATION = "20261129210000_add_youtube_oauth_kind.sql";
 const BILLING_ORPHANED_MIGRATION =
   "20261130120000_create_billing_orphaned_subscriptions.sql";
+const BILLING_LIVEMODE_MIGRATION = "20261130130000_add_billing_livemode.sql";
 
 const USER_A = "11111111-1111-4111-8111-111111111111";
 const USER_B = "22222222-2222-4222-8222-222222222222";
@@ -111,7 +112,7 @@ describe("migration discovery", () => {
 
 describe("studio migration upgrade path", () => {
   it(
-    "applies migrations 36 through 38 over rows seeded at migration 35",
+    "applies migrations 36 through 40 over rows seeded at migration 35",
     async () => {
       const migrations = listMigrations();
       const studioAt = migrations.indexOf(STUDIO_MIGRATION);
@@ -281,6 +282,27 @@ describe("studio migration upgrade path", () => {
             ),
           ),
         ).toBe("42501");
+
+        // Migration 40 adds the test/live mode tags without rewriting rows
+        // created before the columns existed.
+        const livemodeMigration = upgradeMigrations.shift()!;
+        await db.exec(readFileSync(join(MIGRATIONS_DIR, livemodeMigration), "utf8"));
+        expect(livemodeMigration).toBe(BILLING_LIVEMODE_MIGRATION);
+        const livemodeColumns = await db.query<{
+          table_name: string;
+          is_nullable: string;
+        }>(
+          `select table_name, is_nullable
+           from information_schema.columns
+           where table_schema = 'public' and column_name = 'livemode'
+           order by table_name`,
+        );
+        expect(livemodeColumns.rows).toEqual([
+          { table_name: "billing_checkout_sessions", is_nullable: "NO" },
+          { table_name: "billing_subscriptions", is_nullable: "NO" },
+        ]);
+        expect(await count(db, "billing_subscriptions", "livemode = false")).toBe(1);
+        expect(await count(db, "billing_checkout_sessions", "livemode = false")).toBe(1);
         expect(upgradeMigrations).toEqual([]);
         expect(await count(db, "studio_records", "true")).toBe(3);
 

@@ -12,6 +12,8 @@ export interface BillingProviderSession {
   providerSessionId: string;
   checkoutUrl: string;
   expiresAt: string;
+  /** Whether the provider session belongs to live mode, not test mode. */
+  livemode: boolean;
 }
 
 export interface BillingCheckoutInput {
@@ -48,6 +50,8 @@ export interface BillingWebhookEvent {
   id: string;
   type: string;
   createdAt: string;
+  /** Provider mode; state is never shared between test and live mode. */
+  livemode: boolean;
   data: Record<string, unknown>;
 }
 

@@ -536,7 +536,7 @@ row claim keeps that pass off the row, so the export ends with one media row, on
 hosted project. It discovers every `.sql` file in `supabase/migrations` instead of a hand-maintained
 list, and rejects an empty directory, a malformed filename, or a duplicate timestamp. `tests/migrations.test.ts`
 also applies migrations through 35, seeds representative project, usage, credit, and billing rows, then
-applies 36 through 39 and checks that the new schema and the existing data both survive. They are written for
+applies 36 through 40 and checks that the new schema and the existing data both survive. They are written for
 a project whose `public` schema does not already contain these tables. Apply them in filename order:
 
 1. `20261124090000_create_ai_usage.sql`
@@ -578,6 +578,7 @@ a project whose `public` schema does not already contain these tables. Apply the
 37. `20261128200000_add_long_form_studio_kind.sql` (Phase 18: `long_form` chapter plans in the server-owned record table, plus project-delete cleanup)
 38. `20261129210000_add_youtube_oauth_kind.sql` (Phase 20: the `youtube_oauth` record kind used by the encrypted channel token store)
 39. `20261130120000_create_billing_orphaned_subscriptions.sql` (Phase 15: service-owned tombstones for provider subscriptions deliberately left without a local row)
+40. `20261130130000_add_billing_livemode.sql` (Phase 15: test/live mode tags on subscriptions and checkout sessions; apply this before deploying the mode-aware billing code)
 
 Run the compatibility check first. It must return no rows:
 
@@ -641,7 +642,7 @@ fail. Media upload and playback keep working because their R2 ledger writes are 
 answer `503 TRANSCRIPT_STORE_UNAVAILABLE`, while 12A footage ingest and playback remain unaffected. The thirty-first,
 `20261128140000_add_footage_clip_proposals.sql`, is also **not applied**; until it is, proposal reads/generation answer
 `503 CLIP_PROPOSAL_STORE_UNAVAILABLE`, while transcript routes remain unaffected. `npm run verify:sql` proves all
-thirty-nine files locally; the 12B prerequisite checks cover the migration boundary, additive channel column, nullable legacy state, zero/over-limit rejection, immutable revisions, replay/key-reuse behavior, and the pending-attempt guard. The 12C checks cover the revision-pinned row, exact range, warning-array, authenticated-read denial, and append-only grants. The 12D/12E checks cover the new kinds, one-pending-per-proposal rule, 90-second range cap, required manifest, and service-only grants. The Phase 13 checks cover base-version/fingerprint validation, cascade cleanup, browser denial, and the atomic apply function: one revision, applied status at the returned version, stale-project rollback, double-apply refusal, expiry, and missing-plan/browser denials. The credit checks cover the separate customer/promotional/provider-unit totals, reconciliation counts, idempotency, zero rejection, browser denial, and project-delete preservation. The Phase 15 checks cover one subscription per owner, unique provider ids and checkout idempotency keys, unique provider event ids, and browser denial for all three billing tables. The thirty-fifth migration, `20261128180000_create_billing.sql`, and the thirty-sixth through thirty-eighth (`20261128190000_create_studio_records.sql`, `20261128200000_add_long_form_studio_kind.sql`, `20261129210000_add_youtube_oauth_kind.sql`) were applied through the management API on 2026-11-30. A direct probe confirmed the three billing tables and `studio_records`, RLS enabled with no browser policies, anonymous REST reads refused with `42501`, service-role reads returning `200 []`, the expected unique indexes, and the long-form project-delete trigger. The studio checks cover owner/kind/key uniqueness, the kind allowlist (including `long_form`), global API-key and invitation digest uniqueness, and browser denial. Migrations 24–34 remain unapplied, so the spend, footage, edit-plan, credit, and other routes described above still fail until they are applied. The thirty-ninth migration, `20261130120000_create_billing_orphaned_subscriptions.sql`, was applied through the management API on 2026-11-30: a direct probe confirmed the table, its composite primary key and checks, RLS enabled, an anonymous request refused with `42501`, and a service-role read returning `200 []`. It is independent of migrations 24–34, which remain unapplied. After applying the first two Phase 9 migrations a PostgREST probe returned `200` for
+forty files locally; the 12B prerequisite checks cover the migration boundary, additive channel column, nullable legacy state, zero/over-limit rejection, immutable revisions, replay/key-reuse behavior, and the pending-attempt guard. The 12C checks cover the revision-pinned row, exact range, warning-array, authenticated-read denial, and append-only grants. The 12D/12E checks cover the new kinds, one-pending-per-proposal rule, 90-second range cap, required manifest, and service-only grants. The Phase 13 checks cover base-version/fingerprint validation, cascade cleanup, browser denial, and the atomic apply function: one revision, applied status at the returned version, stale-project rollback, double-apply refusal, expiry, and missing-plan/browser denials. The credit checks cover the separate customer/promotional/provider-unit totals, reconciliation counts, idempotency, zero rejection, browser denial, and project-delete preservation. The Phase 15 checks cover one subscription per owner, unique provider ids and checkout idempotency keys, unique provider event ids, and browser denial for all three billing tables. The thirty-fifth migration, `20261128180000_create_billing.sql`, and the thirty-sixth through thirty-eighth (`20261128190000_create_studio_records.sql`, `20261128200000_add_long_form_studio_kind.sql`, `20261129210000_add_youtube_oauth_kind.sql`) were applied through the management API on 2026-11-30. A direct probe confirmed the three billing tables and `studio_records`, RLS enabled with no browser policies, anonymous REST reads refused with `42501`, service-role reads returning `200 []`, the expected unique indexes, and the long-form project-delete trigger. The studio checks cover owner/kind/key uniqueness, the kind allowlist (including `long_form`), global API-key and invitation digest uniqueness, and browser denial. Migrations 24–34 remain unapplied, so the spend, footage, edit-plan, credit, and other routes described above still fail until they are applied. The thirty-ninth migration, `20261130120000_create_billing_orphaned_subscriptions.sql`, was applied through the management API on 2026-11-30: a direct probe confirmed the table, its composite primary key and checks, RLS enabled, an anonymous request refused with `42501`, and a service-role read returning `200 []`. It is independent of migrations 24–34, which remain unapplied. The fortieth migration, `20261130130000_add_billing_livemode.sql`, adds mode tags to subscriptions and checkout sessions; it is local and not applied yet. After applying the first two Phase 9 migrations a PostgREST probe returned `200` for
 `render_snapshots.kind`, `render_snapshots.media_id`, and `video_usage`.** The Phase 6 catalog was
 checked directly after applying it: `media_metadata.provenance` and its object constraint exist,
 `media_metadata_ready_stock_import_key` is a partial unique index on the owner, project, provider, asset id, and
@@ -1394,7 +1395,8 @@ checkout or charge is made. `POST /api/billing/subscription/cancel` first calls 
 `cancel_at_period_end=true` for an active subscription, or `DELETE` for a past-due
 one — and updates local state only after Stripe confirms it; a refused call leaves
 the subscription unchanged and returns the provider error. Migrations 35–39 are
-applied, and a manual local Stripe test-mode run on 2026-11-30 exercised checkout,
+applied; migration 40 is local/unapplied and must be applied before deploying the
+mode-aware billing code. A manual local Stripe test-mode run on 2026-11-30 exercised checkout,
 signed webhook delivery, duplicate-checkout cancellation, and scheduled
 cancellation. Live Stripe checkout, live renewal verification, and the final
 included allowances are still pending.
@@ -1496,7 +1498,7 @@ for comments and exact-fingerprint approval.
   story project with provenance retained in the idea record. Every card is
   labeled demo; no live trend source, metric, or claim is fabricated.
 
-Migrations 24–34 remain **local/unapplied**; migrations 35–39 are applied. Phase 17
+Migrations 24–34 remain **local/unapplied**; migrations 35–39 are applied, and migration 40 is local/unapplied. Phase 17
 (launch audit), Phase 22 (measured load/disaster recovery), and D6 (production
 discovery audit) remain real gates: they need hosted journeys, real providers,
 measured load, and an isolated restore environment. A local, fake-backed version of
