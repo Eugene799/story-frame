@@ -1,0 +1,34 @@
+{
+  "schemaVersion": 1,
+  "_instructions": [
+    "Record only facts you verified in Google Cloud, on the authorized channel, or on the published pages.",
+    "Set a confirmed group to true only when every prerequisite named by the gate is complete.",
+    "Leave values null until they are verified; the gate reports pending rather than guessing.",
+    "Never put a client secret, access token, or refresh token in this file."
+  ],
+  "clientType": "unknown",
+  "project": {
+    "id": null,
+    "number": null,
+    "ownsClientId": null,
+    "ownsApiKey": null,
+    "registeredRedirectUris": []
+  },
+  "channel": {
+    "authorized": null,
+    "channelId": null,
+    "testUploadVideoId": null,
+    "demoVideoUrl": null
+  },
+  "legal": {
+    "privacyPolicyUrl": null,
+    "termsUrl": null
+  },
+  "confirmed": {
+    "projectApisAndConsent": null,
+    "legalLinksAndReview": null,
+    "complianceTermsAndPolicies": null,
+    "complianceJustificationQuotaAuditVerification": null,
+    "lifecycle": null
+  }
+}

@@ -19,7 +19,8 @@ export type StudioKind =
   | "evidence"
   | "public_job"
   | "workspace_member"
-  | "long_form";
+  | "long_form"
+  | "youtube_oauth";
 
 export interface StudioRow {
   id: string;
@@ -88,6 +89,7 @@ const KINDS: StudioKind[] = [
   "public_job",
   "workspace_member",
   "long_form",
+  "youtube_oauth",
 ];
 
 const COLUMNS = "id,owner_id,kind,record_key,data,version,created_at,updated_at";

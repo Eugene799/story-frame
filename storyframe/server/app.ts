@@ -73,6 +73,14 @@ import {
   type ProjectAccessResolver,
 } from "./project-access";
 import { createSupabaseStudioStore } from "./studio-store";
+import {
+  YOUTUBE_OAUTH_COOKIE,
+  createStudioYouTubeTokenStore,
+  createYouTubeOAuthService,
+  loadYouTubeOAuthSettings,
+  type YouTubeOAuthService,
+  type YouTubeOAuthSettings,
+} from "./youtube-oauth";
 import { createFakeStudioProviders } from "./fake-studio";
 import { withDeepLStudioTranslation } from "./deepl";
 import { sendInvitationEmail } from "./resend";
@@ -843,6 +851,19 @@ export function createStoryframeServer(options: ServerOptions = {}): Server {
   // effective-owner lookup, so every existing project route keeps its owner
   // check while a member can read/update the shared project.
   const projectAccess = projectStore && studioStore ? createProjectAccessStore(projectStore, studioStore) : projectStore;
+
+  // OAuth is off unless every input is present. A partial configuration must
+  // fail closed at the route, not prevent the rest of the app from starting.
+  const youtubeOAuthConfig = loadYouTubeOAuthSettings(options.env ?? process.env);
+  const youtubeOAuth: YouTubeOAuthService | null =
+    youtubeOAuthConfig.settings && studioStore
+      ? createYouTubeOAuthService({
+          settings: youtubeOAuthConfig.settings,
+          store: createStudioYouTubeTokenStore(studioStore),
+          fetchImpl,
+          now,
+        })
+      : null;
 
   const billingPlans = loadBillingPlans(options.env ?? process.env);
   const billingEnv = options.env ?? process.env;
@@ -1877,6 +1898,20 @@ export function createStoryframeServer(options: ServerOptions = {}): Server {
 
     if (path.startsWith("/api/public/")) {
       await handlePublicApi(request, response, path);
+      return;
+    }
+
+    if (path === "/api/oauth/google/callback") {
+      await handleYouTubeOAuthCallback(request, response);
+      return;
+    }
+
+    if (
+      path === "/api/youtube/oauth/start" ||
+      path === "/api/youtube/oauth/status" ||
+      path === "/api/youtube/oauth/disconnect"
+    ) {
+      await handleYouTubeOAuth(request, response, path);
       return;
     }
 
@@ -3077,6 +3112,125 @@ export function createStoryframeServer(options: ServerOptions = {}): Server {
       sendJson(response, 201, { ok: true, media, provenance, reused: false });
     } catch (error) {
       await discardMedia(store, objects, user.id, projectId, mediaId, objectKey);
+      throw error;
+    }
+  }
+
+  function youTubeOAuthCookie(value: string, maxAgeSeconds: number): string {
+    const secure = youtubeOAuthConfig.settings?.appOrigin.startsWith("https://") ? "; Secure" : "";
+    return `${YOUTUBE_OAUTH_COOKIE}=${value}; Path=/api/oauth/google; HttpOnly; SameSite=Lax; Max-Age=${maxAgeSeconds}${secure}`;
+  }
+
+  function requestCookie(request: IncomingMessage, name: string): string | null {
+    const header = request.headers.cookie;
+    if (!header) return null;
+    for (const part of header.split(";")) {
+      const separator = part.indexOf("=");
+      if (separator === -1) continue;
+      if (part.slice(0, separator).trim() === name) return part.slice(separator + 1).trim();
+    }
+    return null;
+  }
+
+  function sendRedirect(
+    response: ServerResponse,
+    location: string,
+    headers: Record<string, string> = {},
+  ): void {
+    response.writeHead(302, {
+      Location: location,
+      "Cache-Control": "no-store",
+      ...headers,
+    });
+    response.end();
+  }
+
+  function requireYouTubeOAuth(): { service: YouTubeOAuthService; settings: YouTubeOAuthSettings } {
+    if (youtubeOAuth && youtubeOAuthConfig.settings) {
+      return { service: youtubeOAuth, settings: youtubeOAuthConfig.settings };
+    }
+    const detail = youtubeOAuthConfig.missing.length > 0 ? ` ${youtubeOAuthConfig.missing.join(" ")}` : "";
+    throw new HttpError(503, "YOUTUBE_OAUTH_DISABLED", `YouTube OAuth is not configured.${detail}`);
+  }
+
+  async function handleYouTubeOAuth(
+    request: IncomingMessage,
+    response: ServerResponse,
+    path: string,
+  ): Promise<void> {
+    const method = request.method ?? "GET";
+    if (path === "/api/youtube/oauth/start") {
+      if (method !== "POST") {
+        throw new HttpError(405, "METHOD_NOT_ALLOWED", "Use POST to start the YouTube connection.");
+      }
+      checkOrigin(request);
+      const user = await authenticate(request);
+      const started = requireYouTubeOAuth().service.start(user.id);
+      sendJson(
+        response,
+        200,
+        { ok: true, authorizationUrl: started.authorizationUrl, expiresAt: started.expiresAt },
+        { "Set-Cookie": youTubeOAuthCookie(started.cookieValue, 600) },
+      );
+      return;
+    }
+
+    if (path === "/api/youtube/oauth/status") {
+      if (method !== "GET") {
+        throw new HttpError(405, "METHOD_NOT_ALLOWED", "Use GET for the YouTube connection status.");
+      }
+      const user = await authenticate(request);
+      sendJson(response, 200, { ok: true, ...(await requireYouTubeOAuth().service.status(user.id)) });
+      return;
+    }
+
+    if (path === "/api/youtube/oauth/disconnect") {
+      if (method !== "POST") {
+        throw new HttpError(405, "METHOD_NOT_ALLOWED", "Use POST to disconnect the YouTube channel.");
+      }
+      checkOrigin(request);
+      const user = await authenticate(request);
+      sendJson(response, 200, { ok: true, ...(await requireYouTubeOAuth().service.disconnect(user.id)) });
+      return;
+    }
+
+    throw new HttpError(404, "NOT_FOUND", "Unknown YouTube OAuth endpoint.");
+  }
+
+  async function handleYouTubeOAuthCallback(
+    request: IncomingMessage,
+    response: ServerResponse,
+  ): Promise<void> {
+    if ((request.method ?? "GET") !== "GET") {
+      throw new HttpError(405, "METHOD_NOT_ALLOWED", "Use GET for the OAuth callback.");
+    }
+    const { service, settings } = requireYouTubeOAuth();
+    const url = new URL(request.url ?? "/api/oauth/google/callback", "http://localhost");
+    const target = (status: "connected" | "error", reason?: string): string => {
+      const destination = new URL("/studio", settings.appOrigin);
+      destination.searchParams.set("youtube", status);
+      if (reason) destination.searchParams.set("reason", reason);
+      return destination.href;
+    };
+    const clearCookie = youTubeOAuthCookie("", 0);
+
+    if (url.searchParams.get("error")) {
+      sendRedirect(response, target("error", "access_denied"), { "Set-Cookie": clearCookie });
+      return;
+    }
+
+    try {
+      await service.finish({
+        state: url.searchParams.get("state") ?? "",
+        cookieValue: requestCookie(request, YOUTUBE_OAUTH_COOKIE),
+        code: url.searchParams.get("code") ?? "",
+      });
+      sendRedirect(response, target("connected"), { "Set-Cookie": clearCookie });
+    } catch (error) {
+      if (error instanceof HttpError || error instanceof ApiError) {
+        sendRedirect(response, target("error", error.code), { "Set-Cookie": clearCookie });
+        return;
+      }
       throw error;
     }
   }

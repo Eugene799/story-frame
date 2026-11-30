@@ -208,6 +208,15 @@ export interface PublishingAccount {
   connectedAt: string;
 }
 
+export interface YouTubeConnectionStatus {
+  connected: boolean;
+  channel: { id: string; title: string } | null;
+  scopes: string[];
+  expiresAt: string | null;
+  needsReauth: boolean;
+  revocationPending: boolean;
+}
+
 export interface Publication {
   id: string;
   projectId: string;

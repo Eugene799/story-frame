@@ -7,6 +7,7 @@ import { listMigrations, MIGRATIONS_DIR } from "../scripts/migrations";
 
 const STUDIO_MIGRATION = "20261128190000_create_studio_records.sql";
 const LONG_FORM_MIGRATION = "20261128200000_add_long_form_studio_kind.sql";
+const YOUTUBE_OAUTH_MIGRATION = "20261129210000_add_youtube_oauth_kind.sql";
 
 const USER_A = "11111111-1111-4111-8111-111111111111";
 const USER_B = "22222222-2222-4222-8222-222222222222";
@@ -108,7 +109,7 @@ describe("migration discovery", () => {
 
 describe("studio migration upgrade path", () => {
   it(
-    "applies migrations 36 and 37 over rows seeded at migration 35",
+    "applies migrations 36 through 38 over rows seeded at migration 35",
     async () => {
       const migrations = listMigrations();
       const studioAt = migrations.indexOf(STUDIO_MIGRATION);
@@ -253,7 +254,15 @@ describe("studio migration upgrade path", () => {
 
         // Migration 37: long-form plans are allowed, seeded rows are intact,
         // and the project-delete trigger cleans up only the matching plan.
-        await db.exec(readFileSync(join(MIGRATIONS_DIR, upgradeMigrations.shift()!), "utf8"));
+        const longFormMigration = upgradeMigrations.shift()!;
+        await db.exec(readFileSync(join(MIGRATIONS_DIR, longFormMigration), "utf8"));
+        expect(longFormMigration).toBe(LONG_FORM_MIGRATION);
+
+        // Migration 38 adds the YouTube OAuth record kind without rewriting
+        // the rows seeded above.
+        const youtubeMigration = upgradeMigrations.shift()!;
+        await db.exec(readFileSync(join(MIGRATIONS_DIR, youtubeMigration), "utf8"));
+        expect(youtubeMigration).toBe(YOUTUBE_OAUTH_MIGRATION);
         expect(upgradeMigrations).toEqual([]);
         expect(await count(db, "studio_records", "true")).toBe(3);
 

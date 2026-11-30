@@ -35,6 +35,7 @@
     "deploy:env": "tsx scripts/sync-deploy-env.ts",
     "e2e:account": "node scripts/e2e-account.mjs",
     "verify:sql": "tsx scripts/verify-sql.ts",
+    "verify:youtube-gate": "tsx scripts/verify-youtube-gate.ts",
     "audit:media": "tsx scripts/audit-media.ts",
     "measure:memory": "tsx scripts/measure-memory.ts",
     "start:server": "tsx server/index.ts",
