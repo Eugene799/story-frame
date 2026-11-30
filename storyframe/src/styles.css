@@ -2031,3 +2031,11 @@ button:disabled {
   font-family: var(--mono);
   font-size: 0.82rem;
 }
+
+.site-footer-links {
+  margin-top: 0.5rem;
+}
+
+.site-footer-links a {
+  color: var(--muted);
+}

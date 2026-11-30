@@ -421,6 +421,9 @@ export default function App({ client = supabase, configError = supabaseConfigErr
           Supabase Auth issues session tokens to the browser; the Node server verifies them on every project and media
           request. The Ollama key, Supabase service-role key, and storage credentials never reach the browser.
         </p>
+        <p className="site-footer-links">
+          <a href="/">Home</a> · <a href="/privacy">Privacy</a> · <a href="/terms">Terms</a>
+        </p>
       </footer>
     </div>
   );

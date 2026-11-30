@@ -290,6 +290,17 @@ if (root === null) {
     check("the asset it references is served", bundle?.status === 200, `path=/${asset}`);
   }
 
+  for (const legalPath of ["/privacy", "/terms"]) {
+    const page = await probe(legalPath);
+    const pageType = page?.headers.get("content-type") ?? "none";
+    const pageHtml = page?.ok ? await page.text() : "";
+    check(
+      `${legalPath} serves a public legal page`,
+      page?.status === 200 && pageType.includes("text/html") && pageHtml.includes("<html"),
+      `status=${page?.status ?? "none"} type=${pageType}`,
+    );
+  }
+
   const health = await probe("/api/health");
   const healthBody = (await health?.json().catch(() => null)) as {
     ok?: boolean;

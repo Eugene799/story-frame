@@ -13,6 +13,7 @@ import type {
   AiUsageRecord,
 } from "../shared/ai-contract";
 import { loadConfig, type AppConfig } from "./config";
+import { renderLegalPage, type LegalPage } from "./legal";
 import { CATALOG_CHECKED_ON, findModel } from "./models";
 import { OLLAMA_BASE_URL, ProviderError, requestChat } from "./ollama";
 import {
@@ -2009,6 +2010,26 @@ export function createStoryframeServer(options: ServerOptions = {}): Server {
 
     if (path === "/api/projects" || path.startsWith("/api/projects/")) {
       await handleProjects(request, response, path);
+      return;
+    }
+
+    // Public legal pages are server-rendered from the same reviewed Markdown as
+    // the OAuth packet. They never require a session and are linked from the
+    // public landing page. Accept a trailing slash instead of falling through
+    // to the SPA shell at `/privacy/`.
+    const legalPath = path.replace(/\/+$/, "") || "/";
+    if (legalPath === "/privacy" || legalPath === "/terms") {
+      if (method !== "GET" && method !== "HEAD") {
+        throw new HttpError(405, "METHOD_NOT_ALLOWED", "Use GET or HEAD for a legal page.");
+      }
+      const html = renderLegalPage(legalPath.slice(1) as LegalPage);
+      response.writeHead(200, {
+        "Content-Type": "text/html; charset=utf-8",
+        "Content-Length": String(Buffer.byteLength(html)),
+        "Cache-Control": "public, max-age=300",
+        "X-Content-Type-Options": "nosniff",
+      });
+      response.end(method === "HEAD" ? undefined : html);
       return;
     }
 

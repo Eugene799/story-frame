@@ -15,6 +15,16 @@ export default defineConfig({
         target: `http://127.0.0.1:${apiPort}`,
         changeOrigin: false,
       },
+      // Legal pages are server-rendered from the reviewed Markdown drafts so
+      // local preview matches the deployed page instead of the SPA fallback.
+      "/privacy": {
+        target: `http://127.0.0.1:${apiPort}`,
+        changeOrigin: false,
+      },
+      "/terms": {
+        target: `http://127.0.0.1:${apiPort}`,
+        changeOrigin: false,
+      },
     },
   },
   preview: {
