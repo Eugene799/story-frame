@@ -1,15 +1,18 @@
-import { afterEach, describe, expect, it } from "vitest";
-import type { BillingSubscriptionDriftReport } from "../shared/billing-contract";
+import { describe, expect, it, vi } from "vitest";
+import type { BillingProvider } from "../server/billing-provider";
+import { createBillingService, type BillingStore } from "../server/billing";
+import { DEFAULT_BILLING_PLANS } from "../server/billing-plans";
+import { createFakeBillingProvider } from "../server/fake-billing";
 import { createStripeBillingProvider } from "../server/stripe-billing";
-import { USER_A } from "./fake-supabase";
-import { apiRequest, startTestServer, type TestApp } from "./server-helpers";
 
 // MOCKED: Stripe is a local fetch stub. No Stripe account is called and no card
-// can be charged by these tests. Supabase and R2 are the local fakes.
+// can be charged by these tests.
 
+const OWNER_ID = "user_drift_123";
 const SUBSCRIPTION_ID = "sub_drift_123";
 const STRIPE_SUBSCRIPTION = `https://api.stripe.com/v1/subscriptions/${SUBSCRIPTION_ID}`;
 const WEBHOOK_SECRET = "whsec_test_only";
+const CHECKED_AT = "2026-11-30T12:00:00.000Z";
 const LOCAL_START = "2026-11-01T00:00:00.000Z";
 const LOCAL_END = "2026-12-01T00:00:00.000Z";
 const PROVIDER_START = Date.parse(LOCAL_START) / 1000;
@@ -31,6 +34,67 @@ interface DriftOptions {
   periodEnd?: number;
   metadata?: Record<string, string> | null;
   retrieveStatus?: number;
+}
+
+type SubscriptionRow = Parameters<BillingStore["upsertSubscription"]>[0];
+
+function subscriptionRow(overrides: Partial<SubscriptionRow> = {}): SubscriptionRow {
+  return {
+    ownerId: OWNER_ID,
+    planId: "creator",
+    term: "month",
+    status: "active",
+    seats: 1,
+    currentPeriodStart: LOCAL_START,
+    currentPeriodEnd: LOCAL_END,
+    cancelAtPeriodEnd: false,
+    provider: "stripe",
+    livemode: false,
+    providerCustomerId: "cus_drift_123",
+    providerSubscriptionId: SUBSCRIPTION_ID,
+    createdAt: LOCAL_START,
+    updatedAt: LOCAL_START,
+    ...overrides,
+  };
+}
+
+function emptyStore(row: SubscriptionRow | null): BillingStore {
+  return {
+    getSubscription: vi.fn(async () => row),
+    findSubscriptionByProviderId: vi.fn(async () => null),
+    findCheckout: vi.fn(async () => null),
+    findCheckoutByKey: vi.fn(async () => null),
+    findCheckoutByProviderSession: vi.fn(async () => null),
+    listPendingCheckouts: vi.fn(async () => []),
+    recordOrphanedProviderSubscription: vi.fn(async () => undefined),
+    isOrphanedProviderSubscription: vi.fn(async () => false),
+    createCheckout: vi.fn(async () => {
+      throw new Error("createCheckout is not used by the drift check");
+    }),
+    completeCheckout: vi.fn(async () => false),
+    upsertSubscription: vi.fn(async () => undefined),
+    updateSubscriptionIfNewer: vi.fn(async () => false),
+    recordEvent: vi.fn(async () => false),
+    claimEvent: vi.fn(async () => false),
+    eventProcessed: vi.fn(async () => false),
+    markEventProcessed: vi.fn(async () => undefined),
+    renderCreditsSince: vi.fn(async () => 0),
+  };
+}
+
+function serviceFor(
+  row: SubscriptionRow | null,
+  provider: BillingProvider,
+): { service: ReturnType<typeof createBillingService>; store: BillingStore } {
+  const store = emptyStore(row);
+  const service = createBillingService({
+    store,
+    plans: DEFAULT_BILLING_PLANS.map((plan) => ({ ...plan })),
+    provider,
+    webhookSecret: null,
+    now: () => Date.parse(CHECKED_AT),
+  });
+  return { service, store };
 }
 
 function stubDrift(options: DriftOptions = {}): {
@@ -57,7 +121,7 @@ function stubDrift(options: DriftOptions = {}): {
           options.metadata === null
             ? {}
             : (options.metadata ?? {
-                owner_id: USER_A.id,
+                owner_id: OWNER_ID,
                 plan_id: "creator",
                 term: "month",
                 seats: "1",
@@ -87,113 +151,52 @@ function stubDrift(options: DriftOptions = {}): {
   return { calls, fetchImpl };
 }
 
-async function startDriftApp(options: DriftOptions = {}): Promise<{
-  app: TestApp;
+function stripeProvider(options: DriftOptions = {}): {
+  provider: BillingProvider;
   calls: StripeCall[];
-}> {
+} {
   const { calls, fetchImpl } = stubDrift(options);
-  const app = await startTestServer({
+  const provider = createStripeBillingProvider({
+    secretKey: "sk_test_stub",
+    webhookSecret: WEBHOOK_SECRET,
+    appOrigin: "https://storyframe.test",
+    timeoutMs: 1000,
     fetchImpl,
-    env: {
-      BILLING_PROVIDER: "stripe",
-      STRIPE_SECRET_KEY: "sk_test_stub",
-      STRIPE_WEBHOOK_SECRET: WEBHOOK_SECRET,
-      APP_ORIGIN: "https://storyframe.test",
-    },
   });
-  return { app, calls };
+  return { provider, calls };
 }
 
-function seedSubscription(
-  app: TestApp,
-  overrides: Record<string, unknown> = {},
-): Record<string, unknown> {
-  const row = {
-    owner_id: USER_A.id,
-    plan_id: "creator",
-    term: "month",
-    status: "active",
-    seats: 1,
-    current_period_start: LOCAL_START,
-    current_period_end: LOCAL_END,
-    cancel_at_period_end: false,
-    provider: "stripe",
-    livemode: false,
-    provider_customer_id: "cus_drift_123",
-    provider_subscription_id: SUBSCRIPTION_ID,
-    created_at: LOCAL_START,
-    updated_at: LOCAL_START,
-    ...overrides,
-  };
-  app.supabase.billingSubscriptions.push(row);
-  return row;
-}
-
-async function getDrift(app: TestApp): Promise<BillingSubscriptionDriftReport> {
-  const response = await apiRequest(
-    app.url,
-    "/api/billing/subscription/drift",
-    {},
-    USER_A.token,
-  );
-  expect(response.status).toBe(200);
-  return (await response.json()) as BillingSubscriptionDriftReport;
-}
-
-describe("Stripe subscription drift check", () => {
-  let app: TestApp | null = null;
-
-  afterEach(async () => {
-    await app?.close();
-    app = null;
-  });
-
+describe("Stripe subscription drift comparison", () => {
   it("reports no drift and only reads Stripe when local state matches", async () => {
-    const started = await startDriftApp();
-    app = started.app;
-    const row = seedSubscription(app);
+    const { provider, calls } = stripeProvider();
+    const { service, store } = serviceFor(subscriptionRow(), provider);
 
-    const report = await getDrift(app);
+    const report = await service.checkSubscriptionDrift(OWNER_ID);
 
     expect(report).toMatchObject({
-      ok: true,
-      provider: "stripe",
+      checkedAt: CHECKED_AT,
       subscriptionId: SUBSCRIPTION_ID,
-      checked: true,
       drift: false,
       reason: null,
       differences: [],
     });
-    expect(report.local).toMatchObject({
-      livemode: false,
-      status: "active",
-      planId: "creator",
-      term: "month",
-      seats: 1,
-      currentPeriodStart: LOCAL_START,
-      currentPeriodEnd: LOCAL_END,
-      cancelAtPeriodEnd: false,
-    });
-    expect(report.remote).toEqual(report.local);
-    expect(started.calls).toEqual([{ url: STRIPE_SUBSCRIPTION, method: "GET" }]);
-    expect(app.supabase.billingSubscriptions).toEqual([row]);
+    expect(calls).toEqual([{ url: STRIPE_SUBSCRIPTION, method: "GET" }]);
+    expect(store.upsertSubscription).not.toHaveBeenCalled();
   });
 
   it("reports field drift without repairing or writing local state", async () => {
-    const started = await startDriftApp({
+    const { provider, calls } = stripeProvider({
       status: "past_due",
       cancelAtPeriodEnd: true,
       periodStart: PROVIDER_START + 3600,
       periodEnd: PROVIDER_END + 3600,
       metadata: { plan_id: "pro", term: "year", seats: "2" },
     });
-    app = started.app;
-    const row = seedSubscription(app);
+    const { service, store } = serviceFor(subscriptionRow(), provider);
 
-    const report = await getDrift(app);
+    const report = await service.checkSubscriptionDrift(OWNER_ID);
 
     expect(report).toMatchObject({
-      checked: true,
       drift: true,
       reason: null,
       subscriptionId: SUBSCRIPTION_ID,
@@ -212,32 +215,22 @@ describe("Stripe subscription drift check", () => {
       local: "active",
       provider: "past_due",
     });
-    expect(report.remote).toMatchObject({
-      livemode: false,
-      status: "past_due",
-      planId: "pro",
-      term: "year",
-      seats: 2,
-      cancelAtPeriodEnd: true,
-    });
-    expect(app.supabase.billingSubscriptions).toEqual([row]);
-    expect(started.calls.every((call) => call.method === "GET")).toBe(true);
+    expect(store.upsertSubscription).not.toHaveBeenCalled();
+    expect(calls.every((call) => call.method === "GET")).toBe(true);
   });
 
   it("reports a mode mismatch first and does not compare test state with live state", async () => {
-    const started = await startDriftApp({
+    const { provider } = stripeProvider({
       livemode: false,
       status: "past_due",
       periodStart: PROVIDER_START + 3600,
       metadata: { plan_id: "pro", term: "year", seats: "2" },
     });
-    app = started.app;
-    const row = seedSubscription(app, { livemode: true });
+    const { service } = serviceFor(subscriptionRow({ livemode: true }), provider);
 
-    const report = await getDrift(app);
+    const report = await service.checkSubscriptionDrift(OWNER_ID);
 
     expect(report).toMatchObject({
-      checked: true,
       drift: true,
       reason: "mode_mismatch",
       subscriptionId: SUBSCRIPTION_ID,
@@ -245,176 +238,132 @@ describe("Stripe subscription drift check", () => {
     expect(report.differences).toEqual([
       { field: "livemode", local: true, provider: false },
     ]);
-    expect(report.remote).toMatchObject({ livemode: false, status: "past_due" });
-    expect(app.supabase.billingSubscriptions).toEqual([row]);
   });
 
   it("fails closed when retrieval omits livemode and leaves local state untouched", async () => {
-    const started = await startDriftApp({ omitMode: true });
-    app = started.app;
-    const row = seedSubscription(app);
+    const { provider } = stripeProvider({ omitMode: true });
+    const { service, store } = serviceFor(subscriptionRow(), provider);
 
-    const response = await apiRequest(
-      app.url,
-      "/api/billing/subscription/drift",
-      {},
-      USER_A.token,
-    );
-
-    expect(response.status).toBe(502);
-    expect(await response.json()).toMatchObject({
-      error: { code: "BILLING_PROVIDER_FAILED" },
+    await expect(service.checkSubscriptionDrift(OWNER_ID)).rejects.toMatchObject({
+      status: 502,
+      code: "BILLING_PROVIDER_FAILED",
     });
-    expect(app.supabase.billingSubscriptions).toEqual([row]);
+    expect(store.upsertSubscription).not.toHaveBeenCalled();
   });
 
   it("fails closed when retrieval omits the subscription period", async () => {
-    const started = await startDriftApp({ omitPeriod: true });
-    app = started.app;
-    const row = seedSubscription(app);
+    const { provider } = stripeProvider({ omitPeriod: true });
+    const { service, store } = serviceFor(subscriptionRow(), provider);
 
-    const response = await apiRequest(
-      app.url,
-      "/api/billing/subscription/drift",
-      {},
-      USER_A.token,
-    );
-
-    expect(response.status).toBe(502);
-    expect(await response.json()).toMatchObject({
-      error: { code: "BILLING_PROVIDER_FAILED" },
+    await expect(service.checkSubscriptionDrift(OWNER_ID)).rejects.toMatchObject({
+      status: 502,
+      code: "BILLING_PROVIDER_FAILED",
     });
-    expect(app.supabase.billingSubscriptions).toEqual([row]);
+    expect(store.upsertSubscription).not.toHaveBeenCalled();
   });
 
   it("accepts a small checkout clock skew in the provider period", async () => {
-    const started = await startDriftApp({
+    const { provider } = stripeProvider({
       periodStart: PROVIDER_START + 120,
       periodEnd: PROVIDER_END + 120,
     });
-    app = started.app;
-    seedSubscription(app);
+    const { service } = serviceFor(subscriptionRow(), provider);
 
-    const report = await getDrift(app);
+    const report = await service.checkSubscriptionDrift(OWNER_ID);
 
-    expect(report).toMatchObject({ checked: true, drift: false, reason: null });
+    expect(report).toMatchObject({ drift: false, reason: null });
     expect(report.differences).toEqual([]);
   });
 
   it("reports missing plan metadata as drift", async () => {
-    const started = await startDriftApp({ metadata: null });
-    app = started.app;
-    const row = seedSubscription(app);
+    const { provider } = stripeProvider({ metadata: null });
+    const { service, store } = serviceFor(subscriptionRow(), provider);
 
-    const report = await getDrift(app);
+    const report = await service.checkSubscriptionDrift(OWNER_ID);
 
-    expect(report).toMatchObject({ checked: true, drift: true, reason: null });
+    expect(report).toMatchObject({ drift: true, reason: null });
     expect(report.differences.map((difference) => difference.field)).toEqual([
       "planId",
       "term",
       "seats",
     ]);
-    expect(report.remote).toMatchObject({ planId: null, term: null, seats: null });
-    expect(app.supabase.billingSubscriptions).toEqual([row]);
+    expect(store.upsertSubscription).not.toHaveBeenCalled();
   });
 
   it("reports a provider subscription that Stripe no longer has", async () => {
-    const started = await startDriftApp({ retrieveStatus: 404 });
-    app = started.app;
-    seedSubscription(app);
+    const { provider, calls } = stripeProvider({ retrieveStatus: 404 });
+    const { service } = serviceFor(subscriptionRow(), provider);
 
-    const report = await getDrift(app);
+    const report = await service.checkSubscriptionDrift(OWNER_ID);
 
     expect(report).toMatchObject({
-      checked: true,
       drift: true,
       reason: "provider_missing",
       subscriptionId: SUBSCRIPTION_ID,
       differences: [],
     });
-    expect(report.local).not.toBeNull();
-    expect(report.remote).toBeNull();
-    expect(started.calls).toEqual([{ url: STRIPE_SUBSCRIPTION, method: "GET" }]);
+    expect(calls).toEqual([{ url: STRIPE_SUBSCRIPTION, method: "GET" }]);
   });
 
   it("flags an unlinked local subscription without calling Stripe", async () => {
-    const started = await startDriftApp();
-    app = started.app;
-    seedSubscription(app, { provider_subscription_id: null });
+    const { provider, calls } = stripeProvider();
+    const { service } = serviceFor(
+      subscriptionRow({ providerSubscriptionId: null }),
+      provider,
+    );
 
-    const report = await getDrift(app);
+    const report = await service.checkSubscriptionDrift(OWNER_ID);
 
     expect(report).toMatchObject({
-      checked: false,
       drift: true,
       reason: "unlinked",
       subscriptionId: null,
       differences: [],
     });
-    expect(report.local).not.toBeNull();
-    expect(report.remote).toBeNull();
-    expect(started.calls).toEqual([]);
+    expect(calls).toEqual([]);
   });
 
   it("does not call Stripe when the account has no subscription", async () => {
-    const started = await startDriftApp();
-    app = started.app;
+    const { provider, calls } = stripeProvider();
+    const { service } = serviceFor(null, provider);
 
-    const report = await getDrift(app);
+    const report = await service.checkSubscriptionDrift(OWNER_ID);
 
     expect(report).toMatchObject({
-      checked: false,
       drift: false,
       reason: "no_subscription",
       subscriptionId: null,
       differences: [],
     });
-    expect(report.local).toBeNull();
-    expect(report.remote).toBeNull();
-    expect(started.calls).toEqual([]);
+    expect(calls).toEqual([]);
   });
 
   it("refuses the check for the fake provider", async () => {
-    app = await startTestServer();
-    const response = await apiRequest(
-      app.url,
-      "/api/billing/subscription/drift",
-      {},
-      USER_A.token,
-    );
-    expect(response.status).toBe(409);
-    expect(await response.json()).toMatchObject({
-      error: { code: "BILLING_DRIFT_UNSUPPORTED" },
+    const provider = createFakeBillingProvider({
+      webhookSecret: WEBHOOK_SECRET,
+      checkoutBaseUrl: "https://storyframe.test",
+    });
+    const { service } = serviceFor(subscriptionRow(), provider);
+
+    await expect(service.checkSubscriptionDrift(OWNER_ID)).rejects.toMatchObject({
+      status: 409,
+      code: "BILLING_DRIFT_UNSUPPORTED",
     });
   });
 
   it("refuses to compare a row owned by another provider", async () => {
-    const started = await startDriftApp();
-    app = started.app;
-    seedSubscription(app, { provider: "fake" });
+    const { provider, calls } = stripeProvider();
+    const { service } = serviceFor(subscriptionRow({ provider: "fake" }), provider);
 
-    const response = await apiRequest(
-      app.url,
-      "/api/billing/subscription/drift",
-      {},
-      USER_A.token,
-    );
-    expect(response.status).toBe(409);
-    expect(await response.json()).toMatchObject({
-      error: { code: "BILLING_PROVIDER_MISMATCH" },
+    await expect(service.checkSubscriptionDrift(OWNER_ID)).rejects.toMatchObject({
+      status: 409,
+      code: "BILLING_PROVIDER_MISMATCH",
     });
-    expect(started.calls).toEqual([]);
+    expect(calls).toEqual([]);
   });
 
   it("rejects a retrieved subscription with a different id", async () => {
-    const { fetchImpl } = stubDrift({ subscriptionId: "sub_other_123" });
-    const provider = createStripeBillingProvider({
-      secretKey: "sk_test_stub",
-      webhookSecret: WEBHOOK_SECRET,
-      appOrigin: "https://storyframe.test",
-      timeoutMs: 1000,
-      fetchImpl,
-    });
+    const { provider } = stripeProvider({ subscriptionId: "sub_other_123" });
 
     await expect(provider.retrieveSubscription?.(SUBSCRIPTION_ID)).rejects.toMatchObject({
       status: 502,
@@ -423,14 +372,7 @@ describe("Stripe subscription drift check", () => {
   });
 
   it("normalizes retrieval and treats Stripe's 404 as a missing subscription", async () => {
-    const { fetchImpl } = stubDrift();
-    const provider = createStripeBillingProvider({
-      secretKey: "sk_test_stub",
-      webhookSecret: WEBHOOK_SECRET,
-      appOrigin: "https://storyframe.test",
-      timeoutMs: 1000,
-      fetchImpl,
-    });
+    const { provider } = stripeProvider();
     const remote = await provider.retrieveSubscription?.(SUBSCRIPTION_ID);
     expect(remote).toMatchObject({
       providerSubscriptionId: SUBSCRIPTION_ID,
@@ -444,14 +386,7 @@ describe("Stripe subscription drift check", () => {
       seats: 1,
     });
 
-    const missing = stubDrift({ retrieveStatus: 404 });
-    const missingProvider = createStripeBillingProvider({
-      secretKey: "sk_test_stub",
-      webhookSecret: WEBHOOK_SECRET,
-      appOrigin: "https://storyframe.test",
-      timeoutMs: 1000,
-      fetchImpl: missing.fetchImpl,
-    });
-    expect(await missingProvider.retrieveSubscription?.(SUBSCRIPTION_ID)).toBeNull();
+    const missing = stripeProvider({ retrieveStatus: 404 });
+    expect(await missing.provider.retrieveSubscription?.(SUBSCRIPTION_ID)).toBeNull();
   });
 });
