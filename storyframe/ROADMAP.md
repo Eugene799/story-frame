@@ -29,7 +29,7 @@ evidence of a live provider, hosted migration, or production capacity check.
 | 12A–12E | Implemented | Footage ingest, transcripts/corrections, clip proposals, private clip exports and batches. | Real provider quota/terms review remains part of Phase 17. |
 | 13 | Implemented | Allowlisted scoped edit plans, conflicts, previews, fingerprint recheck, one-revision undo. | — |
 | 14 | Implemented | Provider spend, storage/operation accounting, customer credits, project spend views. | Hosted rate-card review remains part of Phase 17. |
-| 15 | Fake-backed | Fake checkout, subscriptions, cancellation, payload redaction, webhook verification. Stripe adapter exists. | Stripe test-mode setup, then live keys/webhook; live renewal and allowances. No Stripe Price IDs are needed. Migrations 35–38 are local/unapplied; 39 is applied. |
+| 15 | Fake-backed | Fake checkout, subscriptions, cancellation, payload redaction, webhook verification. Stripe adapter exists and passed local test-mode acceptance on 2026-11-30. | Hosted test-mode endpoint and keys, then live keys/webhook; live renewal and allowances. No Stripe Price IDs are needed. Migrations 35–39 are applied; 24–34 remain local/unapplied. |
 | 16A | Implemented | Versioned project backup/import with media bytes, checksums, restore remapping. | Large hosted-bundle drill remains part of Phase 22. |
 | 16B | Fake-backed | Invitations, verified-email acceptance, roles, revocation fencing, comments, exact-fingerprint approvals. **Team & review** Studio tab and project **Review** tab added. Resend adapter sends an invitation link and is tested against a local double. | Set `RESEND_FROM_EMAIL` on a verified sending domain, then verify a real invitation. Enterprise SSO is deferred unless launch scope requires it. |
 | 16C | Fake-backed | Reusable brand recipes without private media. | — |
@@ -460,10 +460,11 @@ languages.
 
 ## Phase 15: no-account validation and Stripe test-mode checklist
 
-**Status: prepared, not executed.** No Stripe account is connected or charged by this
-checklist. The no-account path is the repository's existing `fake` provider, which exercises
-the same checkout, webhook, entitlement, and cancellation paths locally. The Stripe
-test-mode steps are prepared for when the account exists. This checklist does not change
+**Status: Stripe test-mode gate passed locally; hosted and live steps not executed.** The
+no-account path is the repository's existing `fake` provider, which exercises the same
+checkout, webhook, entitlement, and cancellation paths locally. The Stripe test-mode gate
+was run locally on 2026-11-30 with the existing account; no live charge was made. Repeat it
+against the hosted service before switching to live keys. This checklist does not change
 runtime code.
 
 Verified dev endpoints: `npm run dev` serves the browser at `http://localhost:3000` (Vite
@@ -471,9 +472,12 @@ binds `0.0.0.0:3000`) and the API at `http://127.0.0.1:8787`. `APP_ORIGIN` must 
 browser origin exactly, with no path or trailing slash; `localhost` and `127.0.0.1` are
 different origins. These are the defaults from `vite.config.ts` and `server/index.ts`.
 
-### 1. Schema gate — migrations 35–38
+### 1. Schema gate — migrations 35–39 applied; 24–34 pending
 
-Apply every pending migration in filename order. The Phase 15/launch additions are:
+Migrations 35–39, the Phase 15/launch additions below, were applied through the Supabase
+management API on 2026-11-30 and verified. Migrations 24–34 remain pending and must be
+applied in filename order before the spend, footage, edit-plan, credit, and other routes
+work. The additions are:
 
 1. `20261128180000_create_billing.sql` — creates `billing_subscriptions`,
    `billing_checkout_sessions`, and `billing_events`, with RLS and service-role grants.
@@ -484,9 +488,11 @@ Apply every pending migration in filename order. The Phase 15/launch additions a
    the project-delete cleanup trigger.
 4. `20261129210000_add_youtube_oauth_kind.sql` — adds the `youtube_oauth` record kind used
    by the encrypted channel token store.
+5. `20261130120000_create_billing_orphaned_subscriptions.sql` — creates the service-only
+   tombstones for provider subscriptions deliberately left without a local row.
 
-After linking the Supabase project, `supabase db push` applies the files in order. Verify
-locally without a hosted connection:
+Apply any remaining migration in filename order, then verify the schema locally without a
+hosted connection:
 
 ```bash
 cd storyframe
@@ -565,7 +571,7 @@ Notes:
 6. This closes only the no-account local gate. Remove the fake values before the Stripe
    test-mode gate.
 
-### 4. Stripe test-mode acceptance — after account access exists
+### 4. Stripe test-mode acceptance
 
 1. Open the existing Stripe account in **test mode** (creating the account is outside this
    checklist). Create the restricted key described above; never use a live key here.
@@ -634,10 +640,12 @@ create an account or charge a card.
 
 ### 7. Gate result
 
-The no-account gate can pass now. Phase 15 remains **Fake-backed** until the Stripe test-mode
-checkout, signed webhook delivery, cancellation, renewal/failure handling, and production
-endpoint are exercised. Record the operator, date, and results; do not mark the live gate
-complete from local tests alone.
+The no-account gate can pass now. The Stripe test-mode gate passed locally on 2026-11-30:
+checkout, signed webhook delivery, duplicate-checkout cancellation, and scheduled
+cancellation were exercised against the real test API. Phase 15 remains **Fake-backed** in
+the deployed app until the hosted test-mode endpoint, renewal and failed-payment handling,
+and live keys are exercised. Record the operator, date, and results; do not mark the live
+gate complete from local tests alone.
 
 ## Local gates for Phases 17, 22, and D6
 
