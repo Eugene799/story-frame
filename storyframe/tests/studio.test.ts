@@ -1313,9 +1313,17 @@ describe("studio fake expansion", () => {
       body: JSON.stringify({ fingerprint: savedComment.fingerprint }),
     });
     expect(approval.status).toBe(201);
-    expect(((await approval.json()) as { approval: ProjectApproval }).approval.fingerprint).toBe(
-      savedComment.fingerprint,
-    );
+    const savedApproval = ((await approval.json()) as { approval: ProjectApproval }).approval;
+    expect(savedApproval.fingerprint).toBe(savedComment.fingerprint);
+
+    const stateResponse = await apiRequest(app.url, `/api/studio/projects/${project.id}/approval`);
+    expect(stateResponse.status).toBe(200);
+    const state = (await stateResponse.json()) as {
+      currentFingerprint: string;
+      approval: ProjectApproval | null;
+    };
+    expect(state.currentFingerprint).toBe(savedComment.fingerprint);
+    expect(state.approval?.id).toBe(savedApproval.id);
 
     const stale = await apiRequest(app.url, `/api/studio/projects/${project.id}/approval`, {
       method: "POST",

@@ -168,6 +168,13 @@ export interface ProjectApproval {
   approvedAt: string;
 }
 
+export interface ProjectApprovalState {
+  /** Fingerprint of the project content as it exists now. */
+  currentFingerprint: string;
+  /** The most recent approval, even if it was for an earlier fingerprint. */
+  approval: ProjectApproval | null;
+}
+
 export interface FormatPlan {
   id: string;
   projectId: string;

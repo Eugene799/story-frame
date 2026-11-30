@@ -3365,9 +3365,15 @@ export function createStoryframeServer(options: ServerOptions = {}): Server {
           return;
         }
       }
-      if (segments[2] === "approval" && method === "POST") {
-        sendJson(response, 201, { ok: true, approval: await service.approve(access, projectId, await json()) });
-        return;
+      if (segments[2] === "approval") {
+        if (method === "GET") {
+          sendJson(response, 200, { ok: true, ...(await service.approvalState(access, projectId)) });
+          return;
+        }
+        if (method === "POST") {
+          sendJson(response, 201, { ok: true, approval: await service.approve(access, projectId, await json()) });
+          return;
+        }
       }
       if (segments[2] === "formats") {
         if (method === "GET") {

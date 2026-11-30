@@ -11,6 +11,7 @@ import { NarrationPanel } from "./NarrationPanel";
 import { PlanningPanel } from "./PlanningPanel";
 import { SourcesPanel } from "./SourcesPanel";
 import { PreviewPanel } from "./PreviewPanel";
+import { ReviewPanel } from "./ReviewPanel";
 import { ScriptPanel } from "./ScriptPanel";
 import { SettingsPanel } from "./SettingsPanel";
 import { StoryboardPanel } from "./StoryboardPanel";
@@ -27,6 +28,7 @@ type EditorTab =
   | "media"
   | "footage"
   | "longform"
+  | "review"
   | "preview"
   | "settings";
 
@@ -42,6 +44,7 @@ const TABS: { id: EditorTab; label: string }[] = [
   { id: "media", label: "Media" },
   { id: "footage", label: "Footage" },
   { id: "longform", label: "Long-form" },
+  { id: "review", label: "Review" },
   { id: "preview", label: "Preview" },
   { id: "settings", label: "Settings" },
 ];
@@ -360,6 +363,14 @@ export function ProjectEditor({
             dirty={dirty}
             getAccessToken={getAccessToken}
             onBusyChange={setMediaBusy}
+          />
+        )}
+        {tab === "review" && (
+          <ReviewPanel
+            project={saved}
+            dirty={dirty}
+            getAccessToken={getAccessToken}
+            onBusyChange={setPlanBusy}
           />
         )}
         {tab === "preview" && (

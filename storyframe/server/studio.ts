@@ -19,6 +19,7 @@ import type {
   FormatPlan,
   LanguageVariant,
   ProjectApproval,
+  ProjectApprovalState,
   ProjectComment,
   PublicJob,
   Publication,
@@ -262,6 +263,7 @@ export interface StudioService {
   revokeMember(ownerId: string, id: string): Promise<void>;
   comments(access: ProjectAccessContext, projectId: string): Promise<ProjectComment[]>;
   addComment(access: ProjectAccessContext, projectId: string, input: unknown): Promise<ProjectComment>;
+  approvalState(access: ProjectAccessContext, projectId: string): Promise<ProjectApprovalState>;
   approve(access: ProjectAccessContext, projectId: string, input: unknown): Promise<ProjectApproval>;
   formats(access: ProjectAccessContext, projectId: string): Promise<FormatPlan[]>;
   planFormat(access: ProjectAccessContext, projectId: string, input: unknown): Promise<FormatPlan>;
@@ -1271,6 +1273,30 @@ export function createStudioService(input: {
     };
   }
 
+  function approvalFrom(row: StudioRow): ProjectApproval {
+    return {
+      id: row.id,
+      projectId: text(row.data.projectId, "approval.projectId", 80),
+      fingerprint: text(row.data.fingerprint, "approval.fingerprint", 64),
+      approvedAt: text(row.data.approvedAt, "approval.approvedAt", 40),
+    };
+  }
+
+  async function approvalState(
+    access: ProjectAccessContext,
+    projectId: string,
+  ): Promise<ProjectApprovalState> {
+    access.require("read");
+    const project = await input.projects.get(access.ownerId, projectId);
+    const latest = (await list(access.ownerId, "approval"))
+      .filter((row) => row.data.projectId === projectId)
+      .sort((left, right) => right.createdAt.localeCompare(left.createdAt))[0];
+    return {
+      currentFingerprint: fingerprint(project.document),
+      approval: latest ? approvalFrom(latest) : null,
+    };
+  }
+
   async function approve(
     access: ProjectAccessContext,
     projectId: string,
@@ -1290,12 +1316,7 @@ export function createStudioService(input: {
       fingerprint: current,
       approvedAt: stamp(),
     });
-    return {
-      id: row.id,
-      projectId,
-      fingerprint: current,
-      approvedAt: String(row.data.approvedAt),
-    };
+    return approvalFrom(row);
   }
 
   async function planFormat(
@@ -2214,6 +2235,7 @@ export function createStudioService(input: {
     },
     comments,
     addComment,
+    approvalState,
     approve,
 
     formats,

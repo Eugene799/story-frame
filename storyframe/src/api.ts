@@ -41,6 +41,9 @@ import type {
   FormatPlan,
   IdeaFeedbackInput,
   LanguageVariant,
+  ProjectApproval,
+  ProjectApprovalState,
+  ProjectComment,
   Publication,
   PublishingAccount,
   StudioTemplate,
@@ -428,6 +431,56 @@ export async function revokeTeamMember(accessToken: string, memberId: string): P
     accessToken,
     { method: "DELETE" },
   );
+}
+
+export async function listProjectComments(
+  accessToken: string,
+  projectId: string,
+): Promise<ProjectComment[]> {
+  return (
+    await authorizedJson<{ ok: true; comments: ProjectComment[] }>(
+      `/api/studio/projects/${projectId}/comments`,
+      accessToken,
+    )
+  ).comments;
+}
+
+export async function addProjectComment(
+  accessToken: string,
+  projectId: string,
+  body: string,
+): Promise<ProjectComment> {
+  return (
+    await authorizedJson<{ ok: true; comment: ProjectComment }>(
+      `/api/studio/projects/${projectId}/comments`,
+      accessToken,
+      { method: "POST", body: { body } },
+    )
+  ).comment;
+}
+
+export async function getProjectApprovalState(
+  accessToken: string,
+  projectId: string,
+): Promise<ProjectApprovalState> {
+  return authorizedJson<ProjectApprovalState & { ok: true }>(
+    `/api/studio/projects/${projectId}/approval`,
+    accessToken,
+  );
+}
+
+export async function approveProject(
+  accessToken: string,
+  projectId: string,
+  fingerprint: string,
+): Promise<ProjectApproval> {
+  return (
+    await authorizedJson<{ ok: true; approval: ProjectApproval }>(
+      `/api/studio/projects/${projectId}/approval`,
+      accessToken,
+      { method: "POST", body: { fingerprint } },
+    )
+  ).approval;
 }
 
 export async function listPublications(accessToken: string): Promise<Publication[]> {
