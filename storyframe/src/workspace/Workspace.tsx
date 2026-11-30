@@ -30,7 +30,13 @@ export function Workspace({ getAccessToken, onBusyChange }: WorkspaceProps) {
   const [openingId, setOpeningId] = useState<string | null>(null);
   const [showCatalog, setShowCatalog] = useState(false);
   const [showBilling, setShowBilling] = useState(false);
-  const [showStudio, setShowStudio] = useState(false);
+  const [showStudio, setShowStudio] = useState(
+    () => {
+      if (typeof window === "undefined") return false;
+      const params = new URLSearchParams(window.location.search);
+      return params.has("youtube") || params.has("invite");
+    },
+  );
 
   async function refresh() {
     try {

@@ -1,6 +1,9 @@
 import { useEffect, useMemo, useState } from "react";
 import type { ProjectRecord, ProjectSummary } from "../../shared/project-contract";
 import type {
+  AnalyticsObservation,
+  ApiKeyCreated,
+  ApiKeyView,
   BackupBundle,
   BrandRecipe,
   DiscoveryFormat,
@@ -12,30 +15,48 @@ import type {
   Publication,
   PublishingAccount,
   StudioTemplate,
+  TeamMember,
+  TeamRole,
+  YouTubeConnectionStatus,
 } from "../../shared/studio-contract";
 import {
   AiRequestError,
+  acceptTeamInvitation,
   applyStudioTemplate,
   confirmPublication,
   connectFakePublishingAccount,
+  createApiKey,
   createBrandRecipe,
   createLanguageVariant,
   createProjectFromDiscoveryIdea,
   createStudioTemplate,
+  deleteBrandRecipe,
+  disconnectYouTubeConnection,
   draftPublication,
   exportProjectBackup,
   feedbackDiscoveryIdea,
   getDiscovery,
+  getPublicationAnalytics,
   getSavedIdeas,
+  getYouTubeConnectionStatus,
   importProjectBackup,
+  inviteTeamMember,
+  listApiKeys,
   listBrandRecipes,
+  listProjectFormats,
+  listProjectLanguages,
   listProjects,
+  listPublications,
   listPublishingAccounts,
   listStudioTemplates,
+  listTeam,
   planProjectFormat,
   putDiscoveryPreferences,
   refreshDiscovery,
   replaceDiscoveryIdea,
+  revokeApiKey,
+  revokeTeamMember,
+  startYouTubeConnection,
 } from "../api";
 
 interface StudioPanelProps {
@@ -44,7 +65,7 @@ interface StudioPanelProps {
   onProjectCreated?: (project: ProjectRecord) => void;
 }
 
-type Tab = "discover" | "brands" | "project" | "publishing" | "templates";
+type Tab = "discover" | "brands" | "project" | "publishing" | "team" | "developer" | "templates";
 
 const EMPTY_PREFERENCES: DiscoveryPreferences = {
   niche: "",
@@ -74,8 +95,24 @@ function seconds(idea: DiscoveryIdea): string {
   return `${Math.round(idea.durationSeconds / 60)} min`;
 }
 
+function youTubeReturnFromLocation(): { result: string; reason: string | null } | null {
+  if (typeof window === "undefined") return null;
+  const params = new URLSearchParams(window.location.search);
+  const result = params.get("youtube");
+  return result ? { result, reason: params.get("reason") } : null;
+}
+
+function invitationFromLocation(): string | null {
+  if (typeof window === "undefined") return null;
+  return new URLSearchParams(window.location.search).get("invite");
+}
+
 export function StudioPanel({ getAccessToken, onBusyChange, onProjectCreated }: StudioPanelProps) {
-  const [tab, setTab] = useState<Tab>("discover");
+  const youTubeReturn = useMemo(youTubeReturnFromLocation, []);
+  const inviteLinkToken = useMemo(invitationFromLocation, []);
+  const [tab, setTab] = useState<Tab>(
+    youTubeReturn ? "publishing" : inviteLinkToken ? "team" : "discover",
+  );
   const [projects, setProjects] = useState<ProjectSummary[]>([]);
   const [selectedProjectId, setSelectedProjectId] = useState("");
   const [error, setError] = useState<AiRequestError | null>(null);
@@ -94,7 +131,9 @@ export function StudioPanel({ getAccessToken, onBusyChange, onProjectCreated }: 
   const [brandAccent, setBrandAccent] = useState("#ff9900");
 
   const [formatPlan, setFormatPlan] = useState<FormatPlan | null>(null);
+  const [formatPlans, setFormatPlans] = useState<FormatPlan[]>([]);
   const [languageVariant, setLanguageVariant] = useState<LanguageVariant | null>(null);
+  const [languageVariants, setLanguageVariants] = useState<LanguageVariant[]>([]);
   const [language, setLanguage] = useState("es");
   const [backup, setBackup] = useState<BackupBundle | null>(null);
   const [backupText, setBackupText] = useState("");
@@ -108,6 +147,26 @@ export function StudioPanel({ getAccessToken, onBusyChange, onProjectCreated }: 
 
   const [templates, setTemplates] = useState<StudioTemplate[]>([]);
   const [templateName, setTemplateName] = useState("Reusable opening");
+
+  const [members, setMembers] = useState<TeamMember[]>([]);
+  const [inviteEmail, setInviteEmail] = useState("");
+  const [inviteRole, setInviteRole] = useState<TeamRole>("reviewer");
+  const [invitationToken, setInvitationToken] = useState<string | null>(null);
+  const [acceptToken, setAcceptToken] = useState(inviteLinkToken ?? "");
+
+  const [apiKeys, setApiKeys] = useState<ApiKeyView[]>([]);
+  const [keyLabel, setKeyLabel] = useState("External client");
+  const [webhookUrl, setWebhookUrl] = useState("");
+  const [createdKey, setCreatedKey] = useState<ApiKeyCreated | null>(null);
+
+  const [publications, setPublications] = useState<Publication[]>([]);
+  const [analytics, setAnalytics] = useState<{
+    publication: Publication;
+    observations: AnalyticsObservation[];
+  } | null>(null);
+  const [youtubeStatus, setYouTubeStatus] = useState<YouTubeConnectionStatus | null>(null);
+  const [youtubeError, setYouTubeError] = useState<string | null>(null);
+  const [youtubeBusy, setYouTubeBusy] = useState(false);
 
   const selectedProject = useMemo(
     () => projects.find((project) => project.id === selectedProjectId) ?? null,
@@ -137,6 +196,37 @@ export function StudioPanel({ getAccessToken, onBusyChange, onProjectCreated }: 
     if (state.preferences) setPreferences(state.preferences);
     if (!state.preferences) setEditingPreferences(true);
   }
+
+  useEffect(() => {
+    if (!youTubeReturn && !inviteLinkToken) return;
+    if (youTubeReturn) {
+      void loadPublishing();
+      if (youTubeReturn.result === "connected") {
+        setNotice("YouTube authorization returned. Checking the connected channel...");
+      } else {
+        setNotice(
+          `YouTube connection did not complete${youTubeReturn.reason ? ` (${youTubeReturn.reason})` : ""}.`,
+        );
+      }
+      void loadYouTubeStatus();
+    }
+    if (inviteLinkToken) {
+      void loadTeam();
+      setNotice("Invitation link loaded. Sign in with the invited email, then accept it below.");
+    }
+    const params = new URLSearchParams(window.location.search);
+    params.delete("youtube");
+    params.delete("reason");
+    params.delete("invite");
+    const query = params.toString();
+    window.history.replaceState(
+      null,
+      "",
+      `${window.location.pathname}${query ? `?${query}` : ""}${window.location.hash}`,
+    );
+    // One-time result queries are consumed after the first render.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   useEffect(() => {
     let active = true;
@@ -238,11 +328,34 @@ export function StudioPanel({ getAccessToken, onBusyChange, onProjectCreated }: 
     });
   }
 
+  async function removeBrand(brand: BrandRecipe) {
+    await withBusy(async () => {
+      await deleteBrandRecipe(await getAccessToken(), brand.id);
+      setBrands((current) => current.filter((entry) => entry.id !== brand.id));
+      setNotice(`Deleted brand recipe "${brand.name}".`);
+    });
+  }
+
+  async function loadProjectTools(projectId = selectedProjectId) {
+    if (!projectId) return;
+    await withBusy(async () => {
+      const token = await getAccessToken();
+      const [nextFormats, nextLanguages] = await Promise.all([
+        listProjectFormats(token, projectId),
+        listProjectLanguages(token, projectId),
+      ]);
+      setFormatPlans(nextFormats);
+      setLanguageVariants(nextLanguages);
+    });
+  }
+
   async function planFormat(next: "vertical" | "square" | "horizontal") {
     if (!selectedProjectId) return;
     await withBusy(async () => {
       const token = await getAccessToken();
-      setFormatPlan(await planProjectFormat(token, selectedProjectId, next));
+      const created = await planProjectFormat(token, selectedProjectId, next);
+      setFormatPlan(created);
+      setFormatPlans((current) => [created, ...current.filter((entry) => entry.id !== created.id)]);
     });
   }
 
@@ -250,7 +363,9 @@ export function StudioPanel({ getAccessToken, onBusyChange, onProjectCreated }: 
     if (!selectedProjectId) return;
     await withBusy(async () => {
       const token = await getAccessToken();
-      setLanguageVariant(await createLanguageVariant(token, selectedProjectId, language));
+      const created = await createLanguageVariant(token, selectedProjectId, language);
+      setLanguageVariant(created);
+      setLanguageVariants((current) => [created, ...current.filter((entry) => entry.id !== created.id)]);
     });
   }
 
@@ -287,7 +402,159 @@ export function StudioPanel({ getAccessToken, onBusyChange, onProjectCreated }: 
   async function loadPublishing() {
     await withBusy(async () => {
       const token = await getAccessToken();
-      setAccounts(await listPublishingAccounts(token));
+      const [nextAccounts, nextPublications] = await Promise.all([
+        listPublishingAccounts(token),
+        listPublications(token),
+      ]);
+      setAccounts(nextAccounts);
+      setPublications(nextPublications);
+    });
+  }
+
+  async function loadYouTubeStatus() {
+    setYouTubeBusy(true);
+    setYouTubeError(null);
+    try {
+      setYouTubeStatus(await getYouTubeConnectionStatus(await getAccessToken()));
+    } catch (cause) {
+      const requestError = toError(cause);
+      setYouTubeStatus(null);
+      setYouTubeError(
+        requestError.code === "YOUTUBE_OAUTH_DISABLED"
+          ? "YouTube OAuth is not configured on this server. Ask the operator to configure the OAuth environment, then restart the server."
+          : requestError.message,
+      );
+    } finally {
+      setYouTubeBusy(false);
+    }
+  }
+
+  async function connectYouTube() {
+    setYouTubeBusy(true);
+    setYouTubeError(null);
+    setNotice(null);
+    try {
+      const started = await startYouTubeConnection(await getAccessToken());
+      window.open(started.authorizationUrl, "_self");
+    } catch (cause) {
+      setYouTubeError(toError(cause).message);
+    } finally {
+      setYouTubeBusy(false);
+    }
+  }
+
+  async function disconnectYouTube() {
+    setYouTubeBusy(true);
+    setYouTubeError(null);
+    setNotice(null);
+    try {
+      const token = await getAccessToken();
+      await disconnectYouTubeConnection(token);
+      setYouTubeStatus({
+        connected: false,
+        channel: null,
+        scopes: [],
+        expiresAt: null,
+        needsReauth: false,
+        revocationPending: false,
+      });
+      setNotice("YouTube channel disconnected. Google access was revoked.");
+    } catch (cause) {
+      setYouTubeError(toError(cause).message);
+      try {
+        setYouTubeStatus(await getYouTubeConnectionStatus(await getAccessToken()));
+      } catch {
+        // The primary disconnect error is more useful than a follow-up status failure.
+      }
+    } finally {
+      setYouTubeBusy(false);
+    }
+  }
+
+  async function loadAnalytics(publication: Publication) {
+    await withBusy(async () => {
+      const token = await getAccessToken();
+      setAnalytics({
+        publication,
+        observations: await getPublicationAnalytics(token, publication.id),
+      });
+    });
+  }
+
+  async function loadTeam() {
+    await withBusy(async () => {
+      const token = await getAccessToken();
+      setMembers(await listTeam(token));
+    });
+  }
+
+  async function inviteMember() {
+    await withBusy(async () => {
+      const token = await getAccessToken();
+      const member = await inviteTeamMember(token, { email: inviteEmail.trim(), role: inviteRole });
+      setInvitationToken(member.inviteToken);
+      setMembers((current) => [...current, member]);
+      setInviteEmail("");
+      setNotice(
+        member.emailDelivery === "sent"
+          ? `Invitation emailed to ${member.email}. If it does not arrive, share the one-time token below.`
+          : member.emailDelivery === "failed"
+            ? "Invitation created, but the email could not be sent. Share the one-time token below."
+            : "Invitation created. Email delivery is not configured; share the one-time token below.",
+      );
+    });
+  }
+
+  async function acceptInvitation() {
+    await withBusy(async () => {
+      const token = await getAccessToken();
+      const result = await acceptTeamInvitation(token, acceptToken.trim());
+      setAcceptToken("");
+      setMembers(await listTeam(token));
+      setNotice(
+        `Joined the workspace owned by ${result.workspaceOwnerId.slice(0, 8)}… as ${result.member.role}.`,
+      );
+    });
+  }
+
+  async function revokeMember(member: TeamMember) {
+    await withBusy(async () => {
+      await revokeTeamMember(await getAccessToken(), member.id);
+      setMembers((current) =>
+        current.map((entry) => (entry.id === member.id ? { ...entry, status: "revoked" } : entry)),
+      );
+      setNotice(`Revoked ${member.email || member.id}. Access is closed immediately.`);
+    });
+  }
+
+  async function loadApiKeys() {
+    await withBusy(async () => {
+      setApiKeys(await listApiKeys(await getAccessToken()));
+    });
+  }
+
+  async function createKey() {
+    await withBusy(async () => {
+      const trimmedWebhook = webhookUrl.trim();
+      const key = await createApiKey(await getAccessToken(), {
+        label: keyLabel.trim(),
+        ...(trimmedWebhook ? { webhookUrl: trimmedWebhook } : {}),
+      });
+      setCreatedKey(key);
+      setApiKeys((current) => [key, ...current]);
+      setNotice("API key created. Copy the token now; the server stores only its digest.");
+    });
+  }
+
+  async function revokeKey(key: ApiKeyView) {
+    await withBusy(async () => {
+      await revokeApiKey(await getAccessToken(), key.id);
+      setApiKeys((current) =>
+        current.map((entry) =>
+          entry.id === key.id ? { ...entry, revokedAt: new Date().toISOString() } : entry,
+        ),
+      );
+      setNotice(`Revoked API key "${key.label}". New requests with it are rejected.`);
     });
   }
 
@@ -314,6 +581,7 @@ export function StudioPanel({ getAccessToken, onBusyChange, onProjectCreated }: 
         timezone: "UTC",
       });
       setPublication(draft);
+      setPublications((current) => [draft, ...current.filter((item) => item.id !== draft.id)]);
       setNotice("Draft created. Review the exact account, project version, metadata, visibility, and time before confirming.");
     });
   }
@@ -322,7 +590,9 @@ export function StudioPanel({ getAccessToken, onBusyChange, onProjectCreated }: 
     if (!publication) return;
     await withBusy(async () => {
       const token = await getAccessToken();
-      setPublication(await confirmPublication(token, publication.id, publication.renderFingerprint));
+      const confirmed = await confirmPublication(token, publication.id, publication.renderFingerprint);
+      setPublication(confirmed);
+      setPublications((current) => current.map((item) => (item.id === confirmed.id ? confirmed : item)));
       setNotice("Fake publication confirmed server-side. No real account was posted to.");
     });
   }
@@ -362,7 +632,8 @@ export function StudioPanel({ getAccessToken, onBusyChange, onProjectCreated }: 
       </div>
       <p className="muted">
         Discovery, collaboration, backup, format, language, publishing, and template tools run against local
-        fake providers. No external trend, translation, publishing, or analytics account is contacted.
+        fake providers. The YouTube channel connection uses real Google OAuth when configured; publishing and
+        analytics remain fake.
       </p>
 
       <div className="studio-tabs" role="tablist" aria-label="Studio sections">
@@ -371,7 +642,9 @@ export function StudioPanel({ getAccessToken, onBusyChange, onProjectCreated }: 
             ["discover", "Discover ideas"],
             ["brands", "Brands"],
             ["project", "Project tools"],
+            ["team", "Team & review"],
             ["publishing", "Publishing"],
+            ["developer", "Developer"],
             ["templates", "Templates"],
           ] as [Tab, string][]
         ).map(([value, label]) => (
@@ -384,7 +657,13 @@ export function StudioPanel({ getAccessToken, onBusyChange, onProjectCreated }: 
             onClick={() => {
               setTab(value);
               if (value === "brands" && brands.length === 0) void loadBrands();
-              if (value === "publishing" && accounts.length === 0) void loadPublishing();
+              if (value === "publishing") {
+                if (accounts.length === 0 || publications.length === 0) void loadPublishing();
+                void loadYouTubeStatus();
+              }
+              if (value === "team" && members.length === 0) void loadTeam();
+              if (value === "developer" && apiKeys.length === 0) void loadApiKeys();
+              if (value === "project" && selectedProjectId) void loadProjectTools();
               if (value === "templates" && templates.length === 0) void loadTemplates();
             }}
           >
@@ -666,6 +945,14 @@ export function StudioPanel({ getAccessToken, onBusyChange, onProjectCreated }: 
                 <p className="hint">
                   Accent {brand.colors.accent || "none"} · {brand.pacing} pacing · voice {brand.narrationVoice || "unset"}
                 </p>
+                <button
+                  type="button"
+                  className="button-secondary button-small"
+                  onClick={() => void removeBrand(brand)}
+                  disabled={busy}
+                >
+                  Delete brand
+                </button>
               </article>
             ))}
             {brands.length === 0 && <p className="empty-state">No brand recipes yet.</p>}
@@ -677,7 +964,14 @@ export function StudioPanel({ getAccessToken, onBusyChange, onProjectCreated }: 
         <div className="studio-section">
           <label className="field">
             <span className="field-label">Project</span>
-            <select value={selectedProjectId} onChange={(event) => setSelectedProjectId(event.target.value)}>
+            <select
+              value={selectedProjectId}
+              onChange={(event) => {
+                const next = event.target.value;
+                setSelectedProjectId(next);
+                void loadProjectTools(next);
+              }}
+            >
               {projects.map((project) => (
                 <option key={project.id} value={project.id}>
                   {project.title}
@@ -708,6 +1002,21 @@ export function StudioPanel({ getAccessToken, onBusyChange, onProjectCreated }: 
                   {formatPlan.warnings.length} warning{formatPlan.warnings.length === 1 ? "" : "s"}
                 </p>
               )}
+              {formatPlans.length > 0 && (
+                <div className="studio-list">
+                  <h4>Saved format plans</h4>
+                  {formatPlans.map((plan) => (
+                    <article className="source-card" key={plan.id}>
+                      <strong>{plan.format}</strong>
+                      <p className="hint">
+                        {plan.aspectRatio} · {plan.width}×{plan.height} · {plan.scenePlans.length} scene
+                        {plan.scenePlans.length === 1 ? "" : "s"} · {plan.warnings.length} warning
+                        {plan.warnings.length === 1 ? "" : "s"}
+                      </p>
+                    </article>
+                  ))}
+                </div>
+              )}
               <div className="button-row">
                 <label className="field">
                   <span className="field-label">Language</span>
@@ -715,18 +1024,34 @@ export function StudioPanel({ getAccessToken, onBusyChange, onProjectCreated }: 
                     <option value="es">Spanish</option>
                     <option value="fr">French</option>
                     <option value="de">German</option>
-                    <option value="pt">Portuguese</option>
                     <option value="ja">Japanese</option>
                   </select>
                 </label>
                 <button type="button" onClick={() => void createLanguage()} disabled={busy}>
-                  Create fake language variant
+                  Create language variant
                 </button>
+                <p className="hint">
+                  Uses DeepL when the server is configured with a DeepL key; otherwise it uses the fake translator.
+                </p>
               </div>
               {languageVariant && (
                 <p className="hint">
-                  {languageVariant.language} · {languageVariant.scenes.length} scenes · original preserved
+                  {languageVariant.language} · {languageVariant.translator} · {languageVariant.scenes.length} scenes · original preserved
                 </p>
+              )}
+              {languageVariants.length > 0 && (
+                <div className="studio-list">
+                  <h4>Saved language variants</h4>
+                  {languageVariants.map((variant) => (
+                    <article className="source-card" key={variant.id}>
+                      <strong>{variant.language}</strong> ({variant.translator})
+                      <p className="hint">
+                        {variant.scenes.length} scene{variant.scenes.length === 1 ? "" : "s"} · {variant.voice} ·{" "}
+                        {variant.warnings.length} warning{variant.warnings.length === 1 ? "" : "s"}
+                      </p>
+                    </article>
+                  ))}
+                </div>
               )}
               {backupText && (
                 <label className="field">
@@ -748,8 +1073,187 @@ export function StudioPanel({ getAccessToken, onBusyChange, onProjectCreated }: 
         </div>
       )}
 
+      {tab === "team" && (
+        <div className="studio-section">
+          <p className="hint">
+            Invite editors, reviewers, and admins to this workspace. Invitations are one-time, expire after seven
+            days, and are accepted only by the signed-in verified email address. Revoking a member closes access
+            immediately.
+          </p>
+          <form
+            className="studio-form"
+            onSubmit={(event) => {
+              event.preventDefault();
+              void inviteMember();
+            }}
+          >
+            <label className="field">
+              <span className="field-label">Invite email</span>
+              <input
+                type="email"
+                value={inviteEmail}
+                onChange={(event) => setInviteEmail(event.target.value)}
+                maxLength={254}
+                required
+              />
+            </label>
+            <label className="field">
+              <span className="field-label">Role</span>
+              <select value={inviteRole} onChange={(event) => setInviteRole(event.target.value as TeamRole)}>
+                <option value="reviewer">Reviewer — read and review</option>
+                <option value="editor">Editor — change content</option>
+                <option value="admin">Admin — manage content and team</option>
+              </select>
+            </label>
+            <button type="submit" disabled={busy || !inviteEmail.trim()}>
+              Create invitation
+            </button>
+          </form>
+
+          {invitationToken && (
+            <div className="studio-notice" role="status">
+              <strong>One-time invitation token</strong>
+              <p className="hint">
+                The token is shown once. If the invitation email did not arrive, send this token to the invited
+                address; the server stores only a digest after acceptance.
+              </p>
+              <textarea readOnly rows={2} value={invitationToken} aria-label="Invitation token" />
+            </div>
+          )}
+
+          <div className="studio-list">
+            {members.map((member) => (
+              <article className="source-card" key={member.id}>
+                <div className="panel-heading">
+                  <strong>{member.email || "Pending invitation"}</strong>
+                  <span className={member.status === "active" ? "status" : "status status-warn"}>
+                    {member.status}
+                  </span>
+                </div>
+                <p className="hint">
+                  {member.role} · invited {new Date(member.invitedAt).toLocaleString()}
+                  {member.expiresAt ? ` · expires ${new Date(member.expiresAt).toLocaleString()}` : ""}
+                </p>
+                {member.status !== "revoked" && (
+                  <button
+                    type="button"
+                    className="button-secondary button-small"
+                    onClick={() => void revokeMember(member)}
+                    disabled={busy}
+                  >
+                    Revoke access
+                  </button>
+                )}
+              </article>
+            ))}
+            {members.length === 0 && <p className="empty-state">No team members or pending invitations yet.</p>}
+          </div>
+
+          <h4>Accept an invitation</h4>
+          <p className="hint">
+            Sign in with the invited verified email, then paste the one-time token. Accepting never changes the
+            project owner.
+          </p>
+          <form
+            className="studio-form"
+            onSubmit={(event) => {
+              event.preventDefault();
+              void acceptInvitation();
+            }}
+          >
+            <label className="field studio-form-wide">
+              <span className="field-label">Invitation token</span>
+              <input value={acceptToken} onChange={(event) => setAcceptToken(event.target.value)} maxLength={200} />
+            </label>
+            <button type="submit" disabled={busy || !acceptToken.trim()}>
+              Accept invitation
+            </button>
+          </form>
+        </div>
+      )}
+
       {tab === "publishing" && (
         <div className="studio-section">
+          <div className="studio-notice" aria-labelledby="youtube-connection-heading">
+            <div className="panel-heading">
+              <h4 id="youtube-connection-heading">YouTube channel</h4>
+              <span className="status">
+                {youtubeBusy
+                  ? "Checking"
+                  : youtubeStatus?.connected
+                    ? "Connected"
+                    : youtubeStatus?.revocationPending
+                      ? "Disconnect pending"
+                      : youtubeStatus
+                        ? "Not connected"
+                        : "Not checked"}
+              </span>
+            </div>
+            <p className="hint">
+              Real Google OAuth; it authorizes upload, read-only, and Analytics scopes. The draft controls below
+              still use the fake provider and upload nothing.
+            </p>
+            {youtubeBusy && !youtubeStatus && <p className="muted">Checking the YouTube connection...</p>}
+            {youtubeError && (
+              <p className="alert" role="alert">
+                {youtubeError}
+              </p>
+            )}
+            {youtubeStatus?.connected && (
+              <>
+                <p>
+                  <strong>{youtubeStatus.channel?.title ?? "YouTube channel"}</strong>{" "}
+                  <span className="hint">{youtubeStatus.channel?.id}</span>
+                </p>
+                <p className="hint">
+                  {youtubeStatus.scopes.length} authorized scope(s).{" "}
+                  {youtubeStatus.expiresAt
+                    ? `Access expires ${new Date(youtubeStatus.expiresAt).toLocaleString()}; refresh is automatic.`
+                    : "Access expiry is unavailable."}
+                </p>
+                {youtubeStatus.needsReauth && (
+                  <p className="alert">Google no longer accepts this connection. Reconnect the channel.</p>
+                )}
+                <div className="button-row">
+                  {youtubeStatus.needsReauth && (
+                    <button type="button" onClick={() => void connectYouTube()} disabled={youtubeBusy}>
+                      Reconnect YouTube
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    className="button-secondary"
+                    onClick={() => void disconnectYouTube()}
+                    disabled={youtubeBusy}
+                  >
+                    Disconnect YouTube
+                  </button>
+                </div>
+              </>
+            )}
+            {youtubeStatus && !youtubeStatus.connected && (
+              <>
+                {youtubeStatus.revocationPending ? (
+                  <p className="alert">Google revocation is still pending. Retry the disconnect before reconnecting.</p>
+                ) : (
+                  <p className="hint">No YouTube channel is connected.</p>
+                )}
+                <button
+                  type="button"
+                  onClick={() => void (youtubeStatus.revocationPending ? disconnectYouTube() : connectYouTube())}
+                  disabled={youtubeBusy}
+                >
+                  {youtubeStatus.revocationPending ? "Retry disconnect" : "Connect YouTube"}
+                </button>
+              </>
+            )}
+            {!youtubeStatus && !youtubeBusy && (
+              <button type="button" className="button-secondary" onClick={() => void loadYouTubeStatus()}>
+                Check YouTube status
+              </button>
+            )}
+          </div>
+
           <div className="button-row">
             <label className="field">
               <span className="field-label">Fake account name</span>
@@ -759,7 +1263,9 @@ export function StudioPanel({ getAccessToken, onBusyChange, onProjectCreated }: 
               Connect fake account
             </button>
           </div>
-          <p className="hint">{accounts.length} fake account(s) connected. No OAuth or real provider call is made.</p>
+          <p className="hint">
+            {accounts.length} fake account(s) connected. The fake account connects locally; no provider call is made.
+          </p>
           <label className="field">
             <span className="field-label">Project</span>
             <select value={selectedProjectId} onChange={(event) => setSelectedProjectId(event.target.value)}>
@@ -809,6 +1315,138 @@ export function StudioPanel({ getAccessToken, onBusyChange, onProjectCreated }: 
               )}
             </div>
           )}
+
+          {publications.length > 0 && (
+            <div className="studio-list">
+              <h4>Recent fake publications</h4>
+              {publications.map((item) => (
+                <article className="source-card" key={item.id}>
+                  <div className="panel-heading">
+                    <strong>{item.title}</strong>
+                    <span className="status">{item.status}</span>
+                  </div>
+                  <p className="hint">
+                    {item.visibility} · {new Date(item.scheduledAt).toLocaleString()} · project version{" "}
+                    {item.projectVersion}
+                  </p>
+                  {item.status === "published" && (
+                    <button
+                      type="button"
+                      className="button-secondary button-small"
+                      onClick={() => void loadAnalytics(item)}
+                      disabled={busy}
+                    >
+                      Load demo analytics
+                    </button>
+                  )}
+                </article>
+              ))}
+            </div>
+          )}
+
+          {analytics && (
+            <div className="studio-notice" role="status">
+              <strong>Demo analytics · {analytics.publication.title}</strong>
+              <p className="hint">
+                Every metric is simulated. Definitions and observation windows are shown so they cannot be mistaken
+                for live platform data.
+              </p>
+              <ul>
+                {analytics.observations.map((observation) => (
+                  <li key={`${observation.metric}-${observation.observedAt}`}>
+                    <strong>{observation.metric}</strong>: {observation.value} — {observation.definition} (
+                    {new Date(observation.windowStart).toLocaleDateString()}–
+                    {new Date(observation.windowEnd).toLocaleDateString()})
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
+        </div>
+      )}
+
+      {tab === "developer" && (
+        <div className="studio-section">
+          <p className="hint">
+            API keys are owner-scoped and stored only as SHA-256 digests. They can create and read public project
+            records and queue clearly labeled fake jobs. A member key never resolves workspace membership.
+          </p>
+          <form
+            className="studio-form"
+            onSubmit={(event) => {
+              event.preventDefault();
+              void createKey();
+            }}
+          >
+            <label className="field">
+              <span className="field-label">Key label</span>
+              <input value={keyLabel} onChange={(event) => setKeyLabel(event.target.value)} maxLength={100} required />
+            </label>
+            <label className="field">
+              <span className="field-label">Webhook URL (optional)</span>
+              <input
+                type="url"
+                value={webhookUrl}
+                onChange={(event) => setWebhookUrl(event.target.value)}
+                maxLength={1000}
+                placeholder="https://example.com/storyframe-webhook"
+              />
+            </label>
+            <button type="submit" disabled={busy || !keyLabel.trim()}>
+              Create API key
+            </button>
+          </form>
+
+          {createdKey && (
+            <div className="studio-notice" role="status">
+              <strong>Copy this key now</strong>
+              <p className="hint">The token is shown once; only its digest is stored.</p>
+              <textarea readOnly rows={2} value={createdKey.token} aria-label="New API token" />
+              {createdKey.webhookSecret && (
+                <>
+                  <p className="hint">Webhook signing secret, also shown once:</p>
+                  <textarea readOnly rows={2} value={createdKey.webhookSecret} aria-label="Webhook secret" />
+                </>
+              )}
+            </div>
+          )}
+
+          <div className="studio-list">
+            {apiKeys.map((key) => (
+              <article className="source-card" key={key.id}>
+                <div className="panel-heading">
+                  <strong>{key.label}</strong>
+                  <span className={key.revokedAt ? "status status-warn" : "status"}>
+                    {key.revokedAt ? "revoked" : "active"}
+                  </span>
+                </div>
+                <p className="hint">
+                  {key.scopes.join(", ") || "no scopes"} · created {new Date(key.createdAt).toLocaleString()}
+                  {key.lastUsedAt ? ` · last used ${new Date(key.lastUsedAt).toLocaleString()}` : " · never used"}
+                </p>
+                {!key.revokedAt && (
+                  <button
+                    type="button"
+                    className="button-secondary button-small"
+                    onClick={() => void revokeKey(key)}
+                    disabled={busy}
+                  >
+                    Revoke key
+                  </button>
+                )}
+              </article>
+            ))}
+            {apiKeys.length === 0 && <p className="empty-state">No API keys yet.</p>}
+          </div>
+
+          <h4>Public API surface</h4>
+          <pre className="studio-code">{
+            "POST /api/public/projects\nGET  /api/public/projects/:id\nPOST /api/public/jobs\nGET  /api/public/jobs/:id\n\nAuthorization: Bearer sf_..."
+          }</pre>
+          <p className="hint">
+            Jobs are fake and return a demo result; no render, clip, or image provider is called. Public keys are
+            subject to the key's daily quota and webhook payloads are signed with the one-time secret.
+          </p>
         </div>
       )}
 

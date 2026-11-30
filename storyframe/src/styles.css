@@ -1943,6 +1943,34 @@ button:disabled {
   padding: 0.8rem 0.95rem;
 }
 
+.studio-notice textarea {
+  width: 100%;
+  margin-top: 0.45rem;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 0.82rem;
+}
+
+.studio-code {
+  margin: 0;
+  padding: 0.8rem 0.95rem;
+  overflow-x: auto;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--bg-raised);
+  font-size: 0.82rem;
+}
+
+.review-approval,
+.review-comments {
+  display: grid;
+  gap: 0.75rem;
+  margin-top: 1rem;
+}
+
+.review-comments .field textarea {
+  width: 100%;
+}
+
 .longform-heading,
 .longform-summary,
 .longform-chapter-heading {

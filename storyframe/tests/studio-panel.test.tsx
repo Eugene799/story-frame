@@ -2,7 +2,17 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import type { ProjectSummary } from "../shared/project-contract";
-import type { DiscoveryStateResponse } from "../shared/studio-contract";
+import type {
+  AnalyticsObservation,
+  ApiKeyCreated,
+  ApiKeyView,
+  DiscoveryStateResponse,
+  FormatPlan,
+  LanguageVariant,
+  Publication,
+  TeamMember,
+  YouTubeConnectionStatus,
+} from "../shared/studio-contract";
 
 const apiMocks = vi.hoisted(() => ({
   listProjects: vi.fn(),
@@ -13,6 +23,20 @@ const apiMocks = vi.hoisted(() => ({
   getSavedIdeas: vi.fn(),
   refreshDiscovery: vi.fn(),
   putDiscoveryPreferences: vi.fn(),
+  listTeam: vi.fn(),
+  inviteTeamMember: vi.fn(),
+  revokeTeamMember: vi.fn(),
+  listApiKeys: vi.fn(),
+  createApiKey: vi.fn(),
+  revokeApiKey: vi.fn(),
+  listPublications: vi.fn(),
+  getPublicationAnalytics: vi.fn(),
+  getYouTubeConnectionStatus: vi.fn(),
+  startYouTubeConnection: vi.fn(),
+  disconnectYouTubeConnection: vi.fn(),
+  listProjectFormats: vi.fn(),
+  listProjectLanguages: vi.fn(),
+  deleteBrandRecipe: vi.fn(),
 }));
 
 vi.mock("../src/api", async (importOriginal) => {
@@ -20,6 +44,7 @@ vi.mock("../src/api", async (importOriginal) => {
   return { ...actual, ...apiMocks };
 });
 
+import { AiRequestError } from "../src/api";
 import { StudioPanel } from "../src/workspace/StudioPanel";
 
 const NOW = "2026-11-28T12:00:00.000Z";
@@ -32,6 +57,106 @@ const PROJECT: ProjectSummary = {
   version: 1,
   createdAt: NOW,
   updatedAt: NOW,
+};
+
+const MEMBER: TeamMember = {
+  id: "member-1",
+  email: "reviewer@example.com",
+  role: "reviewer",
+  status: "active",
+  invitedAt: NOW,
+  expiresAt: null,
+};
+
+const KEY: ApiKeyView = {
+  id: "key-1",
+  label: "Partner integration",
+  scopes: ["projects:read"],
+  createdAt: NOW,
+  lastUsedAt: null,
+  revokedAt: null,
+};
+
+const CREATED_KEY: ApiKeyCreated = {
+  ...KEY,
+  id: "key-2",
+  label: "External client",
+  token: "sf_test_token",
+  webhookSecret: null,
+};
+
+const PUBLICATION: Publication = {
+  id: "publication-1",
+  projectId: PROJECT.id,
+  accountId: "account-1",
+  title: "The coffee ritual",
+  description: "Fake publication",
+  visibility: "private",
+  scheduledAt: "2027-01-01T12:00:00.000Z",
+  timezone: "UTC",
+  projectVersion: 1,
+  renderFingerprint: "f".repeat(64),
+  status: "published",
+  providerPostId: "fake-post-1",
+  providerUrl: null,
+  confirmedAt: NOW,
+  demo: true,
+};
+
+const YOUTUBE_DISCONNECTED: YouTubeConnectionStatus = {
+  connected: false,
+  channel: null,
+  scopes: [],
+  expiresAt: null,
+  needsReauth: false,
+  revocationPending: false,
+};
+
+const YOUTUBE_CONNECTED: YouTubeConnectionStatus = {
+  connected: true,
+  channel: { id: "channel-1", title: "StoryFrame Test Channel" },
+  scopes: ["https://www.googleapis.com/auth/youtube.upload"],
+  expiresAt: "2026-11-28T13:00:00.000Z",
+  needsReauth: false,
+  revocationPending: false,
+};
+
+const ANALYTICS: AnalyticsObservation[] = [
+  {
+    metric: "views",
+    value: 1250,
+    definition: "Demo impressions counted once per simulated view.",
+    windowStart: NOW,
+    windowEnd: NOW,
+    observedAt: NOW,
+    demo: true,
+  },
+];
+
+const FORMAT_PLAN: FormatPlan = {
+  id: "format-1",
+  projectId: PROJECT.id,
+  format: "square",
+  aspectRatio: "1:1",
+  width: 1080,
+  height: 1080,
+  scenePlans: [],
+  warnings: [],
+  fingerprint: "e".repeat(64),
+  createdAt: NOW,
+};
+
+const LANGUAGE_VARIANT: LanguageVariant = {
+  id: "language-1",
+  projectId: PROJECT.id,
+  language: "es",
+  translator: "fake",
+  voice: "fake-spanish",
+  originalPreserved: true,
+  scenes: [],
+  glossary: [],
+  warnings: [],
+  createdAt: NOW,
 };
 
 const DISCOVERY: DiscoveryStateResponse = {
@@ -85,11 +210,33 @@ describe("StudioPanel fake expansion", () => {
     apiMocks.listPublishingAccounts.mockResolvedValue([]);
     apiMocks.listStudioTemplates.mockResolvedValue([]);
     apiMocks.getSavedIdeas.mockResolvedValue([]);
+    apiMocks.listTeam.mockResolvedValue([MEMBER]);
+    apiMocks.inviteTeamMember.mockResolvedValue({
+      ...MEMBER,
+      id: "member-2",
+      email: "new@example.com",
+      status: "invited",
+      expiresAt: "2026-12-06T12:00:00.000Z",
+      inviteToken: "invite-token",
+    });
+    apiMocks.listApiKeys.mockResolvedValue([KEY]);
+    apiMocks.createApiKey.mockResolvedValue(CREATED_KEY);
+    apiMocks.listPublications.mockResolvedValue([PUBLICATION]);
+    apiMocks.getPublicationAnalytics.mockResolvedValue(ANALYTICS);
+    apiMocks.getYouTubeConnectionStatus.mockResolvedValue(YOUTUBE_DISCONNECTED);
+    apiMocks.startYouTubeConnection.mockResolvedValue({
+      authorizationUrl: "https://accounts.google.com/o/oauth2/v2/auth?state=test",
+      expiresAt: "2026-11-28T12:10:00.000Z",
+    });
+    apiMocks.disconnectYouTubeConnection.mockResolvedValue({ revoked: true });
+    apiMocks.listProjectFormats.mockResolvedValue([]);
+    apiMocks.listProjectLanguages.mockResolvedValue([]);
   });
 
   afterEach(() => {
     cleanup();
     vi.clearAllMocks();
+    window.history.replaceState(null, "", "/");
   });
 
   it("loads the selected project and demo ideas, and labels the fake providers", async () => {
@@ -109,5 +256,140 @@ describe("StudioPanel fake expansion", () => {
     fireEvent.click(screen.getByRole("tab", { name: "Brands" }));
     await waitFor(() => expect(apiMocks.listBrandRecipes).toHaveBeenCalledWith("token"));
     expect(await screen.findByText(/No brand recipes yet/)).toBeTruthy();
+  });
+
+  it("invites a team member and exposes the one-time token", async () => {
+    render(<StudioPanel getAccessToken={async () => "token"} />);
+    await screen.findByText("The three-minute coffee ritual");
+
+    fireEvent.click(screen.getByRole("tab", { name: "Team & review" }));
+    await waitFor(() => expect(apiMocks.listTeam).toHaveBeenCalledWith("token"));
+    expect(await screen.findByText("reviewer@example.com")).toBeTruthy();
+
+    fireEvent.change(screen.getByLabelText("Invite email"), {
+      target: { value: "new@example.com" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Create invitation" }));
+
+    await waitFor(() =>
+      expect(apiMocks.inviteTeamMember).toHaveBeenCalledWith("token", {
+        email: "new@example.com",
+        role: "reviewer",
+      }),
+    );
+    expect(await screen.findByDisplayValue("invite-token")).toBeTruthy();
+  });
+
+  it("creates an API key and shows the token once", async () => {
+    render(<StudioPanel getAccessToken={async () => "token"} />);
+    await screen.findByText("The three-minute coffee ritual");
+
+    fireEvent.click(screen.getByRole("tab", { name: "Developer" }));
+    await waitFor(() => expect(apiMocks.listApiKeys).toHaveBeenCalledWith("token"));
+    expect(await screen.findByText("Partner integration")).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: "Create API key" }));
+    await waitFor(() =>
+      expect(apiMocks.createApiKey).toHaveBeenCalledWith("token", { label: "External client" }),
+    );
+    expect(await screen.findByDisplayValue("sf_test_token")).toBeTruthy();
+  });
+
+  it("loads saved format plans and language variants in project tools", async () => {
+    apiMocks.listProjectFormats.mockResolvedValue([FORMAT_PLAN]);
+    apiMocks.listProjectLanguages.mockResolvedValue([LANGUAGE_VARIANT]);
+    render(<StudioPanel getAccessToken={async () => "token"} />);
+    await screen.findByText("The three-minute coffee ritual");
+
+    fireEvent.click(screen.getByRole("tab", { name: "Project tools" }));
+    await waitFor(() => expect(apiMocks.listProjectFormats).toHaveBeenCalledWith("token", PROJECT.id));
+    expect(await screen.findByText("Saved format plans")).toBeTruthy();
+    expect(screen.getByText("Saved language variants")).toBeTruthy();
+    expect(screen.getByText("square")).toBeTruthy();
+    expect(screen.getByText("es")).toBeTruthy();
+  });
+
+  it("loads YouTube status and opens Google consent from the Publishing tab", async () => {
+    const open = vi.spyOn(window, "open").mockImplementation(() => null);
+    try {
+      render(<StudioPanel getAccessToken={async () => "token"} />);
+      await screen.findByText("The three-minute coffee ritual");
+
+      fireEvent.click(screen.getByRole("tab", { name: "Publishing" }));
+      await waitFor(() => expect(apiMocks.getYouTubeConnectionStatus).toHaveBeenCalledWith("token"));
+      expect(await screen.findByText("No YouTube channel is connected.")).toBeTruthy();
+
+      fireEvent.click(screen.getByRole("button", { name: "Connect YouTube" }));
+      await waitFor(() => expect(apiMocks.startYouTubeConnection).toHaveBeenCalledWith("token"));
+      expect(open).toHaveBeenCalledWith(
+        "https://accounts.google.com/o/oauth2/v2/auth?state=test",
+        "_self",
+      );
+    } finally {
+      open.mockRestore();
+    }
+  });
+
+  it("shows a connected YouTube channel and disconnects it", async () => {
+    apiMocks.getYouTubeConnectionStatus.mockResolvedValue(YOUTUBE_CONNECTED);
+    render(<StudioPanel getAccessToken={async () => "token"} />);
+    await screen.findByText("The three-minute coffee ritual");
+
+    fireEvent.click(screen.getByRole("tab", { name: "Publishing" }));
+    expect(await screen.findByText("StoryFrame Test Channel")).toBeTruthy();
+    expect(screen.getByText("Connected")).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: "Disconnect YouTube" }));
+    await waitFor(() => expect(apiMocks.disconnectYouTubeConnection).toHaveBeenCalledWith("token"));
+    expect(await screen.findByText(/YouTube channel disconnected/)).toBeTruthy();
+  });
+
+  it("opens Publishing and checks status after the OAuth callback returns", async () => {
+    window.history.replaceState(null, "", "/?youtube=connected");
+    apiMocks.getYouTubeConnectionStatus.mockResolvedValue(YOUTUBE_CONNECTED);
+    render(<StudioPanel getAccessToken={async () => "token"} />);
+
+    expect(await screen.findByText("StoryFrame Test Channel")).toBeTruthy();
+    expect(screen.getByRole("tab", { name: "Publishing" }).getAttribute("aria-selected")).toBe("true");
+    expect(window.location.search).toBe("");
+  });
+
+  it("opens Team & review with the invitation token from an email link", async () => {
+    window.history.replaceState(null, "", "/?invite=email-token");
+    render(<StudioPanel getAccessToken={async () => "token"} />);
+
+    expect(await screen.findByDisplayValue("email-token")).toBeTruthy();
+    expect(screen.getByRole("tab", { name: "Team & review" }).getAttribute("aria-selected")).toBe(
+      "true",
+    );
+    expect(window.location.search).toBe("");
+  });
+
+  it("reports YouTube OAuth as unavailable without offering a broken connect action", async () => {
+    apiMocks.getYouTubeConnectionStatus.mockRejectedValue(
+      new AiRequestError("YOUTUBE_OAUTH_DISABLED", "YouTube OAuth is not configured.", 503),
+    );
+    render(<StudioPanel getAccessToken={async () => "token"} />);
+    await screen.findByText("The three-minute coffee ritual");
+
+    fireEvent.click(screen.getByRole("tab", { name: "Publishing" }));
+    expect(await screen.findByText(/not configured on this server/)).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Connect YouTube" })).toBeNull();
+    expect(screen.getByRole("button", { name: "Check YouTube status" })).toBeTruthy();
+  });
+
+  it("loads clearly labeled demo analytics for a published draft", async () => {
+    render(<StudioPanel getAccessToken={async () => "token"} />);
+    await screen.findByText("The three-minute coffee ritual");
+
+    fireEvent.click(screen.getByRole("tab", { name: "Publishing" }));
+    await waitFor(() => expect(apiMocks.listPublications).toHaveBeenCalledWith("token"));
+    fireEvent.click(await screen.findByRole("button", { name: "Load demo analytics" }));
+
+    await waitFor(() =>
+      expect(apiMocks.getPublicationAnalytics).toHaveBeenCalledWith("token", PUBLICATION.id),
+    );
+    expect(await screen.findByText(/Demo analytics/)).toBeTruthy();
+    expect(screen.getByText(/Demo impressions counted once/)).toBeTruthy();
   });
 });

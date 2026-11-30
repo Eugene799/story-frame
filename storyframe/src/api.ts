@@ -29,6 +29,9 @@ import type {
 } from "../shared/billing-contract";
 import type { LongFormPlan, LongFormPlanInput } from "../shared/longform-contract";
 import type {
+  AnalyticsObservation,
+  ApiKeyCreated,
+  ApiKeyView,
   BackupBundle,
   BrandRecipe,
   DiscoveryFormat,
@@ -41,6 +44,10 @@ import type {
   Publication,
   PublishingAccount,
   StudioTemplate,
+  YouTubeConnectionStatus,
+  InvitationEmailDelivery,
+  TeamMember,
+  TeamRole,
 } from "../shared/studio-contract";
 import type {
   EditPlan,
@@ -328,6 +335,38 @@ export async function createBrandRecipe(
   ).brand;
 }
 
+export async function deleteBrandRecipe(accessToken: string, brandId: string): Promise<void> {
+  await authorizedJson<{ ok: true }>(
+    `/api/studio/brands/${encodeURIComponent(brandId)}`,
+    accessToken,
+    { method: "DELETE" },
+  );
+}
+
+export async function listProjectFormats(
+  accessToken: string,
+  projectId: string,
+): Promise<FormatPlan[]> {
+  return (
+    await authorizedJson<{ ok: true; formats: FormatPlan[] }>(
+      `/api/studio/projects/${projectId}/formats`,
+      accessToken,
+    )
+  ).formats;
+}
+
+export async function listProjectLanguages(
+  accessToken: string,
+  projectId: string,
+): Promise<LanguageVariant[]> {
+  return (
+    await authorizedJson<{ ok: true; languages: LanguageVariant[] }>(
+      `/api/studio/projects/${projectId}/languages`,
+      accessToken,
+    )
+  ).languages;
+}
+
 export async function planProjectFormat(
   accessToken: string,
   projectId: string,
@@ -354,6 +393,86 @@ export async function createLanguageVariant(
       { method: "POST", body: { language } },
     )
   ).variant;
+}
+
+export async function listTeam(accessToken: string): Promise<TeamMember[]> {
+  return (await authorizedJson<{ ok: true; members: TeamMember[] }>("/api/studio/team", accessToken)).members;
+}
+
+export async function inviteTeamMember(
+  accessToken: string,
+  input: { email: string; role: TeamRole },
+): Promise<TeamMember & { inviteToken: string; emailDelivery: InvitationEmailDelivery }> {
+  const response = await authorizedJson<{
+    ok: true;
+    member: TeamMember & { inviteToken: string };
+    emailDelivery: InvitationEmailDelivery;
+  }>("/api/studio/team/invitations", accessToken, { method: "POST", body: input });
+  return { ...response.member, emailDelivery: response.emailDelivery };
+}
+
+export async function acceptTeamInvitation(
+  accessToken: string,
+  token: string,
+): Promise<{ workspaceOwnerId: string; member: TeamMember }> {
+  return authorizedJson<{ ok: true; workspaceOwnerId: string; member: TeamMember }>(
+    "/api/studio/team/accept",
+    accessToken,
+    { method: "POST", body: { token } },
+  );
+}
+
+export async function revokeTeamMember(accessToken: string, memberId: string): Promise<void> {
+  await authorizedJson<{ ok: true }>(
+    `/api/studio/team/members/${encodeURIComponent(memberId)}`,
+    accessToken,
+    { method: "DELETE" },
+  );
+}
+
+export async function listPublications(accessToken: string): Promise<Publication[]> {
+  return (
+    await authorizedJson<{ ok: true; publications: Publication[] }>(
+      "/api/studio/publications",
+      accessToken,
+    )
+  ).publications;
+}
+
+export async function getPublicationAnalytics(
+  accessToken: string,
+  publicationId: string,
+): Promise<AnalyticsObservation[]> {
+  return (
+    await authorizedJson<{ ok: true; analytics: AnalyticsObservation[] }>(
+      `/api/studio/publications/${encodeURIComponent(publicationId)}/analytics`,
+      accessToken,
+    )
+  ).analytics;
+}
+
+export async function listApiKeys(accessToken: string): Promise<ApiKeyView[]> {
+  return (await authorizedJson<{ ok: true; keys: ApiKeyView[] }>("/api/studio/api-keys", accessToken)).keys;
+}
+
+export async function createApiKey(
+  accessToken: string,
+  input: { label: string; webhookUrl?: string },
+): Promise<ApiKeyCreated> {
+  return (
+    await authorizedJson<{ ok: true; key: ApiKeyCreated }>("/api/studio/api-keys", accessToken, {
+      method: "POST",
+      body: input,
+    })
+  ).key;
+}
+
+export async function revokeApiKey(accessToken: string, keyId: string): Promise<void> {
+  await authorizedJson<{ ok: true }>(
+    `/api/studio/api-keys/${encodeURIComponent(keyId)}`,
+    accessToken,
+    { method: "DELETE" },
+  );
 }
 
 export async function getLongFormPlan(
@@ -460,6 +579,26 @@ export async function connectFakePublishingAccount(
       { method: "POST", body: { displayName } },
     )
   ).account;
+}
+
+export async function getYouTubeConnectionStatus(accessToken: string): Promise<YouTubeConnectionStatus> {
+  return authorizedJson<YouTubeConnectionStatus & { ok: true }>("/api/youtube/oauth/status", accessToken);
+}
+
+export async function startYouTubeConnection(
+  accessToken: string,
+): Promise<{ authorizationUrl: string; expiresAt: string }> {
+  return authorizedJson<{ ok: true; authorizationUrl: string; expiresAt: string }>(
+    "/api/youtube/oauth/start",
+    accessToken,
+    { method: "POST" },
+  );
+}
+
+export async function disconnectYouTubeConnection(accessToken: string): Promise<{ revoked: boolean }> {
+  return authorizedJson<{ ok: true; revoked: boolean }>("/api/youtube/oauth/disconnect", accessToken, {
+    method: "POST",
+  });
 }
 
 export async function draftPublication(
