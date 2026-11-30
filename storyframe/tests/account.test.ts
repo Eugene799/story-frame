@@ -341,6 +341,61 @@ describe("account deletion", () => {
     }
   });
 
+  it("removes a member-side workspace link found beyond the first cleanup page", async () => {
+    const app = await startTestServer();
+    try {
+      const ownerProject = await createProject(app.url, "Owner project", USER_A.token);
+      const targetId = "ffffffff-ffff-4fff-8fff-ffffffffffff";
+      app.supabase.studioRecords.push({
+        id: targetId,
+        owner_id: USER_A.id,
+        kind: "team_member",
+        record_key: `member-${USER_B.id}`,
+        data: { userId: USER_B.id, email: USER_B.email, status: "active", role: "editor" },
+        version: 1,
+        created_at: "2026-11-01T00:00:00.000Z",
+        updated_at: "2026-11-01T00:00:00.000Z",
+      });
+      // More than one page of stable-ordered rows before the member link.
+      for (let index = 0; index < 205; index += 1) {
+        app.supabase.studioRecords.push({
+          id: `00000000-0000-4000-8000-${String(index).padStart(12, "0")}`,
+          owner_id: USER_A.id,
+          kind: "team_member",
+          record_key: `member-decoy-${index}`,
+          data: {
+            userId: USER_A.id,
+            email: `decoy-${index}@example.test`,
+            status: "active",
+            role: "editor",
+          },
+          version: 1,
+          created_at: "2026-11-01T00:00:00.000Z",
+          updated_at: "2026-11-01T00:00:00.000Z",
+        });
+      }
+
+      const deleted = await apiRequest(
+        app.url,
+        "/api/account/delete",
+        {
+          method: "POST",
+          body: JSON.stringify({ confirmation: ACCOUNT_DELETE_CONFIRMATION }),
+        },
+        USER_B.token,
+      );
+      expect(await deleted.json()).toEqual({ ok: true, deleted: true });
+      expect(app.supabase.studioRecords.some((row) => row.id === targetId)).toBe(false);
+      expect(
+        app.supabase.studioRecords.filter((row) => row.kind === "team_member"),
+      ).toHaveLength(205);
+      expect(app.supabase.projects.some((row) => row.id === ownerProject.id)).toBe(true);
+      expect((await apiRequest(app.url, "/api/projects", {}, USER_A.token)).status).toBe(200);
+    } finally {
+      await app.close();
+    }
+  });
+
   it("keeps the account when a private object cannot be deleted", async () => {
     const lockedKey = `media/${USER_A.id}/locked`;
     const app = await startTestServer({ r2: { failDeleteKeys: [lockedKey] } });
