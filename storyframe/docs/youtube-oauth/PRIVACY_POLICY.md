@@ -220,7 +220,6 @@ advertising. If that changes, we will update this policy and provide any require
 | Stripe | Checkout, subscriptions, and payment events | Billing contact, subscription, invoice, and payment status |
 | Resend | Transactional invitation email | Recipient email and invitation link |
 | Google and YouTube | OAuth, publishing, status, and analytics | Channel identity, video metadata, tokens, and analytics |
-| DeepL | Text translation | Project text and glossary |
 
 ElevenLabs is not used in the current launch scope. If we enable localized narration with
 ElevenLabs, we will update this table before it goes live.

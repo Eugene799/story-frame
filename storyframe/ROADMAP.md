@@ -36,7 +36,7 @@ evidence of a live provider, hosted migration, or production capacity check.
 | 16D | Fake-backed | Vertical/square/horizontal center-crop plans and text limits. | — |
 | 17 | **Open gate** | Local launch-audit checks: secret-free health, auth/origin refusal, API-key digest storage, public-route auth. | Hosted security review, real journeys, secret rotation, provider terms, backup policy, and operational runbooks. |
 | 18 | Implemented | Fake and real long-form plans, owner-scoped Pro/Studio gate, durable assembly lease, chapter review, narration/render. | Live long-form render verification against hosted providers. |
-| 19 | Fake-backed | Translation variants preserve the original, glossary, timing warnings. DeepL adapter is wired with a deterministic fake fallback and local tests. | Set `DEEPL_API_KEY`, verify a live translation, and confirm glossary behavior. ElevenLabs is required only when Portuguese localized narration ships. Localized narration also needs non-English Aura-2 models; `server/narration.ts` is currently English-only. |
+| 19 | Fake-backed | Translation variants preserve the original, glossary, timing warnings with the deterministic fake translator only; no live translation adapter ships. | Live translation is outside the launch scope; keep variants demo-labeled. Localized narration also needs non-English Aura-2 models; `server/narration.ts` is currently English-only. |
 | 20 | Fake-backed | Account connection, exact draft preview, confirmation, stale refusal, demo analytics with definitions/windows. **Publishing** tab lists drafts, loads demo analytics, and has real YouTube connect/status/disconnect controls. OAuth callback, signed state, PKCE, encrypted token storage, refresh, and revoke are implemented and tested against local doubles; `npm run verify:youtube-gate` checks the gate. | Live OAuth client/channel verification, real publishing/analytics adapters, and the Cloud quota/audit gate. Manual/export is the default unless every gate input is green and Data Access is approved. |
 | 21 | Fake-backed | Hashed API keys, scoped public project/job routes, quotas, sanitized templates, and durable signed webhook delivery with HTTPS/SSRF destination checks pinned to the validated address, idempotency, exponential retries, keyset-paginated lease-backed sweeps, and persisted failure records. **Developer** Studio tab added. | Live endpoint acceptance, key rotation policy, and external-client acceptance tests. The public job result itself remains explicitly fake. |
 | 22 | **Open gate** | Local concurrent-read smoke and backup restore into a fresh fake instance. | Measured hosted load, multi-instance behavior, isolated disaster-recovery restore, and documented RPO/RTO. |
@@ -69,7 +69,6 @@ read them yet.
 | Stripe | Billing, checkout, and subscription entitlements | `STRIPE_SECRET_KEY`, `STRIPE_WEBHOOK_SECRET`, `BILLING_PROVIDER=stripe`, `APP_ORIGIN` |
 | Resend | Invitation email delivery | `RESEND_API_KEY` (present), `RESEND_FROM_EMAIL` (needs a verified sender) |
 | YouTube | Discovery evidence, publishing, and analytics | `YOUTUBE_DATA_API_KEY` present (read-only); `YOUTUBE_DATA_CLIENT_ID` present, but no client secret or channel authorization — **new** OAuth client secret |
-| DeepL | Translation for `es/fr/de/ja` | `DEEPL_API_KEY` (adapter ready; key not verified) |
 
 ### Required order
 
@@ -109,14 +108,12 @@ read them yet.
   submit it early with the **OAuth verification submission checklist** below. See **Google
   Cloud approval and quota gate** below. Depends on the Google project and a working Phase 9
   render.
-- [ ] **5. DeepL — Phase 19 translation** — `DEEPL_API_KEY` (Free or Pro endpoint); the
-  adapter and fake fallback are implemented. Required for text variants in `es`, `fr`, `de`,
-  and `ja`. Verify a live translation and glossary behavior for the selected pairs.
-  Localized narration is a separate code change: `server/narration.ts`
-  currently exposes only English Aura-2 models. If it is in launch scope, add `es/fr/de/ja`
-  models and tests using `DEEPGRAM_API_KEY`; no ElevenLabs account is needed under this
-  scope. The fake language picker still lists `pt`, which is outside the four-language launch
-  scope; hide it or keep it explicitly demo-only until Portuguese narration is approved.
+- [ ] **5. Translation scope — Phase 19** — no vendor account. The DeepL adapter was removed
+  and language variants use only the deterministic fake translator. Live translation is out
+  of the launch scope: keep fake variants clearly demo-labeled and do not present them as
+  production copy. Localized narration remains a separate code change; `server/narration.ts`
+  currently exposes only English Aura-2 models and no ElevenLabs account is needed under
+  this scope.
 - [ ] **6. Webhook delivery — Phase 21** — no vendor account. The outbound HTTPS POST,
   per-key HMAC signature, idempotency key, exponential retries, HTTPS/SSRF destination
   checks pinned to the validated address, keyset-paginated lease-backed sweep, and

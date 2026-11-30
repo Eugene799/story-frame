@@ -1031,7 +1031,7 @@ export function StudioPanel({ getAccessToken, onBusyChange, onProjectCreated }: 
                   Create language variant
                 </button>
                 <p className="hint">
-                  Uses DeepL when the server is configured with a DeepL key; otherwise it uses the fake translator.
+                  Uses the deterministic fake translator for a demo variant, not production-quality copy.
                 </p>
               </div>
               {languageVariant && (

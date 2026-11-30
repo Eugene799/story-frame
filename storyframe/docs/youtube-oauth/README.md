@@ -106,7 +106,6 @@ pages; a client secret never belongs in it.
 | Stripe | Checkout, subscriptions, webhooks | Billing contact, subscription, invoice, payment status | Adapter exists; migrations 35–38 are local/unapplied and no checkout has been verified. |
 | Resend | Transactional invitation email | Recipient email, invitation link | Adapter exists and is tested against a local double; `RESEND_FROM_EMAIL` is missing, so no live send has been verified. |
 | Google / YouTube | OAuth, uploads, status, analytics | Channel identity, video metadata, OAuth tokens, analytics | OAuth callback, token storage, refresh, revoke, and a Publishing-tab connection UI exist and are tested against doubles; publishing/analytics adapters, a client secret, and channel authorization are still missing. A read-only Data API key exists for public reads. |
-| DeepL | Text translation | Project text and glossary | Adapter exists with a fake fallback; no key or live translation has been verified. |
 | ElevenLabs | Localized narration | Narration text and audio | Deferred; SDK and server-only client module installed. Read-only voices/subscription check passed 2026-11-29; no narration wiring or synthesis. |
 | Gemini | None | None | Credential present but blocked; no code path. Do not list it unless a feature ships. |
 | SerpApi | Trend data | Search queries | Deferred; no code path. |
@@ -120,7 +119,6 @@ pages; a client secret never belongs in it.
 | Disconnecting or revoking deletes the token within the stated window | Implemented: revoke at Google, then delete; a failed revoke leaves a pending marker. Tested against doubles, not live. | Complete a live revocation and deletion check before publishing. |
 | Stored YouTube evidence expires within 30 days | Fake evidence expires in 6 hours; no real adapter or expiry sweep exists. | Implement the real adapter and expiry enforcement. |
 | Analytics come from the YouTube Analytics API | The fake provider returns zeroed demo observations; no Analytics adapter exists. | Implement the real Analytics adapter and complete a live query. |
-| DeepL provides translations | DeepL is used when `DEEPL_API_KEY` is set; without it the response is clearly fake. Tested against a local double, not a live translation. | Verify a live translation and glossary behavior before publishing. |
 | Stripe subscriptions are live | Adapter exists, but migrations 35–38 are unapplied and checkout is unverified. | Apply migrations and complete Stripe test-mode acceptance first. |
 | Account deletion by request is available | No route exists; only database cascades. | Add a documented deletion process and an operator runbook. |
 | We do not sell data or use it for advertising | Design intent; no ad code was found. | Confirm no ads, data brokers, or sale arrangements exist. |
@@ -150,7 +148,7 @@ consent state remain unverified.
 | Pexels, Pixabay, JSON2Video, Everypixel | Variable names present. | Presence only; calls were skipped to avoid quota or paid usage. |
 | Supabase | `SUPABASE_URL` and the service-role key are present; `/auth/v1/health` and `/rest/v1/` returned HTTP 200 with the service key. The publishable/browser key was not visible under the checked server names. | Server-side connection works; confirm the `VITE_*` browser auth values before a live run. |
 | R2 | `R2_*` names are unset, but the `CLOUDFLARE_*` aliases and bucket name are present. | The server accepts the aliases; a live presign/read was not run. |
-| DeepL, YouTube OAuth, Google OAuth | No live client secret, channel authorization, or publishing adapter. The OAuth callback/token lifecycle exists and is tested against doubles; a read-only `YOUTUBE_DATA_API_KEY` is present. | Still blocked on live OAuth credentials, verification, and publishing/analytics adapters. The Resend and ElevenLabs keys are present but have no adapter. |
+| YouTube OAuth, Google OAuth | No live client secret, channel authorization, or publishing adapter. The OAuth callback/token lifecycle exists and is tested against doubles; a read-only `YOUTUBE_DATA_API_KEY` is present. | Still blocked on live OAuth credentials, verification, and publishing/analytics adapters. The Resend adapter exists but no live sender has been verified; ElevenLabs is deferred. |
 
 ## Mapping to the OAuth checklist
 
@@ -178,7 +176,8 @@ consent state remain unverified.
 - The OAuth callback and encrypted token store exist, but a live Google exchange and channel
   authorization are still blocked.
 - No account-deletion path exists.
-- Publishing, analytics, and discovery remain fake-backed. Translation and invitation email
-  now have opt-in DeepL/Resend adapters, but no live key/sender has verified them here.
+- Publishing, analytics, and discovery remain fake-backed. Translation uses only the
+  deterministic fake translator; invitation email has an opt-in Resend adapter, but no live
+  sender has verified it here.
   Outbound webhook delivery is implemented and tested locally with HTTPS/SSRF destination
   checks pinned to the validated address; no external endpoint has accepted a delivery yet.

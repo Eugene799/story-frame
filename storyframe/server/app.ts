@@ -82,7 +82,6 @@ import {
   type YouTubeOAuthSettings,
 } from "./youtube-oauth";
 import { createFakeStudioProviders } from "./fake-studio";
-import { withDeepLStudioTranslation } from "./deepl";
 import { sendInvitationEmail } from "./resend";
 import {
   createHttpWebhookTransport,
@@ -1566,9 +1565,7 @@ export function createStoryframeServer(options: ServerOptions = {}): Server {
           store: studioStore,
           projects: projectAccess,
           ownerProjects: projectStore,
-          providers: config.deepl
-            ? withDeepLStudioTranslation(createFakeStudioProviders(), config.deepl, fetchImpl)
-            : createFakeStudioProviders(),
+          providers: createFakeStudioProviders(),
           longFormProduction: longFormProductionWithAllowance,
           assertLongFormAllowed: async (ownerId) => {
             await billing?.assertLongFormAllowed(ownerId);

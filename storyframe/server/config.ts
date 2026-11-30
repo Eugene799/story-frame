@@ -12,7 +12,6 @@ import {
   type ResolvedPlanningRoute,
 } from "./planning";
 import type { R2Config } from "./r2";
-import { loadDeepLSettings, type DeepLSettings } from "./deepl";
 import { loadResendSettings, type ResendSettings } from "./resend";
 
 /** Keep the source readable after the provider call can no longer run. */
@@ -75,8 +74,6 @@ export interface AppConfig {
   planning: { routes: ResolvedPlanningRoute[] };
   /** Phase 18 real production, or the deterministic fake used by tests. */
   longForm: { provider: "fake" | "real" };
-  /** Phase 19 translation; null keeps the deterministic fake provider. */
-  deepl: DeepLSettings | null;
   /** Phase 16B invitation email; null leaves token-only invitations. */
   resend: ResendSettings | null;
   /** Phase 9 render bounds, single-copy download limits, and the credit guard. */
@@ -268,7 +265,6 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     },
     planning: { routes: planningRoutes(env) },
     longForm: { provider: longFormProvider(env) },
-    deepl: loadDeepLSettings(env),
     resend: loadResendSettings(env),
     video: {
       resolution: resolveVideoResolution(env.VIDEO_RESOLUTION),

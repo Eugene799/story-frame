@@ -21,8 +21,8 @@ export interface IdeaDraft {
 }
 
 export interface StudioProviders {
-  readonly name: "fake" | "deepl";
-  readonly translator: "fake" | "deepl";
+  readonly name: "fake";
+  readonly translator: "fake";
   evidence(preferences: DiscoveryPreferences, now: number): Promise<DiscoveryEvidence[]>;
   ideas(input: {
     preferences: DiscoveryPreferences;
@@ -39,7 +39,7 @@ export interface StudioProviders {
     text: string;
     glossary: string[];
     timingSeconds: number;
-    translator: "fake" | "deepl";
+    translator: "fake";
   }>;
   publish(input: {
     accountRef: string;

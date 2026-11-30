@@ -197,7 +197,7 @@ export interface LanguageVariant {
   id: string;
   projectId: string;
   language: string;
-  translator: "fake" | "deepl";
+  translator: "fake";
   voice: string;
   originalPreserved: true;
   scenes: { sceneId: string; text: string; timingSeconds: number }[];

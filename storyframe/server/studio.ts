@@ -1407,10 +1407,9 @@ export function createStudioService(input: {
     const project = await input.projects.get(access.ownerId, projectId);
     const scenes: LanguageVariant["scenes"] = [];
     const translator = input.providers.translator;
-    const warnings =
-      translator === "fake"
-        ? ["Fake translation is prefixed with a language label; it is not production-quality copy."]
-        : [];
+    const warnings = [
+      "Fake translation is prefixed with a language label; it is not production-quality copy.",
+    ];
     for (const scene of project.document.scenes) {
       let translated: Awaited<ReturnType<typeof input.providers.translate>>;
       try {
@@ -1814,11 +1813,9 @@ export function createStudioService(input: {
         id: row.id,
         projectId,
         language: String(row.data.language),
-        translator: oneOf(
-          row.data.translator ?? "fake",
-          "language.translator",
-          ["fake", "deepl"] as const,
-        ),
+        // Only the deterministic fake translator ships. Older rows that still
+        // carry a retired provider label are read as fake so they stay usable.
+        translator: "fake" as const,
         voice: String(row.data.voice),
         originalPreserved: true as const,
         scenes: Array.isArray(row.data.scenes) ? (row.data.scenes as LanguageVariant["scenes"]) : [],

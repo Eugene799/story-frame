@@ -37,9 +37,9 @@ in `ai_usage`, narration in `narration_usage`, and the render in `video_usage`. 
 the reviewed chapters. `LONG_FORM_PROVIDER=fake` keeps the deterministic offline path for tests, and the plan is covered by
 backup/import and project-delete cleanup. Phases 16, 19–21, and D1–D5 add the mostly
 fake-backed studio expansion: teams and review, backups, brands, formats, languages,
-publishing and demo analytics, API keys and templates, and discovery. DeepL translation,
-Resend invitation email, and durable outbound webhooks are opt-in real adapters; the
-remaining provider paths stay explicitly fake. The dashboard **Studio** panel and the
+publishing and demo analytics, API keys and templates, and discovery. Resend invitation
+email and durable outbound webhooks are opt-in real adapters; the remaining provider paths
+stay explicitly fake. The dashboard **Studio** panel and the
 project **Review** tab now expose those workflows. See [ROADMAP.md](ROADMAP.md) for the
 phase-by-phase status, the local 17/22/D6 gates, and the real-provider work that still
 requires hosted verification.
@@ -289,7 +289,6 @@ in the dashboard and never committed.
 | Lip sync | `EVERYPIXEL_CLIENT_ID`, `EVERYPIXEL_SECRET_ID` |
 | Stock search | `PEXELS_API_KEY`, `PIXABAY_API_KEY` |
 | Image generation | `CLOUDFLARE_ACCOUNT_ID`, `CLOUDFLARE_AI_API_TOKEN`, `LEONARDO_API_KEY` |
-| Translation | `DEEPL_API_KEY` (optional; fake fallback without it) |
 | Invitation email | `RESEND_API_KEY`, `RESEND_FROM_EMAIL` (both required to enable delivery) |
 | Webhook delivery | `WEBHOOK_SWEEP_INTERVAL_MS`, `WEBHOOK_TIMEOUT_MS`, `WEBHOOK_MAX_ATTEMPTS`, `WEBHOOK_RETRY_BASE_MS`, `WEBHOOK_RETRY_MAX_MS` (all have defaults); destinations must be public HTTPS URLs |
 
@@ -720,7 +719,6 @@ needs the Supabase dashboard; the service-role key cannot edit URL configuration
 | `MEDIA_DELETED_RETENTION_MS`, `MEDIA_UNREFERENCED_RETENTION_MS` | Retention windows for deleted rows and unreferenced ready assets. |
 | `MEDIA_SWEEP_INTERVAL_MS` | Background sweep cadence and the minimum gap between opportunistic request-triggered passes (default 60000). `0` turns the background timer off. |
 | `PEXELS_API_KEY`, `PIXABAY_API_KEY` | Stock provider keys. Read only in the Node process; a Pixabay key is sent as a query parameter and is redacted from logs and errors. |
-| `DEEPL_API_KEY`, `DEEPL_API_URL`, `DEEPL_TIMEOUT_MS` | Phase 19 translation. Without a key, language variants use the deterministic fake translator. The URL defaults from the `:fx` suffix and is restricted to the two DeepL API hosts. |
 | `RESEND_API_KEY`, `RESEND_FROM_EMAIL` | Phase 16B invitation email. Both are required; otherwise the invitation route returns a token with `not_configured` and the Team tab shows it for manual delivery. |
 | `WEBHOOK_SWEEP_INTERVAL_MS`, `WEBHOOK_TIMEOUT_MS`, `WEBHOOK_MAX_ATTEMPTS`, `WEBHOOK_RETRY_BASE_MS`, `WEBHOOK_RETRY_MAX_MS` | Phase 21 durable delivery. The sweep interval is 30 seconds by default (0 disables the timer); attempts default to 5 with exponential backoff from 30 seconds up to one hour. |
 | `STOCK_PROVIDER_TIMEOUT_MS`, `STOCK_PAGE_SIZE`, `STOCK_MAX_PAGE`, `STOCK_QUERY_MAX_CHARS` | Provider timeout and search bounds (defaults 8000 ms, 20 results per provider, page 50, 80 characters). |
@@ -1354,9 +1352,9 @@ pending.
 ### Fake Studio expansion (Phases 16, 18–21, D1–D5)
 
 `studio_records` is one owner-scoped, server-only record table for the remaining
-slices. Most external adapters are still local deterministic fakes; DeepL translation,
-Resend invitation email, and durable outbound webhooks are opt-in real adapters with
-explicit readiness or fallback behavior. The dashboard
+slices. Most external adapters are still local deterministic fakes; Resend invitation
+email and durable outbound webhooks are opt-in real adapters with explicit readiness or
+fallback behavior. The dashboard
 **Studio** panel exposes **Discover ideas, Brands, Project tools, Team & review,
 Publishing, Developer, and Templates**; the project editor adds a **Review** tab
 for comments and exact-fingerprint approval.
@@ -1416,11 +1414,11 @@ for comments and exact-fingerprint approval.
   under the new project (clearing any source-project assembly manifest), while deleting a project removes its plan via
   both the app store path and a database trigger. The Project Editor's **Long-form** tab exposes the whole fake flow and
   states that no video is produced.
-- **19 languages:** DeepL translates when `DEEPL_API_KEY` is configured; without it the
-  deterministic fake variants preserve the original, carry a glossary, report word-based
-  timing, and warn when translated timing is longer than the original scene. The stored
-  variant records which translator ran. The launch picker exposes only `es`, `fr`, `de`, and
-  `ja`; Portuguese remains deferred. No voice provider is called by language variants.
+- **19 languages:** Language variants currently come from the deterministic fake translator:
+  they preserve the original, carry a glossary, report word-based timing, and warn when
+  translated timing is longer than the original scene. Stored variants are labeled `fake` and
+  are demo copy, not production-quality translation. The picker exposes only `es`, `fr`, `de`,
+  and `ja`; Portuguese remains deferred. No voice provider is called by language variants.
 - **20 publishing/analytics:** fake account connection, an exact draft preview,
   explicit `confirmed: true` plus the current project fingerprint before posting,
   stale-draft refusal, and demo analytics with definitions and windows. The
