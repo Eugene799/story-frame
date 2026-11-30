@@ -36,6 +36,14 @@ export interface BillingSubscriptionCancelResult {
   currentPeriodEnd: string | null;
 }
 
+export interface BillingCheckoutCloseResult {
+  /**
+   * Set when the checkout completed before it could be expired. The caller must
+   * cancel this subscription before the account is deleted.
+   */
+  subscriptionId: string | null;
+}
+
 export interface BillingWebhookEvent {
   id: string;
   type: string;
@@ -59,5 +67,11 @@ export interface BillingProvider {
     providerSubscriptionId: string,
     options?: { immediate?: boolean },
   ): Promise<BillingSubscriptionCancelResult>;
+  /**
+   * Closes a hosted checkout so it cannot complete after the account is gone.
+   * An open session is expired; a session that already completed reports the
+   * subscription it created so deletion can cancel that too.
+   */
+  closeCheckout(providerSessionId: string): Promise<BillingCheckoutCloseResult>;
   verifyWebhook(rawBody: string, signature: string | null): BillingWebhookEvent;
 }

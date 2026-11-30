@@ -2,6 +2,7 @@ import { createHmac } from "node:crypto";
 import { afterEach, describe, expect, it } from "vitest";
 import type { BillingCheckoutResponse, BillingStateResponse } from "../shared/billing-contract";
 import { createStripeBillingProvider } from "../server/stripe-billing";
+import { ACCOUNT_DELETE_CONFIRMATION } from "../shared/account-contract";
 import { USER_A } from "./fake-supabase";
 import { apiRequest, startTestServer, type TestApp } from "./server-helpers";
 
@@ -26,6 +27,7 @@ interface StripeCall {
 function stubStripe(
   status = 200,
   subscriptionStatus = status,
+  sessionStatus: "open" | "complete" | "expired" = "open",
 ): { calls: StripeCall[]; fetchImpl: typeof fetch } {
   const calls: StripeCall[] = [];
   const fetchImpl = (async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -68,6 +70,20 @@ function stubStripe(
         { status: 200, headers: { "Content-Type": "application/json" } },
       );
     }
+    if (url === `${STRIPE_SESSION}/expire`) {
+      const headers = new Headers(init?.headers);
+      calls.push({
+        url,
+        method: init?.method ?? "GET",
+        authorization: headers.get("authorization"),
+        idempotencyKey: headers.get("idempotency-key"),
+        body: String(init?.body ?? ""),
+      });
+      return new Response(
+        JSON.stringify({ id: "cs_test_123", object: "checkout.session", status: "expired" }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }
     if (url === STRIPE_CHECKOUT || url === STRIPE_SESSION) {
       const headers = new Headers(init?.headers);
       calls.push({
@@ -89,6 +105,8 @@ function stubStripe(
           object: "checkout.session",
           url: STRIPE_URL,
           expires_at: Math.floor(Date.now() / 1000) + 1800,
+          status: url === STRIPE_SESSION ? sessionStatus : "open",
+          subscription: url === STRIPE_SESSION && sessionStatus === "complete" ? "sub_late" : undefined,
         }),
         { status: 200, headers: { "Content-Type": "application/json" } },
       );
@@ -119,6 +137,7 @@ function checkoutEvent(
         subscription: "sub_test_123",
         customer: "cus_test_123",
         payment_status: paymentStatus,
+        metadata: { owner_id: USER_A.id },
       },
     },
   });
@@ -143,6 +162,7 @@ function subscriptionUpdatedEvent(
         object: "subscription",
         status: input.status ?? "active",
         cancel_at_period_end: input.cancelAtPeriodEnd ?? true,
+        metadata: { owner_id: USER_A.id },
         items: {
           object: "list",
           data: [
@@ -164,7 +184,7 @@ function subscriptionDeletedEvent(eventId = "evt_stripe_subscription_deleted_1")
     id: eventId,
     type: "customer.subscription.deleted",
     created: Math.floor(Date.now() / 1000),
-    data: { object: { id: "sub_test_123", object: "subscription" } },
+    data: { object: { id: "sub_test_123", object: "subscription", metadata: { owner_id: USER_A.id } } },
   });
 }
 
@@ -176,8 +196,11 @@ async function postWebhook(app: TestApp, raw: string, signature: string): Promis
   });
 }
 
-async function startStripeApp(subscriptionStatus = 200): Promise<{ app: TestApp; calls: StripeCall[] }> {
-  const { calls, fetchImpl } = stubStripe(200, subscriptionStatus);
+async function startStripeApp(
+  subscriptionStatus = 200,
+  sessionStatus: "open" | "complete" | "expired" = "open",
+): Promise<{ app: TestApp; calls: StripeCall[] }> {
+  const { calls, fetchImpl } = stubStripe(200, subscriptionStatus, sessionStatus);
   const app = await startTestServer({
     fetchImpl,
     env: {
@@ -365,14 +388,24 @@ describe("Stripe billing provider", () => {
       id: "evt_stripe_invoice_1",
       type: "invoice.payment_failed",
       created: Math.floor(Date.now() / 1000),
-      data: { object: { id: "in_test_123", subscription: "sub_test_123" } },
+      data: {
+        object: {
+          id: "in_test_123",
+          subscription: "sub_test_123",
+          parent: { subscription_details: { metadata: { owner_id: USER_A.id } } },
+        },
+      },
     });
     const failed = provider.verifyWebhook(failedRaw, stripeSignature(failedRaw));
     expect(failed).toMatchObject({
       id: "evt_stripe_invoice_1",
       type: "invoice.payment_failed",
-      data: { providerSubscriptionId: "sub_test_123" },
+      data: { providerSubscriptionId: "sub_test_123", ownerId: USER_A.id },
     });
+
+    const checkoutRaw = checkoutEvent();
+    const checkout = provider.verifyWebhook(checkoutRaw, stripeSignature(checkoutRaw));
+    expect(checkout.data.ownerId).toBe(USER_A.id);
 
     // 2025-03-31.basil moved the subscription under the invoice's parent.
     const movedRaw = JSON.stringify({
@@ -717,6 +750,79 @@ describe("Stripe billing provider", () => {
       status: "active",
       cancel_at_period_end: false,
     });
+  });
+
+  it("expires an open checkout before deleting the account", async () => {
+    const started = await startStripeApp();
+    app = started.app;
+    const checkoutResponse = await apiRequest(
+      app.url,
+      "/api/billing/checkout",
+      {
+        method: "POST",
+        headers: { "Idempotency-Key": "stripe-delete-open-checkout-1" },
+        body: JSON.stringify({ planId: "creator", term: "month", seats: 1 }),
+      },
+      USER_A.token,
+    );
+    expect(checkoutResponse.status).toBe(201);
+
+    const deleted = await apiRequest(
+      app.url,
+      "/api/account/delete",
+      {
+        method: "POST",
+        body: JSON.stringify({ confirmation: ACCOUNT_DELETE_CONFIRMATION }),
+      },
+      USER_A.token,
+    );
+    expect(await deleted.json()).toEqual({ ok: true, deleted: true });
+    expect(
+      started.calls.some(
+        (call) => call.url === `${STRIPE_SESSION}/expire` && call.method === "POST",
+      ),
+    ).toBe(true);
+    expect(app.supabase.billingCheckouts).toHaveLength(0);
+    expect((await apiRequest(app.url, "/api/projects", {}, USER_A.token)).status).toBe(401);
+  });
+
+  it("cancels a subscription discovered by a checkout that completed during deletion", async () => {
+    const started = await startStripeApp(200, "complete");
+    app = started.app;
+    expect(
+      (
+        await apiRequest(
+          app.url,
+          "/api/billing/checkout",
+          {
+            method: "POST",
+            headers: { "Idempotency-Key": "stripe-delete-completed-checkout-1" },
+            body: JSON.stringify({ planId: "creator", term: "month", seats: 1 }),
+          },
+          USER_A.token,
+        )
+      ).status,
+    ).toBe(201);
+
+    const deleted = await apiRequest(
+      app.url,
+      "/api/account/delete",
+      {
+        method: "POST",
+        body: JSON.stringify({ confirmation: ACCOUNT_DELETE_CONFIRMATION }),
+      },
+      USER_A.token,
+    );
+    expect(await deleted.json()).toEqual({ ok: true, deleted: true });
+    expect(
+      started.calls.some(
+        (call) =>
+          call.url === `${STRIPE_SUBSCRIPTIONS}sub_late` &&
+          call.method === "POST" &&
+          call.body.includes("cancel_at_period_end=true"),
+      ),
+    ).toBe(true);
+    expect(started.calls.some((call) => call.url === `${STRIPE_SESSION}/expire`)).toBe(false);
   });
 
   it("fails closed when Stripe refuses checkout creation", async () => {

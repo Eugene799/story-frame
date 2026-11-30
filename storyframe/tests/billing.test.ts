@@ -13,6 +13,7 @@ import {
 } from "../server/billing";
 import { DEFAULT_BILLING_PLANS } from "../server/billing-plans";
 import { createFakeBillingProvider } from "../server/fake-billing";
+import { ACCOUNT_DELETE_CONFIRMATION } from "../shared/account-contract";
 
 const SECRET = "TEST_ONLY_FAKE_BILLING_WEBHOOK_SECRET";
 
@@ -366,6 +367,70 @@ describe("billing plans and fake checkout", () => {
       status: "canceled",
     });
   });
+
+  it("acknowledges late events only when their account was actually deleted", async () => {
+    // Out-of-order events for a live account keep the 404 so the provider retries.
+    const liveEvents = [
+      event("customer.subscription.updated", {
+        providerSubscriptionId: "fake_sub_live",
+        ownerId: USER_B.id,
+        subscriptionStatus: "active",
+      }),
+      event("checkout.session.completed", {
+        providerSessionId: "fake_cs_live",
+        ownerId: USER_B.id,
+      }),
+      event("customer.subscription.deleted", {
+        providerSubscriptionId: "fake_sub_no_owner",
+      }),
+    ];
+    const liveResponses = await Promise.all(liveEvents.map((raw) => postWebhook(app, raw)));
+    expect(liveResponses.map((response) => response.status)).toEqual([404, 404, 404]);
+    expect(await liveResponses[0]!.json()).toMatchObject({
+      error: { code: "BILLING_SUBSCRIPTION_NOT_FOUND" },
+    });
+    expect(await liveResponses[1]!.json()).toMatchObject({
+      error: { code: "BILLING_CHECKOUT_NOT_FOUND" },
+    });
+
+    const deleted = await apiRequest(app.url, "/api/account/delete", {
+      method: "POST",
+      body: JSON.stringify({ confirmation: ACCOUNT_DELETE_CONFIRMATION }),
+    });
+    expect(deleted.status).toBe(200);
+
+    const lateEvents = [
+      event("checkout.session.completed", { providerSessionId: "fake_cs_deleted", ownerId: USER_A.id }),
+      event("invoice.payment_failed", {
+        providerSubscriptionId: "fake_sub_deleted",
+        ownerId: USER_A.id,
+      }),
+      event("customer.subscription.updated", {
+        providerSubscriptionId: "fake_sub_deleted",
+        ownerId: USER_A.id,
+        subscriptionStatus: "active",
+      }),
+      event("customer.subscription.deleted", {
+        providerSubscriptionId: "fake_sub_deleted",
+        ownerId: USER_A.id,
+      }),
+    ];
+
+    for (const raw of lateEvents) {
+      const response = await postWebhook(app, raw);
+      expect(response.status).toBe(200);
+      expect(await response.json()).toMatchObject({
+        ok: true,
+        processed: true,
+        duplicate: false,
+      });
+    }
+
+    // The provider's retry is acknowledged as a replay, not processed twice.
+    const replay = await postWebhook(app, lateEvents[0]!);
+    expect(await replay.json()).toMatchObject({ ok: true, processed: true, duplicate: true });
+    expect(app.supabase.billingSubscriptions).toHaveLength(0);
+  });
 });
 
 describe("billing entitlement guards", () => {
@@ -391,6 +456,7 @@ describe("billing entitlement guards", () => {
       findCheckout: vi.fn(async () => null),
       findCheckoutByKey: vi.fn(async () => null),
       findCheckoutByProviderSession: vi.fn(async () => null),
+      listPendingCheckouts: vi.fn(async () => []),
       createCheckout: vi.fn(async (row) => row),
       completeCheckout: vi.fn(async () => true),
       upsertSubscription: vi.fn(async () => undefined),

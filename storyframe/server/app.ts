@@ -907,6 +907,10 @@ export function createStoryframeServer(options: ServerOptions = {}): Server {
           plans: billingPlans,
           provider: billingProvider.provider,
           webhookSecret: billingProvider.webhookSecret,
+          // A provider event whose local row is gone is only a no-op when the
+          // account itself is gone; otherwise it may be an out-of-order event
+          // that must keep retrying until its row exists.
+          accountExists: async (ownerId) => (accountService ? accountService.userExists(ownerId) : true),
           now,
           logger: log,
         })
@@ -3880,14 +3884,11 @@ export function createStoryframeServer(options: ServerOptions = {}): Server {
     // sides before the auth user disappears.
     await service.cleanupWorkspaceLinks(user.id);
 
-    // Stop a renewal before removing the local subscription row. A period-end
-    // cancellation is enough: it prevents the next charge while leaving any
-    // paid time the user already has intact.
+    // Close hosted checkouts before they can charge a deleted account, then
+    // stop any renewal. A checkout that completed during the close reports its
+    // subscription so this step cancels that too.
     if (billing) {
-      const state = await billing.state(user.id);
-      if (state.subscription && state.subscription.status !== "canceled") {
-        await billing.cancel(user.id);
-      }
+      await billing.prepareAccountDeletion(user.id);
     }
 
     // Read every private object before the auth-user delete cascades its rows.

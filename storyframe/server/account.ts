@@ -121,6 +121,8 @@ export interface AccountService {
   exportData(user: AuthenticatedUser): Promise<Record<string, unknown>>;
   /** Remove memberships and team rows that live in other users' workspaces. */
   cleanupWorkspaceLinks(userId: string): Promise<void>;
+  /** True only while the auth user still exists. */
+  userExists(userId: string): Promise<boolean>;
   deleteAuthUser(userId: string): Promise<void>;
 }
 
@@ -231,6 +233,9 @@ export function createSupabaseAccountService(options: SupabaseAccountOptions): A
           const query = new URLSearchParams({
             select: "id,owner_id,kind,data",
             kind: `eq.${kind}`,
+            // A stable order is required for offset paging; without it two
+            // pages can overlap or skip a row on a large account.
+            order: "id.asc",
             limit: String(PAGE_SIZE),
             offset: String(page * PAGE_SIZE),
           });
@@ -265,6 +270,27 @@ export function createSupabaseAccountService(options: SupabaseAccountOptions): A
           headers: authHeaders,
         });
       }
+    },
+
+    async userExists(userId): Promise<boolean> {
+      let response: Response;
+      try {
+        response = await fetch(`${base}/auth/v1/admin/users/${encodeURIComponent(userId)}`, {
+          headers: authHeaders,
+          signal: AbortSignal.timeout(options.timeoutMs),
+        });
+      } catch {
+        throw new ApiError(503, "ACCOUNT_STORE_UNAVAILABLE", "The account store is unreachable.");
+      }
+      if (response.status === 404) return false;
+      if (!response.ok) {
+        throw new ApiError(
+          503,
+          "ACCOUNT_STORE_UNAVAILABLE",
+          `The account store rejected the request (HTTP ${response.status}).`,
+        );
+      }
+      return true;
     },
 
     async deleteAuthUser(userId): Promise<void> {

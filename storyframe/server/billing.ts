@@ -54,6 +54,8 @@ export interface BillingStore {
   findCheckout(ownerId: string, checkoutId: string): Promise<BillingCheckoutRow | null>;
   findCheckoutByKey(ownerId: string, idempotencyKey: string): Promise<BillingCheckoutRow | null>;
   findCheckoutByProviderSession(providerSessionId: string): Promise<BillingCheckoutRow | null>;
+  /** Pending local checkouts, oldest first, for account-deletion cleanup. */
+  listPendingCheckouts(ownerId: string): Promise<BillingCheckoutRow[]>;
   createCheckout(row: BillingCheckoutRow): Promise<BillingCheckoutRow>;
   completeCheckout(ownerId: string, checkoutId: string, completedAt: string): Promise<boolean>;
   upsertSubscription(row: BillingSubscriptionRow): Promise<void>;
@@ -101,6 +103,8 @@ export interface BillingService {
   handleWebhook(rawBody: string, signature: string | null): Promise<{ processed: boolean; duplicate: boolean }>;
   completeFakeCheckout(ownerId: string, checkoutId: string): Promise<BillingStateResponse>;
   cancel(ownerId: string): Promise<BillingSubscription>;
+  /** Expire open checkouts, then cancel the subscription, before account deletion. */
+  prepareAccountDeletion(ownerId: string): Promise<void>;
   longFormEntitlement(ownerId: string): Promise<LongFormEntitlement>;
   assertLongFormAllowed(ownerId: string): Promise<void>;
   assertRenderAllowance(ownerId: string, requestedCredits: number): Promise<void>;
@@ -325,6 +329,31 @@ export function createSupabaseBillingStore(input: {
         ),
       );
       return found[0] ? checkoutRow(found[0]) : null;
+    },
+
+    async listPendingCheckouts(ownerId) {
+      const found: Record<string, unknown>[] = [];
+      // Stable ordering and paging keep every pending session visible even when
+      // an account accumulated more than one page of abandoned checkouts.
+      for (let page = 0; page < 100; page += 1) {
+        const pageRows = rows(
+          await request(
+            table("billing_checkout_sessions", {
+              select: checkoutColumns,
+              owner_id: `eq.${ownerId}`,
+              status: "eq.pending",
+              order: "created_at.asc,id.asc",
+              limit: "200",
+              offset: String(page * 200),
+            }),
+            { headers: readHeaders },
+            "the pending checkout read",
+          ),
+        );
+        found.push(...pageRows);
+        if (pageRows.length < 200) break;
+      }
+      return found.map(checkoutRow);
     },
 
     async createCheckout(row) {
@@ -567,6 +596,8 @@ export function createBillingService(input: {
   plans: BillingPlan[];
   provider: BillingProvider;
   webhookSecret: string | null;
+  /** Checks the auth account behind an event's verified owner metadata. */
+  accountExists?: (ownerId: string) => Promise<boolean>;
   now?: () => number;
   logger?: { error(message: string): void };
 }): BillingService {
@@ -675,6 +706,24 @@ export function createBillingService(input: {
     };
   }
 
+  /**
+   * A provider event for a checkout or subscription that no longer exists is
+   * normal after account deletion. Acknowledge it so the provider stops
+   * retrying, but only when the verified owner's auth account is gone; an
+   * out-of-order event for a live account must keep returning 404 to retry.
+   */
+  async function acknowledgeIfDeleted(
+    event: BillingWebhookEvent,
+    at: number,
+    message: string,
+  ): Promise<{ processed: boolean; duplicate: boolean } | null> {
+    const ownerId = typeof event.data.ownerId === "string" ? event.data.ownerId : "";
+    if (!ownerId || !input.accountExists || (await input.accountExists(ownerId))) return null;
+    log.error(message);
+    await input.store.markEventProcessed(event.id, new Date(at).toISOString());
+    return { processed: true, duplicate: false };
+  }
+
   async function handleWebhook(
     rawBody: string,
     signature: string | null,
@@ -703,7 +752,17 @@ export function createBillingService(input: {
       const providerSessionId = stringData(event, "providerSessionId");
       const checkout = await input.store.findCheckoutByProviderSession(providerSessionId);
       if (!checkout) {
-        throw new ApiError(404, "BILLING_CHECKOUT_NOT_FOUND", "The billing provider named an unknown checkout.");
+        const acknowledged = await acknowledgeIfDeleted(
+          event,
+          at,
+          `[billing] BILLING_CHECKOUT_UNKNOWN type=${event.type} session=${providerSessionId}`,
+        );
+        if (acknowledged) return acknowledged;
+        throw new ApiError(
+          404,
+          "BILLING_CHECKOUT_NOT_FOUND",
+          "The billing provider named an unknown checkout.",
+        );
       }
       if (checkout.status !== "pending") {
         log.error("[billing] BILLING_CHECKOUT_NOT_PENDING");
@@ -764,14 +823,34 @@ export function createBillingService(input: {
       const providerSubscriptionId = stringData(event, "providerSubscriptionId");
       const existing = await input.store.findSubscriptionByProviderId(providerSubscriptionId);
       if (!existing) {
-        throw new ApiError(404, "BILLING_SUBSCRIPTION_NOT_FOUND", "The billing provider named an unknown subscription.");
+        const acknowledged = await acknowledgeIfDeleted(
+          event,
+          at,
+          `[billing] BILLING_SUBSCRIPTION_UNKNOWN type=${event.type} subscription=${providerSubscriptionId}`,
+        );
+        if (acknowledged) return acknowledged;
+        throw new ApiError(
+          404,
+          "BILLING_SUBSCRIPTION_NOT_FOUND",
+          "The billing provider named an unknown subscription.",
+        );
       }
       await input.store.upsertSubscription({ ...existing, status: "past_due", updatedAt: new Date(at).toISOString() });
     } else if (event.type === "customer.subscription.updated") {
       const providerSubscriptionId = stringData(event, "providerSubscriptionId");
       const existing = await input.store.findSubscriptionByProviderId(providerSubscriptionId);
       if (!existing) {
-        throw new ApiError(404, "BILLING_SUBSCRIPTION_NOT_FOUND", "The billing provider named an unknown subscription.");
+        const acknowledged = await acknowledgeIfDeleted(
+          event,
+          at,
+          `[billing] BILLING_SUBSCRIPTION_UNKNOWN type=${event.type} subscription=${providerSubscriptionId}`,
+        );
+        if (acknowledged) return acknowledged;
+        throw new ApiError(
+          404,
+          "BILLING_SUBSCRIPTION_NOT_FOUND",
+          "The billing provider named an unknown subscription.",
+        );
       }
       // `customer.subscription.deleted` is final, so a late update for the same
       // subscription must not restore an entitlement that already ended. Every
@@ -794,7 +873,17 @@ export function createBillingService(input: {
       const providerSubscriptionId = stringData(event, "providerSubscriptionId");
       const existing = await input.store.findSubscriptionByProviderId(providerSubscriptionId);
       if (!existing) {
-        throw new ApiError(404, "BILLING_SUBSCRIPTION_NOT_FOUND", "The billing provider named an unknown subscription.");
+        const acknowledged = await acknowledgeIfDeleted(
+          event,
+          at,
+          `[billing] BILLING_SUBSCRIPTION_UNKNOWN type=${event.type} subscription=${providerSubscriptionId}`,
+        );
+        if (acknowledged) return acknowledged;
+        throw new ApiError(
+          404,
+          "BILLING_SUBSCRIPTION_NOT_FOUND",
+          "The billing provider named an unknown subscription.",
+        );
       }
       await input.store.upsertSubscription({
         ...existing,
@@ -866,6 +955,33 @@ export function createBillingService(input: {
     };
     await input.store.upsertSubscription(updated);
     return publicSubscription(updated, planFor(updated.planId));
+  }
+
+  async function prepareAccountDeletion(ownerId: string): Promise<void> {
+    const pending = await input.store.listPendingCheckouts(ownerId);
+    const existing = await input.store.getSubscription(ownerId);
+    const canceled = new Set<string>();
+    for (const checkout of pending) {
+      if (checkout.provider !== input.provider.name) {
+        throw new ApiError(
+          409,
+          "BILLING_PROVIDER_MISMATCH",
+          "A pending checkout belongs to a different payment provider and cannot be closed here.",
+        );
+      }
+      const closed = await input.provider.closeCheckout(checkout.providerSessionId);
+      if (!closed.subscriptionId) continue;
+      if (closed.subscriptionId === existing?.providerSubscriptionId || canceled.has(closed.subscriptionId)) {
+        continue;
+      }
+      // The checkout completed just before it could be expired, so this account
+      // has a subscription that is not in the local row yet. Cancel it directly.
+      await input.provider.cancelSubscription(closed.subscriptionId);
+      canceled.add(closed.subscriptionId);
+    }
+    if (existing && existing.status !== "canceled") {
+      await cancel(ownerId);
+    }
   }
 
   async function activeSubscription(ownerId: string): Promise<{ row: BillingSubscriptionRow; plan: BillingPlan } | null> {
@@ -946,6 +1062,7 @@ export function createBillingService(input: {
     handleWebhook,
     completeFakeCheckout,
     cancel,
+    prepareAccountDeletion,
     longFormEntitlement,
     assertLongFormAllowed,
     assertRenderAllowance,

@@ -888,10 +888,12 @@ Both routes require a verified session and use the service role only after the s
   provider credentials, YouTube OAuth tokens, API-key material, invitation tokens, and legacy backup rows are
   excluded from the file and deleted with the account. The export is bounded to 32 MiB.
 - `POST /api/account/delete` requires `{ "confirmation": "DELETE MY ACCOUNT" }`. It removes cross-account workspace
-  memberships, revokes the YouTube connection, cancels any active subscription, lists and deletes the account's private
-  R2 objects, then deletes the Supabase auth user (cascading every owner-scoped row). A storage or provider failure,
-  including a missing R2 configuration, aborts before the auth user is deleted so the request can be retried and no
-  private bytes are orphaned; R2 deletes are idempotent.
+  memberships, revokes the YouTube connection, expires open hosted checkouts, cancels any active subscription, lists
+  and deletes the account's private R2 objects, then deletes the Supabase auth user (cascading every owner-scoped row).
+  A storage or provider failure, including a missing R2 configuration, aborts before the auth user is deleted so the
+  request can be retried and no private bytes are orphaned; R2 deletes are idempotent. Late provider webhooks for a
+  deleted checkout or subscription are acknowledged without retries only when the account itself is gone; an
+  out-of-order event for a live account still returns 404 so the provider retries it.
 
 `GET /` is a public landing page; the signed-in workspace is `GET /app`. `GET /privacy` and `GET /terms` are public,
 server-rendered pages sourced from the Markdown in [`docs/youtube-oauth`](docs/youtube-oauth); they are not behind the

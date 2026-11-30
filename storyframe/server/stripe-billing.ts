@@ -1,6 +1,7 @@
 import { createHmac, timingSafeEqual } from "node:crypto";
 import { ApiError } from "./api-error";
 import type {
+  BillingCheckoutCloseResult,
   BillingCheckoutInput,
   BillingProvider,
   BillingProviderCheckoutRef,
@@ -38,6 +39,24 @@ function optionalId(value: unknown): string | null {
   if (typeof value === "string" && value.length > 0) return value;
   if (isRecord(value) && typeof value.id === "string" && value.id.length > 0) return value.id;
   return null;
+}
+
+/** The owner id we attach to checkout and subscription metadata. */
+function metadataOwnerId(value: Record<string, unknown> | null): string | null {
+  if (!value || !isRecord(value.metadata)) return null;
+  const ownerId = value.metadata.owner_id;
+  return typeof ownerId === "string" && ownerId.length > 0 ? ownerId : null;
+}
+
+function invoiceOwnerId(object: Record<string, unknown>): string | null {
+  const direct = metadataOwnerId(object);
+  if (direct) return direct;
+  const parent = object.parent;
+  if (isRecord(parent) && isRecord(parent.subscription_details)) {
+    const parentOwner = metadataOwnerId(parent.subscription_details);
+    if (parentOwner) return parentOwner;
+  }
+  return isRecord(object.subscription_details) ? metadataOwnerId(object.subscription_details) : null;
 }
 
 function unixIso(value: unknown): string | null {
@@ -148,6 +167,8 @@ function validEvent(payload: unknown): BillingWebhookEvent {
     if (subscription) data.providerSubscriptionId = subscription;
     const customer = optionalId(object.customer);
     if (customer) data.providerCustomerId = customer;
+    const ownerId = metadataOwnerId(object);
+    if (ownerId) data.ownerId = ownerId;
     // Delayed payment methods first send `checkout.session.completed` with
     // `payment_status=unpaid`; the entitlement must wait for the async success
     // event. Card checkouts normally arrive already paid.
@@ -157,9 +178,13 @@ function validEvent(payload: unknown): BillingWebhookEvent {
   } else if (type === "invoice.payment_failed") {
     const subscription = invoiceSubscriptionId(object);
     if (subscription) data.providerSubscriptionId = subscription;
+    const ownerId = invoiceOwnerId(object);
+    if (ownerId) data.ownerId = ownerId;
   } else if (type === "customer.subscription.updated") {
     const subscription = optionalId(object.id);
     if (subscription) data.providerSubscriptionId = subscription;
+    const ownerId = metadataOwnerId(object);
+    if (ownerId) data.ownerId = ownerId;
     const status = subscriptionStatusFor(object.status);
     if (status) data.subscriptionStatus = status;
     if (typeof object.cancel_at_period_end === "boolean") {
@@ -171,6 +196,8 @@ function validEvent(payload: unknown): BillingWebhookEvent {
   } else if (type === "customer.subscription.deleted") {
     const subscription = optionalId(object.id);
     if (subscription) data.providerSubscriptionId = subscription;
+    const ownerId = metadataOwnerId(object);
+    if (ownerId) data.ownerId = ownerId;
   }
 
   return {
@@ -296,6 +323,35 @@ export function createStripeBillingProvider(input: {
         throw new ApiError(502, "BILLING_PROVIDER_FAILED", "The payment provider returned an insecure checkout URL.");
       }
       return checkoutUrl;
+    },
+
+    async closeCheckout(providerSessionId: string): Promise<BillingCheckoutCloseResult> {
+      const path = `/checkout/sessions/${encodeURIComponent(providerSessionId)}`;
+      // Read first so an already-completed session can report the subscription
+      // it created; Stripe refuses to expire a session that is not open.
+      const session = await stripeRequest(path, {
+        method: "GET",
+        headers: { Authorization: `Bearer ${input.secretKey}` },
+      });
+      if (session.status === "expired") return { subscriptionId: null };
+      if (session.status === "complete") {
+        return { subscriptionId: optionalId(session.subscription) };
+      }
+      if (session.status !== "open") {
+        throw new ApiError(502, "BILLING_PROVIDER_FAILED", "The payment provider returned an unknown checkout status.");
+      }
+      const expired = await stripeRequest(`${path}/expire`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${input.secretKey}` },
+      });
+      if (expired.status !== "expired") {
+        throw new ApiError(
+          502,
+          "BILLING_PROVIDER_FAILED",
+          "The payment provider did not confirm the checkout expiration.",
+        );
+      }
+      return { subscriptionId: null };
     },
 
     async cancelSubscription(

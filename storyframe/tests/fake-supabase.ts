@@ -654,6 +654,24 @@ export async function startFakeSupabase(
     try {
       const url = new URL(request.url ?? "/", "http://localhost");
 
+      if (request.method === "GET" && url.pathname.startsWith("/auth/v1/admin/users/")) {
+        if (
+          request.headers.apikey !== SERVICE_ROLE_KEY ||
+          request.headers.authorization !== `Bearer ${SERVICE_ROLE_KEY}`
+        ) {
+          sendJson(response, 401, { message: "unauthorized" });
+          return;
+        }
+        const userId = decodeURIComponent(url.pathname.slice("/auth/v1/admin/users/".length));
+        const found = [...users.values()].some((user) => user.id === userId);
+        if (!found) {
+          sendJson(response, 404, { message: "user not found" });
+          return;
+        }
+        sendJson(response, 200, { id: userId });
+        return;
+      }
+
       if (request.method === "DELETE" && url.pathname.startsWith("/auth/v1/admin/users/")) {
         if (
           request.headers.apikey !== SERVICE_ROLE_KEY ||

@@ -1,6 +1,7 @@
 import { createHmac, randomUUID, timingSafeEqual } from "node:crypto";
 import { ApiError } from "./api-error";
 import type {
+  BillingCheckoutCloseResult,
   BillingProvider,
   BillingProviderSession,
   BillingSubscriptionCancelResult,
@@ -74,6 +75,12 @@ export function createFakeBillingProvider(input: {
       // The fake subscription never renews, so there is nothing to stop at the
       // provider; the caller still records the local cancellation.
       return { currentPeriodEnd: null };
+    },
+
+    async closeCheckout(): Promise<BillingCheckoutCloseResult> {
+      // A fake checkout never charges and completes only through the local
+      // endpoint, so there is no hosted session to expire.
+      return { subscriptionId: null };
     },
 
     verifyWebhook(rawBody, signature): BillingWebhookEvent {
