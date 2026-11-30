@@ -1,0 +1,161 @@
+import { describe, expect, it, vi } from "vitest";
+import {
+  invitationEmailHtml,
+  loadResendSettings,
+  ResendError,
+  sendInvitationEmail,
+} from "../server/resend";
+import { USER_A } from "./fake-supabase";
+import { apiRequest, startTestServer } from "./server-helpers";
+
+describe("Resend invitation email", () => {
+  it("is disabled when either value is missing and enabled with both", () => {
+    expect(loadResendSettings({})).toBeNull();
+    expect(loadResendSettings({ RESEND_API_KEY: "re_test" })).toBeNull();
+    expect(loadResendSettings({ RESEND_FROM_EMAIL: "invite@example.com" })).toBeNull();
+    expect(
+      loadResendSettings({ RESEND_API_KEY: "re_test", RESEND_FROM_EMAIL: "invite@example.com" }),
+    ).toEqual({ apiKey: "re_test", from: "invite@example.com" });
+    expect(() =>
+      loadResendSettings({ RESEND_API_KEY: "re_test", RESEND_FROM_EMAIL: "bad\nfrom@example.com" }),
+    ).toThrow(/RESEND_FROM_EMAIL/);
+  });
+
+  it("escapes the inviter and invitation link in the HTML body", () => {
+    const html = invitationEmailHtml({
+      inviteUrl: "https://storyframe.test/studio?invite=a&b",
+      expiresAt: "2026-12-06T12:00:00.000Z",
+      inviterEmail: "owner+<script>@example.com",
+    });
+    expect(html).toContain("owner+&lt;script&gt;@example.com");
+    expect(html).toContain("invite=a&amp;b");
+    expect(html).not.toContain("<script>");
+  });
+
+  it("sends one message and returns the provider id", async () => {
+    const fetchImpl = vi.fn(async (_url: string, init?: RequestInit) => {
+      expect(_url).toBe("https://api.resend.com/emails");
+      const body = JSON.parse(String(init?.body));
+      expect(body).toMatchObject({
+        from: "StoryFrame <invite@example.com>",
+        to: ["reviewer@example.com"],
+        subject: "You are invited to a StoryFrame workspace",
+      });
+      expect(body.html).toContain("https://storyframe.test/studio?invite=token");
+      return new Response(JSON.stringify({ id: "email-1" }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    });
+    const result = await sendInvitationEmail({
+      settings: { apiKey: "re_test", from: "StoryFrame <invite@example.com>" },
+      to: "reviewer@example.com",
+      inviteUrl: "https://storyframe.test/studio?invite=token",
+      expiresAt: "2026-12-06T12:00:00.000Z",
+      fetchImpl: fetchImpl as typeof fetch,
+    });
+    expect(result.id).toBe("email-1");
+  });
+
+  it("maps a provider failure without exposing its response body", async () => {
+    const fetchImpl = vi.fn(async () => new Response("secret body", { status: 422 }));
+    await expect(
+      sendInvitationEmail({
+        settings: { apiKey: "re_test", from: "invite@example.com" },
+        to: "reviewer@example.com",
+        inviteUrl: "https://storyframe.test/studio?invite=token",
+        expiresAt: "2026-12-06T12:00:00.000Z",
+        fetchImpl: fetchImpl as typeof fetch,
+      }),
+    ).rejects.toMatchObject({ name: "ResendError", status: 422 });
+    try {
+      await sendInvitationEmail({
+        settings: { apiKey: "re_test", from: "invite@example.com" },
+        to: "reviewer@example.com",
+        inviteUrl: "https://storyframe.test/studio?invite=token",
+        expiresAt: "2026-12-06T12:00:00.000Z",
+        fetchImpl: fetchImpl as typeof fetch,
+      });
+    } catch (error) {
+      expect(error).toBeInstanceOf(ResendError);
+      expect(String((error as Error).message)).not.toContain("secret body");
+    }
+  });
+
+  it("reports delivery in the invitation route while keeping the token usable", async () => {
+    const sent: { to: string[]; html: string }[] = [];
+    const app = await startTestServer({
+      env: {
+        RESEND_API_KEY: "re_test",
+        RESEND_FROM_EMAIL: "StoryFrame <invite@example.com>",
+      },
+      fetchImpl: (async (_url: string, init?: RequestInit) => {
+        sent.push(JSON.parse(String(init?.body)));
+        return new Response(JSON.stringify({ id: "email-route" }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }) as typeof fetch,
+    });
+    try {
+      const response = await apiRequest(app.url, "/api/studio/team/invitations", {
+        method: "POST",
+        body: JSON.stringify({ email: "reviewer@example.com", role: "reviewer" }),
+      });
+      expect(response.status).toBe(201);
+      const body = (await response.json()) as {
+        emailDelivery: string;
+        member: { inviteToken: string; email: string };
+      };
+      expect(body.emailDelivery).toBe("sent");
+      expect(body.member.inviteToken).toBeTruthy();
+      expect(body.member.email).toBe("reviewer@example.com");
+      expect(sent).toHaveLength(1);
+      expect(sent[0].to).toEqual(["reviewer@example.com"]);
+      expect(sent[0].html).toContain(encodeURIComponent(body.member.inviteToken));
+    } finally {
+      await app.close();
+    }
+  });
+
+  it("keeps the invitation valid when delivery fails", async () => {
+    const app = await startTestServer({
+      env: {
+        RESEND_API_KEY: "re_test",
+        RESEND_FROM_EMAIL: "invite@example.com",
+      },
+      fetchImpl: (async () => new Response("provider down", { status: 503 })) as typeof fetch,
+    });
+    try {
+      const response = await apiRequest(app.url, "/api/studio/team/invitations", {
+        method: "POST",
+        body: JSON.stringify({ email: USER_A.email, role: "reviewer" }),
+      });
+      expect(response.status).toBe(201);
+      const body = (await response.json()) as {
+        emailDelivery: string;
+        member: { inviteToken: string };
+      };
+      expect(body.emailDelivery).toBe("failed");
+      expect(body.member.inviteToken).toBeTruthy();
+    } finally {
+      await app.close();
+    }
+  });
+
+  it("returns a token without attempting delivery when Resend is not configured", async () => {
+    const app = await startTestServer();
+    try {
+      const response = await apiRequest(app.url, "/api/studio/team/invitations", {
+        method: "POST",
+        body: JSON.stringify({ email: "reviewer@example.com", role: "reviewer" }),
+      });
+      expect(response.status).toBe(201);
+      expect(((await response.json()) as { emailDelivery: string }).emailDelivery).toBe(
+        "not_configured",
+      );
+    } finally {
+      await app.close();
+    }
+  });
+});

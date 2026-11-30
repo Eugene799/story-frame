@@ -48,7 +48,7 @@ import type { StudioKind, StudioRow, StudioStore } from "./studio-store";
 import type { ProjectAccessContext, ProjectAccessResolver } from "./project-access";
 import type { IdeaDraft, StudioProviders } from "./fake-studio";
 
-const SUPPORTED_LANGUAGES = ["es", "fr", "de", "pt", "ja"] as const;
+const SUPPORTED_LANGUAGES = ["es", "fr", "de", "ja"] as const;
 const TEAM_ROLES: TeamRole[] = ["admin", "editor", "reviewer"];
 const FORMAT_SPECS = {
   vertical: { aspectRatio: "9:16", width: 1080, height: 1920, textMaxChars: 40 },
@@ -1378,9 +1378,23 @@ export function createStudioService(input: {
     const glossary = stringList(body.glossary, "glossary", 50, 100);
     const project = await input.projects.get(access.ownerId, projectId);
     const scenes: LanguageVariant["scenes"] = [];
-    const warnings = ["Fake translation is prefixed with a language label; it is not production-quality copy."];
+    const translator = input.providers.translator;
+    const warnings =
+      translator === "fake"
+        ? ["Fake translation is prefixed with a language label; it is not production-quality copy."]
+        : [];
     for (const scene of project.document.scenes) {
-      const translated = await input.providers.translate({ text: scene.body, language, glossary });
+      let translated: Awaited<ReturnType<typeof input.providers.translate>>;
+      try {
+        translated = await input.providers.translate({ text: scene.body, language, glossary });
+      } catch (error) {
+        if (error instanceof ApiError) throw error;
+        throw new ApiError(
+          502,
+          "TRANSLATION_PROVIDER_FAILED",
+          "The translation provider did not complete this language variant. Retry after checking the provider configuration.",
+        );
+      }
       scenes.push({ sceneId: scene.id, text: translated.text, timingSeconds: translated.timingSeconds });
       if (translated.timingSeconds > scene.durationSeconds && scene.durationSeconds > 0) {
         warnings.push(`Scene "${scene.heading}" needs ${translated.timingSeconds}s but the original is ${scene.durationSeconds}s.`);
@@ -1390,8 +1404,8 @@ export function createStudioService(input: {
     const row = await input.store.create(access.ownerId, "language_variant", id, {
       projectId,
       language,
-      translator: "fake",
-      voice: optionalText(body.voice, "voice", 80) || `${language}-fake`,
+      translator,
+      voice: optionalText(body.voice, "voice", 80) || `${language}-${translator}`,
       originalPreserved: true,
       scenes,
       glossary,
@@ -1401,7 +1415,7 @@ export function createStudioService(input: {
       id: row.id,
       projectId,
       language,
-      translator: "fake",
+      translator,
       voice: String(row.data.voice),
       originalPreserved: true,
       scenes,
@@ -1760,7 +1774,11 @@ export function createStudioService(input: {
         id: row.id,
         projectId,
         language: String(row.data.language),
-        translator: "fake" as const,
+        translator: oneOf(
+          row.data.translator ?? "fake",
+          "language.translator",
+          ["fake", "deepl"] as const,
+        ),
         voice: String(row.data.voice),
         originalPreserved: true as const,
         scenes: Array.isArray(row.data.scenes) ? (row.data.scenes as LanguageVariant["scenes"]) : [],

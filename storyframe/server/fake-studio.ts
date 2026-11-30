@@ -21,7 +21,8 @@ export interface IdeaDraft {
 }
 
 export interface StudioProviders {
-  readonly name: "fake";
+  readonly name: "fake" | "deepl";
+  readonly translator: "fake" | "deepl";
   evidence(preferences: DiscoveryPreferences, now: number): Promise<DiscoveryEvidence[]>;
   ideas(input: {
     preferences: DiscoveryPreferences;
@@ -34,7 +35,12 @@ export interface StudioProviders {
     text: string;
     language: string;
     glossary: string[];
-  }): Promise<{ text: string; glossary: string[]; timingSeconds: number }>;
+  }): Promise<{
+    text: string;
+    glossary: string[];
+    timingSeconds: number;
+    translator: "fake" | "deepl";
+  }>;
   publish(input: {
     accountRef: string;
     title: string;
@@ -72,6 +78,7 @@ const LANGUAGE_LABELS: Record<string, string> = {
 export function createFakeStudioProviders(): StudioProviders {
   return {
     name: "fake",
+    translator: "fake",
 
     async evidence(preferences, now) {
       const stamp = new Date(now).toISOString();
@@ -187,6 +194,7 @@ export function createFakeStudioProviders(): StudioProviders {
         text: `[${label} · demo] ${text}`,
         glossary: glossary.filter((term) => text.toLowerCase().includes(term.toLowerCase())),
         timingSeconds: Math.max(1, Math.round((words / 2.5) * 10) / 10),
+        translator: "fake",
       };
     },
 

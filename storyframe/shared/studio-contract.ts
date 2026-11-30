@@ -140,6 +140,8 @@ export interface BackupBundle {
 
 export type TeamRole = "admin" | "editor" | "reviewer";
 
+export type InvitationEmailDelivery = "sent" | "not_configured" | "failed";
+
 export interface TeamMember {
   id: string;
   email: string;
@@ -188,7 +190,7 @@ export interface LanguageVariant {
   id: string;
   projectId: string;
   language: string;
-  translator: "fake";
+  translator: "fake" | "deepl";
   voice: string;
   originalPreserved: true;
   scenes: { sceneId: string; text: string; timingSeconds: number }[];

@@ -74,6 +74,8 @@ import {
 } from "./project-access";
 import { createSupabaseStudioStore } from "./studio-store";
 import { createFakeStudioProviders } from "./fake-studio";
+import { withDeepLStudioTranslation } from "./deepl";
+import { sendInvitationEmail } from "./resend";
 import {
   createHttpWebhookTransport,
   createWebhookDispatcher,
@@ -1547,7 +1549,9 @@ export function createStoryframeServer(options: ServerOptions = {}): Server {
           store: studioStore,
           projects: projectAccess,
           ownerProjects: projectStore,
-          providers: createFakeStudioProviders(),
+          providers: config.deepl
+            ? withDeepLStudioTranslation(createFakeStudioProviders(), config.deepl, fetchImpl)
+            : createFakeStudioProviders(),
           longFormProduction: longFormProductionWithAllowance,
           assertLongFormAllowed: async (ownerId) => {
             await billing?.assertLongFormAllowed(ownerId);
@@ -3287,7 +3291,29 @@ export function createStoryframeServer(options: ServerOptions = {}): Server {
         return;
       }
       if (segments[1] === "invitations" && method === "POST") {
-        sendJson(response, 201, { ok: true, member: await service.invite(user.id, await json()) });
+        const invited = await service.invite(user.id, await json());
+        let emailDelivery: "sent" | "not_configured" | "failed" = "not_configured";
+        if (config.resend && config.allowedOrigin) {
+          const inviteUrl = new URL("/studio", config.allowedOrigin);
+          inviteUrl.searchParams.set("invite", invited.inviteToken);
+          try {
+            await sendInvitationEmail({
+              settings: config.resend,
+              to: invited.email,
+              inviteUrl: inviteUrl.toString(),
+              expiresAt: invited.expiresAt ?? "",
+              inviterEmail: user.email,
+              fetchImpl,
+            });
+            emailDelivery = "sent";
+          } catch {
+            // The invitation remains valid and its one-time token is returned;
+            // the operator can retry delivery from the Team tab.
+            emailDelivery = "failed";
+            log.error("[email] INVITATION_EMAIL_FAILED");
+          }
+        }
+        sendJson(response, 201, { ok: true, member: invited, emailDelivery });
         return;
       }
       if (segments[1] === "accept" && method === "POST") {
