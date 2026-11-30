@@ -6,11 +6,11 @@ import { fileURLToPath, pathToFileURL } from "node:url";
  * Push the deploy's non-secret environment onto a Render service.
  *
  * `render.yaml` is the source of truth for the values that are safe to write by
- * hand: `NODE_ENV`, `HOST`, and the three measured caps. Everything marked
- * `sync: false` is a credential (or a per-service value) and is never sent — the
- * three caps keep their defaults, the secrets stay in the dashboard. `APP_ORIGIN`
- * is `sync: false` too because it is per-service, so it is derived from the
- * service's own URL instead of being typed in.
+ * hand: `NODE_ENV`, `HOST`, `BILLING_PROVIDER`, and the three measured caps.
+ * Everything marked `sync: false` is a credential (or a per-service or build-time
+ * browser value) and is never sent — those values stay in the dashboard.
+ * `APP_ORIGIN` is `sync: false` too because it is per-service, so it is derived
+ * from the service's own URL instead of being typed in.
  *
  *   npm run deploy:env -- --service srv-xxxx [--origin https://<host>] [--dry-run]
  *

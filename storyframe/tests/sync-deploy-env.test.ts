@@ -33,6 +33,7 @@ describe("deploy env source", () => {
     expect(deploy.values).toEqual({
       NODE_ENV: "production",
       HOST: "0.0.0.0",
+      BILLING_PROVIDER: "stripe",
       VIDEO_MAX_BYTES: "67108864",
       LIPSYNC_MAX_INPUT_BYTES: "16777216",
       LIPSYNC_MAX_OUTPUT_BYTES: "67108864",
@@ -41,14 +42,21 @@ describe("deploy env source", () => {
     // script must have no value for them to send.
     const syncFalseKeys = deployYaml.match(/^\s+sync:\s*false\s*$/gm) ?? [];
     expect(deploy.dashboardKeys).toHaveLength(syncFalseKeys.length);
-    for (const key of ["APP_ORIGIN", "SUPABASE_SERVICE_ROLE_KEY", "R2_SECRET_ACCESS_KEY", "OLLAMA_API_KEY"]) {
+    for (const key of [
+      "APP_ORIGIN",
+      "STRIPE_SECRET_KEY",
+      "STRIPE_WEBHOOK_SECRET",
+      "SUPABASE_SERVICE_ROLE_KEY",
+      "R2_SECRET_ACCESS_KEY",
+      "OLLAMA_API_KEY",
+    ]) {
       expect(deploy.dashboardKeys).toContain(key);
       expect(deploy.values).not.toHaveProperty(key);
     }
   });
 
-  it("plans the six non-secret values, deriving APP_ORIGIN from the service URL", () => {
-    expect(plan).toHaveLength(6);
+  it("plans the seven non-secret values, deriving APP_ORIGIN from the service URL", () => {
+    expect(plan).toHaveLength(7);
     expect(plan.at(-1)).toEqual({
       key: "APP_ORIGIN",
       value: "https://storyframe-nse9.onrender.com",
@@ -96,7 +104,7 @@ describe("deploy env CLI", () => {
     ]);
     expect(dryRun.status).toBe(0);
     expect(dryRun.stdout).toContain("PLAN  APP_ORIGIN=https://storyframe.test");
-    expect(dryRun.stdout).toContain("20 keys left alone");
+    expect(dryRun.stdout).toContain("22 keys left alone");
     expect(dryRun.stdout).not.toContain("SET  ");
   });
 });

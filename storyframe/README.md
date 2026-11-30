@@ -275,13 +275,14 @@ Standard, 2 GB at $25/month, and Fly.io's 1 GB shared-cpu-2x is $7.39/month (pri
 
 ### Runtime configuration
 
-Eighteen server values must be provided by the host; every other server variable has a default. Together with the two
-build-time browser values below, all twenty are `sync: false` in [`render.yaml`](render.yaml), so the values are entered
+Twenty server values must be provided by the host; every other server variable has a default. Together with the two
+build-time browser values below, all twenty-two are `sync: false` in [`render.yaml`](render.yaml), so the values are entered
 in the dashboard and never committed.
 
 | Feature | Names |
 | --- | --- |
 | Request origin | `APP_ORIGIN` |
+| Billing | `BILLING_PROVIDER` (pinned to `stripe` in [`render.yaml`](render.yaml)), `STRIPE_SECRET_KEY`, `STRIPE_WEBHOOK_SECRET` |
 | Supabase (auth, ledger, projects) | `SUPABASE_URL`, `SUPABASE_PUBLISHABLE_KEY`, `SUPABASE_SERVICE_ROLE_KEY` |
 | Private media bucket | `R2_ENDPOINT`, `R2_BUCKET_NAME`, `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY` |
 | Planning and the AI connection test | `OLLAMA_API_KEY` |
@@ -294,8 +295,8 @@ in the dashboard and never committed.
 | Invitation email | `RESEND_API_KEY`, `RESEND_FROM_EMAIL` (both required to enable delivery) |
 | Webhook delivery | `WEBHOOK_SWEEP_INTERVAL_MS`, `WEBHOOK_TIMEOUT_MS`, `WEBHOOK_MAX_ATTEMPTS`, `WEBHOOK_RETRY_BASE_MS`, `WEBHOOK_RETRY_MAX_MS` (all have defaults); destinations must be public HTTPS URLs |
 
-[`render.yaml`](render.yaml) also pins `NODE_ENV=production`, `HOST=0.0.0.0`, and the three measured caps
-(`VIDEO_MAX_BYTES`, `LIPSYNC_MAX_INPUT_BYTES`, `LIPSYNC_MAX_OUTPUT_BYTES` — see [Instance size](#instance-size)), and
+[`render.yaml`](render.yaml) also pins `NODE_ENV=production`, `HOST=0.0.0.0`, `BILLING_PROVIDER=stripe`, and the three
+measured caps (`VIDEO_MAX_BYTES`, `LIPSYNC_MAX_INPUT_BYTES`, `LIPSYNC_MAX_OUTPUT_BYTES` — see [Instance size](#instance-size)), and
 the platform supplies `PORT`; when it is unset, `server/index.ts` falls back to `8787`. `VITE_SUPABASE_URL` and `VITE_SUPABASE_PUBLISHABLE_KEY` are build-time values that `npm run build`
 inlines into the browser bundle: they are not read by the server, but the build step needs them or the deployed client
 cannot sign in.
@@ -309,7 +310,10 @@ created in the app or through the admin API.
 Render's Free instance is the same 512 MB as Starter, so the deploy can be proven before anything is paid for. Two rules
 keep that run at \$0: create the service **by hand on the Free plan** (`render.yaml` pins `plan: starter`, so a Blueprint
 deploy creates the paid instance), and leave every paid provider key unset — a missing key disables that feature rather
-than spending on it, and `/api/health` does not depend on any provider.
+than spending on it, and `/api/health` does not depend on any provider. Stripe test mode is the exception: once
+`BILLING_PROVIDER=stripe` is set, a missing `STRIPE_SECRET_KEY` or `STRIPE_WEBHOOK_SECRET` stops startup, so set the
+two test-mode values (free) before the deploy that applies it. `deploy:env` writes the provider, so leaving billing off
+means skipping that command or removing the one value afterwards.
 
 **0. Prove the probe and the caps line on this machine.** Free removes the bill, not the mistakes, so run the same
 production shape on loopback before a service exists. Build once, then start the server with the deploy's mode, bind and
@@ -364,6 +368,17 @@ place.
 [Instance size](#instance-size): `VIDEO_MAX_BYTES=67108864`, `LIPSYNC_MAX_INPUT_BYTES=16777216`,
 `LIPSYNC_MAX_OUTPUT_BYTES=67108864`. `VITE_SUPABASE_URL` and `VITE_SUPABASE_PUBLISHABLE_KEY` must exist before the first
 build, because `npm run build` inlines them.
+
+**Stripe test-mode billing.** [`render.yaml`](render.yaml) pins `BILLING_PROVIDER=stripe`; `STRIPE_SECRET_KEY` (a
+test-mode `sk_test_...` or restricted `rk_test_...` key) and `STRIPE_WEBHOOK_SECRET` are `sync: false` and must be set
+on the service. In the Stripe Dashboard, switch to **test mode**, add a webhook endpoint at
+`https://storyframe-nse9.onrender.com/api/billing/webhook` (substitute `https://<service>.onrender.com` for another
+service), and subscribe it to `checkout.session.completed`,
+`checkout.session.async_payment_succeeded`, `invoice.payment_failed`, `customer.subscription.updated`, and
+`customer.subscription.deleted`. Copy that endpoint's `whsec_...` into `STRIPE_WEBHOOK_SECRET`; a `stripe listen`
+secret is only for local forwarding. Set both credentials before the deploy that applies them — whether it follows a
+push or `npm run deploy:env`: a selected provider with a missing credential is a startup error, so the service will not
+bind and `/api/health` will not answer.
 
 Save these **before the first deploy reads its environment**: Render snapshots the env when a deploy starts, so a service
 created without them brings its first instance up on the code defaults — `256 MiB` caps and a `127.0.0.1` bind, which the

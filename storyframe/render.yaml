@@ -21,12 +21,20 @@ services:
         value: production
       - key: HOST
         value: 0.0.0.0
+      # Billing fails closed: a selected provider with a missing credential is a
+      # startup error, so set both Stripe secrets before deploying this value.
+      - key: BILLING_PROVIDER
+        value: stripe
       # Build-time only: `npm run build` inlines these into the browser bundle.
       - key: VITE_SUPABASE_URL
         sync: false
       - key: VITE_SUPABASE_PUBLISHABLE_KEY
         sync: false
       - key: APP_ORIGIN
+        sync: false
+      - key: STRIPE_SECRET_KEY
+        sync: false
+      - key: STRIPE_WEBHOOK_SECRET
         sync: false
       - key: SUPABASE_URL
         sync: false
