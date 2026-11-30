@@ -81,7 +81,8 @@ verified user id.
 **The development loop is loopback-only.** `npm run dev` binds the API to `127.0.0.1` and reaches it through the Vite
 proxy. In production the same process serves the built client and `/api` from one origin (see [Production](#production)).
 Durable cross-instance quotas (the per-account in-flight guards are per process, unlike the sweeps' stored leases),
-MFA, general OAuth/account linking (the YouTube channel OAuth flow is implemented), email change, and account settings remain future work.
+MFA, general OAuth/account linking (the YouTube channel OAuth flow is implemented), email change, and profile editing
+remain future work; the workspace Account panel provides data export and guarded account deletion.
 
 ## Run locally
 
@@ -184,7 +185,8 @@ NODE_ENV=production HOST=0.0.0.0 PORT=8080 npm start
   installs production dependencies only, and `engines` requires Node `>=22 <27`.
 - [`server/static.ts`](server/static.ts) serves `dist`: hashed `/assets/*` are cached as immutable, `index.html` is
   `no-store`, an extension-less path falls back to `index.html`, a missing asset is a `404`, and a path that escapes
-  `dist` is never served.
+  `dist` is never served. `/` boots the public landing page, `/app` boots the workspace, and `/privacy` and `/terms`
+  are rendered by the server from the reviewed legal Markdown before the client bundle loads.
 - `GET /api/health` answers `200 { ok: true, ready: { auth, ledger, storage } }` only when Supabase auth, the
   service-role ledger, and the R2 bucket are all configured. Any missing piece answers `503` with `ok: false` and the
   same per-piece booleans, so a misconfigured instance fails the platform health check instead of serving a broken app.
@@ -193,8 +195,8 @@ NODE_ENV=production HOST=0.0.0.0 PORT=8080 npm start
 - `npm run preflight:deploy -- https://<origin>` validates a live deployment in one command. From a shell holding the
   deploy values it checks the Supabase trio, the R2 quartet, and `APP_ORIGIN` (including that it names the origin being
   probed), warning about provider keys whose feature stays disabled; then it fetches `/` and asserts the page references
-  a built bundle and that the bundle is served, `/api/health` and asserts the instance is ready (naming any false flag),
-  and an unknown `/api` path that must be the JSON `404`. With the Supabase values set it also reads
+  a built bundle and that the bundle is served, `/privacy` and `/terms` as public HTML pages, `/api/health` and asserts
+  the instance is ready (naming any false flag), and an unknown `/api` path that must be the JSON `404`. With the Supabase values set it also reads
   `render_snapshots.variant_index`, `provider_jobs.variant_index`, and `footage_clip_proposals.transcript_revision`
   with the service role, so a missing Phase 11 or Phase 12C migration fails the deploy check instead of the first
   affected request. Exit `0` all passed, `1` something failed, `2` no usable origin.
@@ -666,12 +668,16 @@ anon) key; never the service-role key.
 Recovery and confirmation links only return to an origin that Supabase lists under **Authentication → URL
 Configuration → Redirect URLs**. Any other `redirect_to` is silently rewritten to the project's Site URL (currently
 `http://localhost:3000`), so a hosted preview needs its origin allowlisted. The app asks for
-`window.location.origin`, and the `style.dev` preview hostname changes whenever the VM is restored
-(`pv-<chat>-<random>.style.dev`), so allowlist a pattern rather than one exact host:
+`${window.location.origin}/app`, because the root is now the public landing page. The `style.dev` preview
+hostname changes whenever the VM is restored (`pv-<chat>-<random>.style.dev`), so allowlist a pattern rather
+than one exact host:
 
 ```
 https://pv-*.style.dev/**
 ```
+
+Add the production origin and its `/app` callback to the same allowlist, for example
+`https://storyframe.example/app`.
 
 Vite also has to accept the hostname: start the dev server with
 `__VITE_ADDITIONAL_SERVER_ALLOWED_HOSTS=<preview host>`, otherwise loopback requests with that `Host` header get a 403.
@@ -766,13 +772,14 @@ sign-in, token refresh, and sign-out. Sign-out uses `scope: "local"`: it clears 
 the account's other sessions active. Sign-out is paused while a billable request is in flight so its reply is not lost.
 
 The sign-in screen links to account creation and password reset. Sign-up posts to Supabase Auth with
-`emailRedirectTo` set to the current origin; when the project requires confirmation, the screen says a link was sent
+`emailRedirectTo` set to `${window.location.origin}/app`; when the project requires confirmation, the screen says a link was sent
 instead of signing the person in, and an address that already has an account is reported so they can sign in or reset
 rather than wait for a mail that will not arrive. "Forgot your password?" calls `resetPasswordForEmail` and always
 shows the same neutral message. Opening a recovery link emits `PASSWORD_RECOVERY`, which keeps the workspace hidden
 behind the new-password screen until the password is saved or recovery is cancelled; cancelling drops the recovery
-session. There is no MFA, OAuth, email-change, or account-settings UI yet, and the connection-test screen remains a
-development harness, not a production account-management UI.
+session. Opening a confirmation or recovery link that still points at the old root URL also boots the workspace. Account
+settings are limited to the Account panel's data export and guarded account deletion; there is no MFA, OAuth,
+email-change, or profile-editing UI yet, and the connection-test screen remains a development harness.
 
 ## API
 
@@ -871,6 +878,25 @@ Both routes use the verified session only; the owner id never comes from the req
 
 A workspace is one row per account: `owner_id` is the primary key of `profiles`, so a second account's write cannot land
 on the first account's row.
+
+### `GET /api/account/export` and `POST /api/account/delete`
+
+Both routes require a verified session and use the service role only after the session id is verified.
+
+- `GET /api/account/export` returns a `storyframe-account-<date>.json` attachment containing the caller's profile,
+  projects, revisions, child records, media metadata, usage, studio records, and billing records. Media bytes,
+  provider credentials, YouTube OAuth tokens, API-key material, invitation tokens, and legacy backup rows are
+  excluded from the file and deleted with the account. The export is bounded to 32 MiB.
+- `POST /api/account/delete` requires `{ "confirmation": "DELETE MY ACCOUNT" }`. It removes cross-account workspace
+  memberships, revokes the YouTube connection, cancels any active subscription, lists and deletes the account's private
+  R2 objects, then deletes the Supabase auth user (cascading every owner-scoped row). A storage or provider failure,
+  including a missing R2 configuration, aborts before the auth user is deleted so the request can be retried and no
+  private bytes are orphaned; R2 deletes are idempotent.
+
+`GET /` is a public landing page; the signed-in workspace is `GET /app`. `GET /privacy` and `GET /terms` are public,
+server-rendered pages sourced from the Markdown in [`docs/youtube-oauth`](docs/youtube-oauth); they are not behind the
+login. The legal drafts still contain bracketed entity, contact, and retention placeholders, so the pages show a draft
+notice until those are replaced.
 
 ## Projects
 
@@ -2594,16 +2620,17 @@ the accounts it creates at the end, and never deletes an account that existed be
 
 ## Security limitations
 
-- Email/password sign-in, sign-up, and password reset; there is no MFA, OAuth, email-change, or account-settings
-  UI. The Supabase client persists session tokens in browser `localStorage`; production needs an explicit
-  session-storage and CSP review. Sign-out is local to this browser and does not revoke the account's other sessions.
+- Email/password sign-in, sign-up, and password reset; account settings are limited to data export and guarded
+  deletion. There is no MFA, OAuth, email-change, or profile-editing UI. The Supabase client persists session tokens
+  in browser `localStorage`; production needs an explicit session-storage and CSP review. Sign-out is local to this
+  browser and does not revoke the account's other sessions.
 - Password-reset requests answer the same way whether or not an address has an account. Sign-up still names an
   existing account so the person can sign in or reset instead of waiting for a mail that will not arrive. Supabase's
   own rate limits still surface as errors to the person submitting the form.
 - Sign-up confirmation and password-recovery links depend on Supabase mail delivery and on the app origin being
-  allowlisted under Authentication → URL Configuration. Sign-up sends `emailRedirectTo` for the current origin;
-  recovery uses `redirectTo` for the current origin. Delivery is not exercised by the automated suite; those flows
-  are tested against a stubbed client.
+  allowlisted under Authentication → URL Configuration. Sign-up sends `emailRedirectTo` for `/app`; recovery uses
+  `redirectTo` for `/app`. Delivery is not exercised by the automated suite; those flows are tested against a stubbed
+  client.
 - The auth forms throttle bursts locally: five attempts per action and address within five minutes, then a wait
   message naming the remaining time. The count lives in the mounted app, so a reload clears it. This is a usability
   guard, not the security boundary; Supabase's server-side limits remain the enforcement point, and there is no

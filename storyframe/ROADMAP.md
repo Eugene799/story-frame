@@ -322,12 +322,14 @@ step has run.
 - [ ] Terms of use page states that using the app means agreeing to YouTube's Terms of Service
   (YouTube API Services Developer Policies III.A.1).
 - [ ] Neither page is behind authentication, a paywall, or a region block.
-- [ ] **Known gap:** this repository has no privacy-policy or terms route (checked
-  2026-11-29). Both pages must exist before submission; do not submit a placeholder or an
-  off-domain policy. Draft copy and the fact checklist are in
+- [ ] **Implemented, copy pending:** `/`, `/privacy`, and `/terms` are now public routes. The
+  legal pages render the reviewed Markdown drafts and show a draft notice while bracketed
+  entity, contact, and retention values remain. Replace every placeholder, reconcile the
+  provider/retention tables, and complete legal review before submitting; do not submit a
+  placeholder or an off-domain policy. Draft copy and the fact checklist are in
   [docs/youtube-oauth/README.md](docs/youtube-oauth/README.md),
   [PRIVACY_POLICY.md](docs/youtube-oauth/PRIVACY_POLICY.md), and
-  [TERMS_OF_SERVICE.md](docs/youtube-oauth/TERMS_OF_SERVICE.md); they are not published.
+  [TERMS_OF_SERVICE.md](docs/youtube-oauth/TERMS_OF_SERVICE.md).
 
 *4. Demo video (unlisted YouTube, English UI):*
 

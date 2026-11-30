@@ -1,7 +1,9 @@
 # YouTube OAuth verification packet — legal drafts
 
 **Status:** Prepared 2026-11-29. Documentation only. Not legal advice. Not published.
-The repository still has no `/privacy` or `/terms` route and no live YouTube OAuth
+The app now serves public `/privacy` and `/terms` routes rendered from these drafts, plus a
+public landing page at `/`. The copy still contains bracketed entity, contact, and retention
+placeholders and must be finalized before publication. There is no live YouTube OAuth
 configuration for publishing or Analytics: no client secret, authorized channel, or real
 adapter. The callback and encrypted token lifecycle are implemented and tested against local
 test doubles; `npm run verify:youtube-gate` checks the local gate and every recorded submission
@@ -52,7 +54,7 @@ production app does not have is a rejection risk and a misrepresentation.
 | F7 | Liability cap and non-waivable carve-outs | Terms | Not set. |
 | F8 | Subscription renewal, cancellation, refund, tax, and credit terms | Terms | Plan catalog exists; legal billing terms do not. |
 | F9 | Retention periods for accounts, projects, media, YouTube tokens, publications/analytics, billing, support, logs, and backups | Both | Media defaults: deleted media 24 hours, unreferenced media 7 days. Invitations 7 days. Discovery evidence is designed for a 30-day maximum. Other periods are unset. |
-| F10 | Account-deletion window and backup exception | Both | No account-deletion route exists. Database rows cascade from `auth.users`, but there is no user-facing process. |
+| F10 | Account-deletion window and backup exception | Both | `POST /api/account/delete` now revokes YouTube access, cancels an active subscription, cascades owner-scoped rows from `auth.users`, and deletes private objects before the auth user, aborting retryably if storage is unreachable. The policy still needs the final deletion window and backup exception. |
 | F11 | EU/UK representative and DPO, if required | Privacy | Not set. |
 | F12 | International-transfer mechanism and provider data locations | Privacy | Not set. |
 | F13 | Subprocessor list, DPAs, and no-training commitments | Both | Provider list below is from code and deployment docs; contracts are not in the repository. |
@@ -161,11 +163,12 @@ consent state remain unverified.
 | Explains retention, deletion, disconnect, and revoke | Privacy policy, Sections 6 and 9. |
 | Gives a contact | Privacy policy, Section 16; Terms, Section 20. |
 | Terms state agreement to YouTube ToS | Terms, Sections 1 and 5. |
-| Public, same domain, no login | Publication requirements above; not yet implemented. |
+| Public, same domain, no login | `/`, `/privacy`, and `/terms` are public routes on the app origin. Final legal copy is still pending. |
 
 ## Known blockers
 
-- No public home page, privacy route, or terms route exists.
+- Public `/`, `/privacy`, and `/terms` routes exist. The legal pages still contain bracketed
+  entity, contact, and retention placeholders, so they display a draft notice.
 - No production domain is configured.
 - No YouTube OAuth client secret or authorized channel is configured. The callback/token
   lifecycle is implemented and tested against doubles; the publishing and Analytics adapters
@@ -175,7 +178,8 @@ consent state remain unverified.
   YouTube credentials was not inspected. A Gemini key or project ID cannot authorize YouTube.
 - The OAuth callback and encrypted token store exist, but a live Google exchange and channel
   authorization are still blocked.
-- No account-deletion path exists.
+- Account deletion is implemented at `POST /api/account/delete` and account export at
+  `GET /api/account/export`; both are tested against local doubles, not a hosted account.
 - Publishing, analytics, and discovery remain fake-backed. Translation uses only the
   deterministic fake translator; invitation email has an opt-in Resend adapter, but no live
   sender has verified it here.
