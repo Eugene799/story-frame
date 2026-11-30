@@ -1,4 +1,4 @@
-# StoryFrame — Phase 12D/12E and Phase 13 local; Phase 14 slices 1–4 landed; Phase 18 real long-form added
+# StoryFrame — phases 1–16 and 18–21 plus D1–D5; local gates for 17/22/D6
 
 This repository state keeps the Phase 2 pieces — a **server-verified Supabase session boundary**, a **durable,
 idempotent usage ledger**, and the **project data model** with owner-scoped access — and the Phase 3 **private media
@@ -35,8 +35,14 @@ persisted, versioned long-form slice: a 3–5 minute chapter outline and per-cha
 through the existing video-export service so the normal sweep settles it and charges video usage. Every planning call is metered
 in `ai_usage`, narration in `narration_usage`, and the render in `video_usage`. Assembly remains a deterministic manifest over
 the reviewed chapters. `LONG_FORM_PROVIDER=fake` keeps the deterministic offline path for tests, and the plan is covered by
-backup/import and project-delete cleanup. See
-[the roadmap and merge gates](../ROADMAP.md) for the remaining phases.
+backup/import and project-delete cleanup. Phases 16, 19–21, and D1–D5 add the mostly
+fake-backed studio expansion: teams and review, backups, brands, formats, languages,
+publishing and demo analytics, API keys and templates, and discovery. DeepL translation,
+Resend invitation email, and durable outbound webhooks are opt-in real adapters; the
+remaining provider paths stay explicitly fake. The dashboard **Studio** panel and the
+project **Review** tab now expose those workflows. See [ROADMAP.md](ROADMAP.md) for the
+phase-by-phase status, the local 17/22/D6 gates, and the real-provider work that still
+requires hosted verification.
 
 The account screens use real Supabase email/password sign-in, sign-up, and password recovery, and the signed-in
 workspace handles projects, media, planning, and exports. The Phase 1–2 connection-test screen remains a development
@@ -75,7 +81,7 @@ verified user id.
 **The development loop is loopback-only.** `npm run dev` binds the API to `127.0.0.1` and reaches it through the Vite
 proxy. In production the same process serves the built client and `/api` from one origin (see [Production](#production)).
 Durable cross-instance quotas (the per-account in-flight guards are per process, unlike the sweeps' stored leases),
-MFA, OAuth, email change, and account settings remain future work.
+MFA, general OAuth/account linking (the YouTube channel OAuth flow is implemented), email change, and account settings remain future work.
 
 ## Run locally
 
@@ -100,7 +106,9 @@ Other commands:
 
 ```bash
 npm run check             # TypeScript type-check (app, server, scripts, tests)
-npm test                  # Vitest (mocked provider + fake Supabase)
+npm test                  # Vitest (85 files / 766 tests; mocked providers + fake Supabase)
+npm run verify:local-gates # local fake-backed checks for Phase 17/22/D6 gates
+npm run verify:youtube-gate # YouTube OAuth preflight; add --technical before Google facts exist
 npm run build             # type-check + production frontend build
 npm run smoke:live        # opt-in: five real requests + ledger check (see Tests)
 npm run verify:live-routes # provider-free two-user live route + ledger checks
@@ -216,8 +224,8 @@ StoryFrame stays on a single always-on Node process. It is not ported to Cloudfl
   a $0–5/month hosting difference, so it buys nothing while the always-on instance costs $7–8/month. Revisit it
   only if hosting becomes the dominant cost or the instance has to scale beyond one process for load rather than uptime.
 - **What is already safe about one process.** A second instance can run beside the first without double-paying: every
-  sweep claims `job_leases` first, and a restart resumes the same rows (see
-  [Durable job advancement](#durable-job-advancement)).
+  sweep claims `job_leases` first, a long-form assembly claims its owner's durable assembly lease, and a restart
+  resumes the same rows (see [Durable job advancement](#durable-job-advancement)).
 
 ### Instance size
 
@@ -281,6 +289,8 @@ in the dashboard and never committed.
 | Lip sync | `EVERYPIXEL_CLIENT_ID`, `EVERYPIXEL_SECRET_ID` |
 | Stock search | `PEXELS_API_KEY`, `PIXABAY_API_KEY` |
 | Image generation | `CLOUDFLARE_ACCOUNT_ID`, `CLOUDFLARE_AI_API_TOKEN`, `LEONARDO_API_KEY` |
+| Translation | `DEEPL_API_KEY` (optional; fake fallback without it) |
+| Invitation email | `RESEND_API_KEY`, `RESEND_FROM_EMAIL` (both required to enable delivery) |
 | Webhook delivery | `WEBHOOK_SWEEP_INTERVAL_MS`, `WEBHOOK_TIMEOUT_MS`, `WEBHOOK_MAX_ATTEMPTS`, `WEBHOOK_RETRY_BASE_MS`, `WEBHOOK_RETRY_MAX_MS` (all have defaults); destinations must be public HTTPS URLs |
 
 [`render.yaml`](render.yaml) also pins `NODE_ENV=production`, `HOST=0.0.0.0`, and the three measured caps
@@ -510,7 +520,7 @@ row claim keeps that pass off the row, so the export ends with one media row, on
 hosted project. It discovers every `.sql` file in `supabase/migrations` instead of a hand-maintained
 list, and rejects an empty directory, a malformed filename, or a duplicate timestamp. `tests/migrations.test.ts`
 also applies migrations through 35, seeds representative project, usage, credit, and billing rows, then
-applies 36 and 37 and checks that the new schema and the existing data both survive. They are written for
+applies 36 through 38 and checks that the new schema and the existing data both survive. They are written for
 a project whose `public` schema does not already contain these tables. Apply them in filename order:
 
 1. `20261124090000_create_ai_usage.sql`
@@ -550,6 +560,7 @@ a project whose `public` schema does not already contain these tables. Apply the
 35. `20261128180000_create_billing.sql` (Phase 15: server-owned subscriptions, fake/provider checkout sessions, and unique webhook event ids)
 36. `20261128190000_create_studio_records.sql` (Phases 16–D1: server-owned records for backups, teams and workspace memberships, brands, formats, languages, publishing, API keys, templates, and discovery)
 37. `20261128200000_add_long_form_studio_kind.sql` (Phase 18: `long_form` chapter plans in the server-owned record table, plus project-delete cleanup)
+38. `20261129210000_add_youtube_oauth_kind.sql` (Phase 20: the `youtube_oauth` record kind used by the encrypted channel token store)
 
 Run the compatibility check first. It must return no rows:
 
@@ -613,7 +624,7 @@ fail. Media upload and playback keep working because their R2 ledger writes are 
 answer `503 TRANSCRIPT_STORE_UNAVAILABLE`, while 12A footage ingest and playback remain unaffected. The thirty-first,
 `20261128140000_add_footage_clip_proposals.sql`, is also **not applied**; until it is, proposal reads/generation answer
 `503 CLIP_PROPOSAL_STORE_UNAVAILABLE`, while transcript routes remain unaffected. `npm run verify:sql` proves all
-thirty-seven files locally first and now reports 250/250; the 12B prerequisite checks cover the migration boundary, additive channel column, nullable legacy state, zero/over-limit rejection, immutable revisions, replay/key-reuse behavior, and the pending-attempt guard. The 12C checks cover the revision-pinned row, exact range, warning-array, authenticated-read denial, and append-only grants. The 12D/12E checks cover the new kinds, one-pending-per-proposal rule, 90-second range cap, required manifest, and service-only grants. The Phase 13 checks cover base-version/fingerprint validation, cascade cleanup, browser denial, and the atomic apply function: one revision, applied status at the returned version, stale-project rollback, double-apply refusal, expiry, and missing-plan/browser denials. The credit checks cover the separate customer/promotional/provider-unit totals, reconciliation counts, idempotency, zero rejection, browser denial, and project-delete preservation. The Phase 15 checks cover one subscription per owner, unique provider ids and checkout idempotency keys, unique provider event ids, and browser denial for all three billing tables. The thirty-fifth migration, `20261128180000_create_billing.sql`, is **not applied**; until it is, billing routes answer `503 BILLING_STORE_UNAVAILABLE` while existing project and render routes keep their legacy guards. The studio checks cover owner/kind/key uniqueness, the kind allowlist (including `long_form`), global API-key and invitation digest uniqueness, and browser denial; the thirty-sixth migration, `20261128190000_create_studio_records.sql`, is **not applied**, so the Studio, discovery, backup, publishing, public API, and long-form routes answer `503 STUDIO_STORE_UNAVAILABLE`. The thirty-seventh migration, `20261128200000_add_long_form_studio_kind.sql`, is also **local/unapplied** and must follow migration 36. After applying the first two Phase 9 migrations a PostgREST probe returned `200` for
+thirty-eight files locally; the 12B prerequisite checks cover the migration boundary, additive channel column, nullable legacy state, zero/over-limit rejection, immutable revisions, replay/key-reuse behavior, and the pending-attempt guard. The 12C checks cover the revision-pinned row, exact range, warning-array, authenticated-read denial, and append-only grants. The 12D/12E checks cover the new kinds, one-pending-per-proposal rule, 90-second range cap, required manifest, and service-only grants. The Phase 13 checks cover base-version/fingerprint validation, cascade cleanup, browser denial, and the atomic apply function: one revision, applied status at the returned version, stale-project rollback, double-apply refusal, expiry, and missing-plan/browser denials. The credit checks cover the separate customer/promotional/provider-unit totals, reconciliation counts, idempotency, zero rejection, browser denial, and project-delete preservation. The Phase 15 checks cover one subscription per owner, unique provider ids and checkout idempotency keys, unique provider event ids, and browser denial for all three billing tables. The thirty-fifth migration, `20261128180000_create_billing.sql`, is **not applied**; until it is, billing routes answer `503 BILLING_STORE_UNAVAILABLE` while existing project and render routes keep their legacy guards. The studio checks cover owner/kind/key uniqueness, the kind allowlist (including `long_form`), global API-key and invitation digest uniqueness, and browser denial; the thirty-sixth migration, `20261128190000_create_studio_records.sql`, is **not applied**, so the Studio, discovery, backup, publishing, public API, and long-form routes answer `503 STUDIO_STORE_UNAVAILABLE`. The thirty-seventh migration, `20261128200000_add_long_form_studio_kind.sql`, is also **local/unapplied** and must follow migration 36. The thirty-eighth migration, `20261129210000_add_youtube_oauth_kind.sql`, adds the encrypted YouTube token kind and must follow it as well. After applying the first two Phase 9 migrations a PostgREST probe returned `200` for
 `render_snapshots.kind`, `render_snapshots.media_id`, and `video_usage`.** The Phase 6 catalog was
 checked directly after applying it: `media_metadata.provenance` and its object constraint exist,
 `media_metadata_ready_stock_import_key` is a partial unique index on the owner, project, provider, asset id, and
@@ -709,6 +720,8 @@ needs the Supabase dashboard; the service-role key cannot edit URL configuration
 | `MEDIA_DELETED_RETENTION_MS`, `MEDIA_UNREFERENCED_RETENTION_MS` | Retention windows for deleted rows and unreferenced ready assets. |
 | `MEDIA_SWEEP_INTERVAL_MS` | Background sweep cadence and the minimum gap between opportunistic request-triggered passes (default 60000). `0` turns the background timer off. |
 | `PEXELS_API_KEY`, `PIXABAY_API_KEY` | Stock provider keys. Read only in the Node process; a Pixabay key is sent as a query parameter and is redacted from logs and errors. |
+| `DEEPL_API_KEY`, `DEEPL_API_URL`, `DEEPL_TIMEOUT_MS` | Phase 19 translation. Without a key, language variants use the deterministic fake translator. The URL defaults from the `:fx` suffix and is restricted to the two DeepL API hosts. |
+| `RESEND_API_KEY`, `RESEND_FROM_EMAIL` | Phase 16B invitation email. Both are required; otherwise the invitation route returns a token with `not_configured` and the Team tab shows it for manual delivery. |
 | `WEBHOOK_SWEEP_INTERVAL_MS`, `WEBHOOK_TIMEOUT_MS`, `WEBHOOK_MAX_ATTEMPTS`, `WEBHOOK_RETRY_BASE_MS`, `WEBHOOK_RETRY_MAX_MS` | Phase 21 durable delivery. The sweep interval is 30 seconds by default (0 disables the timer); attempts default to 5 with exponential backoff from 30 seconds up to one hour. |
 | `STOCK_PROVIDER_TIMEOUT_MS`, `STOCK_PAGE_SIZE`, `STOCK_MAX_PAGE`, `STOCK_QUERY_MAX_CHARS` | Provider timeout and search bounds (defaults 8000 ms, 20 results per provider, page 50, 80 characters). |
 | `STOCK_PEXELS_CACHE_SECONDS`, `STOCK_PIXABAY_CACHE_SECONDS` | Durable page-cache windows (defaults 3600 and 86400). Pixabay is never below 86400, the provider's caching requirement. |
@@ -1296,7 +1309,9 @@ key. A replayed checkout id resolves the existing hosted URL from Stripe instead
 minting a second session. Stripe webhooks must carry `stripe-signature`; the
 adapter verifies the HMAC over the timestamp and exact raw body and rejects events
 outside a five-minute window. `checkout.session.completed` maps the session,
-subscription, and customer ids; `invoice.payment_failed` reads the subscription
+subscription, and customer ids; when it reports `payment_status=unpaid`, the checkout
+stays pending until a signed `checkout.session.async_payment_succeeded` applies the same
+mapping. `invoice.payment_failed` reads the subscription
 from either `invoice.subscription` or the 2025-03-31.basil
 `invoice.parent.subscription_details.subscription` location;
 `customer.subscription.updated` syncs the provider status, scheduled
@@ -1319,19 +1334,32 @@ automatic overage charges. Long-form production is gated to Pro and Studio: a
 Creator subscription is refused at plan creation, chapter generation, and
 assembly with `403 BILLING_PLAN_UPGRADE_REQUIRED`, even when an annual Creator
 period still has render credits. Existing Creator plans stay readable, but no
-new long-form work can be added. The catalog remains editable through
+new long-form work can be added. All three gates resolve the project's effective
+owner, so a workspace member's own plan never changes a shared project's
+entitlement; `GET /api/studio/projects/:id/long-form/entitlement` returns that
+owner projection plus `callerOwnsProject` for the panel. Assembly checks
+readiness, plan entitlement, and quota before claiming its owner-scoped
+`job_leases` row (`long-form-assembly:<owner id>`), then renews the claim while
+the provider runs; a second server instance is refused, and a crashed holder's
+lock expires. If the lease store is unreachable, assembly returns `503
+LONG_FORM_ASSEMBLY_UNAVAILABLE` without spending. The catalog remains editable through
 `BILLING_PLANS_JSON`. Tests inject local provider fetch stubs, so no live
 checkout or charge is made. `POST /api/billing/subscription/cancel` first calls Stripe — posting
 `cancel_at_period_end=true` for an active subscription, or `DELETE` for a past-due
 one — and updates local state only after Stripe confirms it; a refused call leaves
 the subscription unchanged and returns the provider error. Migration 35 is **local/unapplied**; live Stripe
-prices, live renewal verification, and the final included allowances are still
+checkout, live renewal verification, and the final included allowances are still
 pending.
 
 ### Fake Studio expansion (Phases 16, 18–21, D1–D5)
 
 `studio_records` is one owner-scoped, server-only record table for the remaining
-fake slices. All external adapters are local and named `fake`:
+slices. Most external adapters are still local deterministic fakes; DeepL translation,
+Resend invitation email, and durable outbound webhooks are opt-in real adapters with
+explicit readiness or fallback behavior. The dashboard
+**Studio** panel exposes **Discover ideas, Brands, Project tools, Team & review,
+Publishing, Developer, and Templates**; the project editor adds a **Review** tab
+for comments and exact-fingerprint approval.
 
 - **16A backups:** `GET /api/studio/projects/:id/backup` exports a schema-1 bundle
   with the project document, every referenced scene/logo media file's bytes as
@@ -1362,7 +1390,11 @@ fake slices. All external adapters are local and named `fake`:
   delete fails; revoking also invalidates pending invitations for that
   member's email, including tokens left behind by failed cleanup. Retrying
   the revoke finishes the cleanup, and a fresh invitation revives the member
-  and is consumed on acceptance. Role checks run before body parsing:
+  and is consumed on acceptance. The **Team & review** tab lists members and
+  pending invitations, creates a one-time invite token, accepts a token as the
+  invited verified user, and revokes access. When both Resend values are configured, creating an invitation
+  emails a `/studio?invite=<token>` link and returns `sent`, `failed`, or `not_configured`; a failed send keeps
+  the one-time token valid for manual delivery. Role checks run before body parsing:
   reviewers are read-only but may comment and approve, editors can change
   content, and only the owner can delete a project or start a provider-spending
   operation (planning, image generation, narration generation, footage
@@ -1384,13 +1416,16 @@ fake slices. All external adapters are local and named `fake`:
   under the new project (clearing any source-project assembly manifest), while deleting a project removes its plan via
   both the app store path and a database trigger. The Project Editor's **Long-form** tab exposes the whole fake flow and
   states that no video is produced.
-- **19 languages:** fake translation variants preserve the original, carry a
-  glossary, report word-based timing, and warn when translated timing is longer
-  than the original scene. No real translation or voice provider is called.
+- **19 languages:** DeepL translates when `DEEPL_API_KEY` is configured; without it the
+  deterministic fake variants preserve the original, carry a glossary, report word-based
+  timing, and warn when translated timing is longer than the original scene. The stored
+  variant records which translator ran. The launch picker exposes only `es`, `fr`, `de`, and
+  `ja`; Portuguese remains deferred. No voice provider is called by language variants.
 - **20 publishing/analytics:** fake account connection, an exact draft preview,
   explicit `confirmed: true` plus the current project fingerprint before posting,
-  stale-draft refusal, and demo analytics with definitions and windows. Nothing
-  auto-publishes after rendering.
+  stale-draft refusal, and demo analytics with definitions and windows. The
+  **Publishing** tab lists recent fake publications and loads those clearly
+  labeled demo analytics. Nothing auto-publishes after rendering.
 - **21 API/templates:** one-time API tokens are stored only as SHA-256 digests;
   scoped `POST /api/public/projects` and `GET /api/public/projects/:id` work for an
   external client, and revoking the key rejects it. Public keys are strictly
@@ -1406,17 +1441,20 @@ fake slices. All external adapters are local and named `fake`:
   keyset-paginated sweep sends the exact stored payload with `Idempotency-Key: job:<id>`,
   retries failed deliveries with exponential backoff, and persists `delivered`, `retrying`,
   or `failed` plus attempts and the last safe error on the public job. Templates strip
-  asset ids and product media, then create independent projects with new scene ids.
+  asset ids and product media, then create independent projects with new scene ids. The **Developer** tab creates and revokes keys,
+  shows a new token and webhook secret once, and documents the public routes.
 - **D1–D5 discovery:** preferences, six demo evidence-backed idea cards, save,
   dismiss, replace, feedback, new-batch refresh, and conversion into an editable
   story project with provenance retained in the idea record. Every card is
   labeled demo; no live trend source, metric, or claim is fabricated.
 
-Migrations 36 and 37 are **local/unapplied** and must be applied in order. Phase 17
+Migrations 36 through 38 are **local/unapplied** and must be applied in order. Phase 17
 (launch audit), Phase 22 (measured load/disaster recovery), and D6 (production
-discovery audit) remain gates that need real journeys, real providers, measured
-load, and an isolated restore environment; they are not product features and are
-not claimed here.
+discovery audit) remain real gates: they need hosted journeys, real providers,
+measured load, and an isolated restore environment. A local, fake-backed version of
+each gate is implemented in `tests/local-gates.test.ts` and runs with
+`npm run verify:local-gates`. Those checks are labeled local and do **not** close the
+hosted gates or claim production readiness.
 
 ### Deletion, references, and retention
 
@@ -1514,7 +1552,7 @@ license: the JSON includes a deduplicated credit list and the per-scene render p
 | Bounded history | **PASS** | `GET /api/projects/:id/revisions` returns the 20 newest summaries, owner-scoped; Settings lists them |
 | Media upload/playback exercised from the UI | **PASS** | UI test covers initiate → direct PUT → complete → scene reference → asset id save → presigned playback; the automated media E2E is 38/38 against hosted Supabase and the real bucket |
 | Document v1 rows remain readable | **PASS** | Migration test reads a stored v1 row, returns v2 with defaults, and saves it back as v2 |
-| Typecheck, unit/UI tests, SQL, and live route suites | **PASS** | `npm run check`; `npm test` 261/261; `verify:sql` 89/89; `verify:stock-live` 8/8; `verify:stock-routes-live` 23/23; `verify:live-routes` 51/51; `verify:r2-live` 8/8; `verify:media-live` 38/38 |
+| Typecheck, unit/UI tests, SQL, and live route suites (Phase 4 acceptance, 2026-11-24) | **PASS** | `npm run check`; `npm test` 261/261 at that acceptance point; `verify:sql` 89/89; `verify:stock-live` 8/8; `verify:stock-routes-live` 23/23; `verify:live-routes` 51/51; `verify:r2-live` 8/8; `verify:media-live` 38/38 |
 | Locks enforced on a direct API write, not just disabled fields | **PASS** | In the real browser, a locked narration edit sent straight to `PUT /api/projects/:id` returned `409 SCENE_FIELD_LOCKED` and left the stored document at the same version and wording |
 | Stale approval cleared by the server on save | **PASS** | Editing approved narration showed **Approval out of date** immediately; saving returned `approved: false` and a null fingerprint at version 6 |
 | Responsive layouts visually reviewed | **PASS** | Real browser at 320, 360, 390, 768, and 1280 px on all six editor tabs: no horizontal overflow. The review found and fixed a 320 px overflow caused by the editor's implicit grid column and the storyboard's fixed 290 px minimum |
@@ -1702,7 +1740,7 @@ a catalog-referenced image through retention until its product is deleted. `test
 product and campaign corrections, claim id stability, reference add/remove/rollback, immutable campaign products, and
 owner-scoped campaign deletion with its concept sets. `tests/catalog-panel.test.tsx` covers creation, generation,
 product and campaign editing, cancelling either edit without a write, unavailable media, and deleting one campaign while
-its sibling and product remain. The full suite is 55 files / 509 tests.
+its sibling and product remain. The full suite is 85 files / 766 tests.
 
 **Catalog UI.** The dashboard's **Open product catalog** button opens `CatalogPanel`: create a product with its
 claims and evidence, prohibited wording, and ready images picked from the account library; create a campaign against a
@@ -2195,7 +2233,7 @@ unsaved changes, no scenes exist, or an export is already running. A refusal fro
 | Hosted schema | **PASS** | `20261126090000_add_video_render_jobs.sql` and `20261126100000_create_video_usage.sql` applied through the Supabase management API on 2026-11-25; a PostgREST probe then returned `200` for `render_snapshots.kind`, `render_snapshots.media_id`, and `video_usage`, where the same reads returned `400` and `404` before. `verify:sql` reports 133/133 locally |
 | Live render | **PASS** | `npm run verify:video-live` on 2026-11-25 against real JSON2Video, hosted Supabase, and the `story-frame` bucket: **18/18**. A two-scene 6-second movie rendered in about a minute: **6 s**, **34 690 bytes**, **1920×1080**, **6 credits consumed**, stored as a ready `video/mp4` asset and played back byte-for-byte from private R2, with the reservation, the ledger settlement, export deletion, and project cleanup all verified. The first run scored 12/18 and found a real bug: JSON2Video delivered from `json2video-cdn1.s3.amazonaws.com`, not the documented `assets.json2video.com`, so the host guard refused the download; it now accepts the provider's CDN buckets and nothing else, with `tests/video-exports.test.ts` covering both the accepted CDN host and a refused foreign host. A repeat run on 2026-11-26 passed 18/18: **6 s**, **34 008 bytes**, **1920×1080**, **6 credits consumed**, byte-identical playback, and the same export and project cleanup |
 | Preview-tab UI | **PASS (DOM + live browser)** | `tests/video-panel.test.tsx`: the credit window and estimate, one `POST` with the saved revision and an idempotency key, the live status, playback of the stored MP4 from a private URL, the failure reason for a failed export, the disabled-with-reason states for unapproved scenes and unsaved changes, and deleting the latest export only after a confirmation that re-reads the list (a pending render cannot be deleted). A disposable hosted account was also driven through the real Preview tab on 2026-11-25: approve two scenes, submit one 6-second render, watch `PENDING · RUNNING` become `READY · DONE` (6 credits used, 0:06, 28 KiB, 1920×1080), play the stored MP4, then delete the project and account |
-| Whole suite | **PASS** | `npm run check` clean, `npm test` 358/358, `npm run verify:sql` 133/133 on 2026-11-25 |
+| Whole suite (historical, 2026-11-25) | **PASS** | `npm run check` clean, `npm test` 358/358 at that acceptance point, `npm run verify:sql` 133/133 |
 | Cancel, subtitles, USD price | **NOT PROVIDED** | There is no provider cancel endpoint, no word timings are requested or inferred, and no credits-to-dollars rate is published; the UI states that a started render cannot be cancelled |
 
 **Stated limits.** One provider; the provider's documented preset resolutions at 25 fps; one copy attempt per export
@@ -2602,9 +2640,9 @@ the accounts it creates at the end, and never deletes an account that existed be
 - The Vite proxy and loopback API are the development loop; production serves the build and `/api` from one process,
   but durable quotas shared across instances, managed secret rotation, and hosted email delivery remain
   missing.
-- The workspace is single-user per project and has no conflict merging: a stale save is refused, the draft is kept,
-  and the caller must load the latest version. Revision restore is explicit and appends a new version (Phase 10);
-  there is still no conflict merging.
+- A project has one owner and optional workspace members (Phase 16B); saves still have no conflict merging: a
+  stale save is refused, the draft is kept, and the caller must load the latest version. Revision restore is
+  explicit and appends a new version (Phase 10); there is still no conflict merging.
 - Automatic scene generation is not implemented: scenes are authored by hand and use uploaded or generated media. Video
   rendering is implemented in Phase 9: the Preview tab submits the saved scene timeline to JSON2Video and stores the
   finished MP4 as a private media asset, and the lip-sync route renders a talking clip or portrait against an audio track
@@ -2641,8 +2679,9 @@ the accounts it creates at the end, and never deletes an account that existed be
   audit reports the orphan object and leaves the decision to the operator.
 - The migrations are verified against a real PostgreSQL engine by `npm run verify:sql`, by the test fakes, and by
   live routes against the configured project. The project is empty again after test cleanup.
-- A workspace is one profile per user, with no shared or multi-user workspace, which matches the isolation
-  requirement. There is no workspace UI yet; the profile is reachable only through the API.
+- Profiles remain one per user. Shared workspaces are supported through team invitations, roles, revocation, and
+  verified-email acceptance; the **Team & review** Studio tab manages members and invitations, while the profile
+  itself remains API-only.
 - Media storage is private but the presigned URL itself is a bearer capability for its lifetime: anyone who obtains
   it can read (or, for an upload ticket, write) that one object until it expires. URLs are therefore short-lived and
   never logged, but they are not revoked early.
@@ -2654,5 +2693,6 @@ the accounts it creates at the end, and never deletes an account that existed be
   a large backlog drains over several intervals, and two processes do not coordinate their passes.
 - Media type detection covers the common container signatures listed above. A valid file in an unlisted format is
   refused rather than guessed at, and an empty or truncated file is treated as unusable.
-- Child routes record what the server is told; they do not call a provider. Nothing yet writes a provider job or a
-  render automatically, and generated render outputs are not yet written to `media_metadata`.
+- Footage and transcript child routes record what the server is told; they do not call a provider. Provider-backed
+  video and lip-sync exports have their own persisted render and media records; no child route starts a render
+  implicitly.
