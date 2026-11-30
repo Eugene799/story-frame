@@ -228,8 +228,8 @@ export function createStripeBillingProvider(input: {
       }
       const form = new URLSearchParams();
       form.set("mode", "subscription");
-      form.set("success_url", `${appOrigin}/?billing=success&checkout=${encodeURIComponent(checkout.checkoutId)}`);
-      form.set("cancel_url", `${appOrigin}/?billing=canceled`);
+      form.set("success_url", `${appOrigin}/app?billing=success&checkout=${encodeURIComponent(checkout.checkoutId)}`);
+      form.set("cancel_url", `${appOrigin}/app?billing=canceled`);
       form.set("client_reference_id", checkout.checkoutId);
       form.set("line_items[0][quantity]", "1");
       form.set("line_items[0][price_data][currency]", "usd");

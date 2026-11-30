@@ -414,7 +414,7 @@ describe("Account flows", () => {
     expect(signUp).toHaveBeenCalledWith({
       email: "new@example.com",
       password: "correct horse battery staple",
-      options: { emailRedirectTo: window.location.origin },
+      options: { emailRedirectTo: `${window.location.origin}/app` },
     });
     expect(screen.getByRole("heading", { name: "Sign in" })).toBeInTheDocument();
   });
@@ -461,7 +461,7 @@ describe("Account flows", () => {
 
     expect(await screen.findByText(/If an account exists for that address/i)).toBeInTheDocument();
     expect(resetPasswordForEmail).toHaveBeenCalledWith("ada@example.com", {
-      redirectTo: window.location.origin,
+      redirectTo: `${window.location.origin}/app`,
     });
   });
 

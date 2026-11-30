@@ -175,7 +175,7 @@ export default function App({ client = supabase, configError = supabaseConfigErr
         password,
         // Send the confirmation link back to this origin instead of relying on
         // the project's Site URL, which is not necessarily the hosted app.
-        options: { emailRedirectTo: window.location.origin },
+        options: { emailRedirectTo: `${window.location.origin}/app` },
       });
       if (error) {
         setAuthError(error.message);
@@ -215,7 +215,7 @@ export default function App({ client = supabase, configError = supabaseConfigErr
 
     try {
       const { error } = await client.auth.resetPasswordForEmail(email.trim(), {
-        redirectTo: window.location.origin,
+        redirectTo: `${window.location.origin}/app`,
       });
       if (error) {
         setAuthError(error.message);

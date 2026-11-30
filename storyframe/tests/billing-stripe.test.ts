@@ -228,6 +228,11 @@ describe("Stripe billing provider", () => {
     expect(form.get("line_items[0][price_data][recurring][interval]")).toBe("month");
     expect(form.get("metadata[owner_id]")).toBe(USER_A.id);
     expect(form.get("subscription_data[metadata][plan_id]")).toBe("creator");
+    // The public landing page now owns `/`; Stripe must return to the workspace.
+    expect(form.get("success_url")).toBe(
+      `https://storyframe.test/app?billing=success&checkout=${encodeURIComponent(body.checkout.id)}`,
+    );
+    expect(form.get("cancel_url")).toBe("https://storyframe.test/app?billing=canceled");
 
     const replay = await apiRequest(
       app.url,
