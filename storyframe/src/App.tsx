@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import type { Session, SupabaseClient } from "@supabase/supabase-js";
 import { getAccessToken } from "./auth";
 import { createAuthThrottle, describeWait } from "./authThrottle";
+import { AccountPanel } from "./components/AccountPanel";
 import { ConnectionTestScreen } from "./components/ConnectionTestScreen";
 import { NewPasswordScreen } from "./components/NewPasswordScreen";
 import { PasswordResetScreen } from "./components/PasswordResetScreen";
@@ -30,7 +31,8 @@ export default function App({ client = supabase, configError = supabaseConfigErr
   const [signingOut, setSigningOut] = useState(false);
   const [workspaceBusy, setWorkspaceBusy] = useState(false);
   const [testBusy, setTestBusy] = useState(false);
-  const requestBusy = workspaceBusy || testBusy;
+  const [accountBusy, setAccountBusy] = useState(false);
+  const requestBusy = workspaceBusy || testBusy || accountBusy;
   const sessionRef = useRef<Session | null>(null);
   // A ref guard, because the busy state only reaches the buttons after a render:
   // two clicks in the same tick would otherwise start two auth requests.
@@ -271,6 +273,18 @@ export default function App({ client = supabase, configError = supabaseConfigErr
    * The workspace found the session gone or expired. Return the user to the
    * sign-in form instead of leaving a screen where every request fails.
    */
+  function handleAccountDeleted() {
+    setRecovering(false);
+    setAuthView("sign-in");
+    sessionRef.current = null;
+    setSession(null);
+    setAuthNotice("Your account and its private data were deleted.");
+    setAuthError(null);
+    // The auth user is gone; clear the local session even if the server is not
+    // reachable for a sign-out call.
+    void client?.auth.signOut({ scope: "local" }).catch(() => {});
+  }
+
   function handleSessionExpired() {
     setRecovering(false);
     setAuthView("sign-in");
@@ -401,6 +415,11 @@ export default function App({ client = supabase, configError = supabaseConfigErr
               </div>
             )}
             <Workspace getAccessToken={accessToken} onBusyChange={setWorkspaceBusy} />
+            <AccountPanel
+              getAccessToken={accessToken}
+              onBusyChange={setAccountBusy}
+              onDeleted={handleAccountDeleted}
+            />
             <details className="dev-harness">
               <summary>Developer connection harness</summary>
               <p className="hint">

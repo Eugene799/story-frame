@@ -14,6 +14,8 @@ export interface FakeR2Object {
 export interface FakeR2Options {
   /** Return a corrupted slice for byte ranges that start past the object head. */
   corruptRanges?: boolean;
+  /** Object keys whose DELETE should fail, for cleanup-failure tests. */
+  failDeleteKeys?: string[];
 }
 
 export interface FakeR2 {
@@ -158,6 +160,10 @@ export async function startFakeR2(
     }
 
     if (request.method === "DELETE") {
+      if (options.failDeleteKeys?.includes(key)) {
+        response.writeHead(500).end();
+        return;
+      }
       objects.delete(key);
       response.writeHead(204).end();
       return;

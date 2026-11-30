@@ -1,4 +1,5 @@
 import type { AiErrorResponse, AiStatusResponse, AiTestSuccess } from "../shared/ai-contract";
+import type { AccountDeleteResponse } from "../shared/account-contract";
 import type { FootageSource } from "../shared/footage-contract";
 import type {
   FootageTranscript,
@@ -1730,6 +1731,49 @@ export async function exportAdConceptVariants(
       headers: { "Idempotency-Key": idempotencyKey },
     },
   );
+}
+
+export async function downloadAccountExport(
+  accessToken: string,
+): Promise<{ blob: Blob; filename: string }> {
+  let response: Response;
+  try {
+    response = await fetch("/api/account/export", {
+      headers: { Authorization: `Bearer ${accessToken}`, Accept: "application/json" },
+    });
+  } catch {
+    throw new AiRequestError("NETWORK_ERROR", "The StoryFrame server could not be reached.", 0);
+  }
+
+  if (!response.ok) {
+    let payload: unknown = null;
+    try {
+      payload = await response.json();
+    } catch {
+      payload = null;
+    }
+    const parsed = payload as AiErrorResponse | null;
+    throw new AiRequestError(
+      parsed?.error?.code ?? "ACCOUNT_EXPORT_FAILED",
+      parsed?.error?.message ?? `The account export could not be downloaded (HTTP ${response.status}).`,
+      response.status,
+    );
+  }
+
+  const disposition = response.headers.get("Content-Disposition") ?? "";
+  const name = /filename="([^"]+)"/.exec(disposition)?.[1] ?? "storyframe-account-export.json";
+  return { blob: await response.blob(), filename: name };
+}
+
+/** Irreversibly deletes the signed-in account after the server verifies the phrase. */
+export async function deleteAccount(
+  accessToken: string,
+  confirmation: string,
+): Promise<AccountDeleteResponse> {
+  return authorizedJson<AccountDeleteResponse>("/api/account/delete", accessToken, {
+    method: "POST",
+    body: { confirmation },
+  });
 }
 
 export interface AiTestOutcome {

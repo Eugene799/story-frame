@@ -110,6 +110,7 @@ export interface FakeSupabase {
   narrationTracks: Record<string, unknown>[];
   narrationUsage: Record<string, unknown>[];
   videoUsage: Record<string, unknown>[];
+  lipsyncExports: Record<string, unknown>[];
   lipsyncUsage: Record<string, unknown>[];
   /** Append-only project R2 operation rows. */
   r2Usage: Record<string, unknown>[];
@@ -221,6 +222,7 @@ export async function startFakeSupabase(
   const narrationTracks: Record<string, unknown>[] = [];
   const narrationUsage: Record<string, unknown>[] = [];
   const videoUsage: Record<string, unknown>[] = [];
+  const lipsyncExports: Record<string, unknown>[] = [];
   const lipsyncUsage: Record<string, unknown>[] = [];
   const r2Usage: Record<string, unknown>[] = [];
   const footageSources: Record<string, unknown>[] = [];
@@ -255,6 +257,7 @@ export async function startFakeSupabase(
     narration_tracks: narrationTracks,
     narration_usage: narrationUsage,
     video_usage: videoUsage,
+    lipsync_exports: lipsyncExports,
     lipsync_usage: lipsyncUsage,
     r2_usage: r2Usage,
     footage_sources: footageSources,
@@ -650,6 +653,42 @@ export async function startFakeSupabase(
   const server = createServer(async (request, response) => {
     try {
       const url = new URL(request.url ?? "/", "http://localhost");
+
+      if (request.method === "DELETE" && url.pathname.startsWith("/auth/v1/admin/users/")) {
+        if (
+          request.headers.apikey !== SERVICE_ROLE_KEY ||
+          request.headers.authorization !== `Bearer ${SERVICE_ROLE_KEY}`
+        ) {
+          sendJson(response, 401, { message: "unauthorized" });
+          return;
+        }
+        const userId = decodeURIComponent(url.pathname.slice("/auth/v1/admin/users/".length));
+        const found = [...users.values()].find((user) => user.id === userId);
+        if (!found) {
+          sendJson(response, 404, { message: "user not found" });
+          return;
+        }
+        for (const [token, user] of users) {
+          if (user.id === userId) users.delete(token);
+        }
+        // Mirrors the auth.users foreign-key cascade for every owner-scoped
+        // table the fake keeps. Shared catalogs and lease rows are untouched.
+        const owned = [
+          ...Object.values(childTables),
+          usage,
+          projects,
+          revisions,
+          profiles,
+        ];
+        for (const table of owned) {
+          for (let position = table.length - 1; position >= 0; position -= 1) {
+            const row = table[position] as Record<string, unknown>;
+            if (row.owner_id === userId || row.user_id === userId) table.splice(position, 1);
+          }
+        }
+        sendJson(response, 200, { id: userId, deleted: true });
+        return;
+      }
 
       if (request.method === "GET" && url.pathname === "/auth/v1/user") {
         if (options.failure === "auth") {
@@ -2055,6 +2094,7 @@ export async function startFakeSupabase(
     narrationTracks,
     narrationUsage,
     videoUsage,
+    lipsyncExports,
     lipsyncUsage,
     r2Usage,
     footageSources,

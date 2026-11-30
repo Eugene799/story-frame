@@ -13,6 +13,13 @@ import type {
   AiUsageRecord,
 } from "../shared/ai-contract";
 import { loadConfig, type AppConfig } from "./config";
+import {
+  ACCOUNT_EXPORT_MAX_BYTES,
+  createSupabaseAccountService,
+  listAccountObjectKeys,
+  parseAccountDeleteRequest,
+  type AccountService,
+} from "./account";
 import { renderLegalPage, type LegalPage } from "./legal";
 import { CATALOG_CHECKED_ON, findModel } from "./models";
 import { OLLAMA_BASE_URL, ProviderError, requestChat } from "./ollama";
@@ -785,6 +792,17 @@ export function createStoryframeServer(options: ServerOptions = {}): Server {
       ? createSupabaseAuth({
           url: config.supabaseUrl,
           publishableKey: config.supabasePublishableKey,
+          timeoutMs: config.authTimeoutMs,
+        })
+      : null;
+
+  // Account export and auth-user deletion use the service role. The user id is
+  // always the verified session id, never a body value.
+  const accountService: AccountService | null =
+    config.supabaseUrl && config.supabaseServiceRoleKey
+      ? createSupabaseAccountService({
+          url: config.supabaseUrl,
+          serviceRoleKey: config.supabaseServiceRoleKey,
           timeoutMs: config.authTimeoutMs,
         })
       : null;
@@ -1921,6 +1939,16 @@ export function createStoryframeServer(options: ServerOptions = {}): Server {
 
     if (path === "/api/profile") {
       await handleProfile(request, response);
+      return;
+    }
+
+    if (path === "/api/account/export") {
+      await handleAccountExport(request, response);
+      return;
+    }
+
+    if (path === "/api/account/delete") {
+      await handleAccountDelete(request, response);
       return;
     }
 
@@ -3782,6 +3810,118 @@ export function createStoryframeServer(options: ServerOptions = {}): Server {
     }
 
     throw new HttpError(404, "NOT_FOUND", "Unknown billing endpoint.");
+  }
+
+  function requireAccount(): AccountService {
+    if (!accountService) {
+      throw new HttpError(
+        503,
+        "ACCOUNT_NOT_CONFIGURED",
+        "The account service is not configured on the server. Set SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY.",
+      );
+    }
+    return accountService;
+  }
+
+  async function handleAccountExport(
+    request: IncomingMessage,
+    response: ServerResponse,
+  ): Promise<void> {
+    if ((request.method ?? "GET") !== "GET") {
+      throw new HttpError(405, "METHOD_NOT_ALLOWED", "Use GET for the account export.");
+    }
+    const user = await authenticate(request);
+    const body = JSON.stringify(await requireAccount().exportData(user), null, 2);
+    if (Buffer.byteLength(body) > ACCOUNT_EXPORT_MAX_BYTES) {
+      throw new HttpError(
+        413,
+        "ACCOUNT_EXPORT_TOO_LARGE",
+        "This account export exceeds the download size limit. Export individual projects instead.",
+      );
+    }
+    const stamp = new Date(now()).toISOString().slice(0, 10);
+    response.writeHead(200, {
+      "Content-Type": "application/json; charset=utf-8",
+      "Content-Length": String(Buffer.byteLength(body)),
+      "Content-Disposition": `attachment; filename="storyframe-account-${stamp}.json"`,
+      "Cache-Control": "no-store",
+      "X-Content-Type-Options": "nosniff",
+    });
+    response.end(body);
+  }
+
+  async function handleAccountDelete(
+    request: IncomingMessage,
+    response: ServerResponse,
+  ): Promise<void> {
+    if ((request.method ?? "GET") !== "POST") {
+      throw new HttpError(405, "METHOD_NOT_ALLOWED", "Use POST for account deletion.");
+    }
+    checkOrigin(request);
+    const user = await authenticate(request);
+    parseAccountDeleteRequest(await readJsonBody(request, 1024));
+    const service = requireAccount();
+
+    // Stop Google access before the encrypted token is deleted. A failed
+    // revocation keeps the account intact so the user can retry.
+    if (youtubeOAuth) {
+      try {
+        await youtubeOAuth.disconnect(user.id);
+      } catch (error) {
+        if (error instanceof ApiError) {
+          throw new HttpError(error.status, error.code, error.message);
+        }
+        throw error;
+      }
+    }
+
+    // Membership rows are owned by the member or the workspace owner, so a
+    // one-sided cascade can leave a stale link in another account. Remove both
+    // sides before the auth user disappears.
+    await service.cleanupWorkspaceLinks(user.id);
+
+    // Stop a renewal before removing the local subscription row. A period-end
+    // cancellation is enough: it prevents the next charge while leaving any
+    // paid time the user already has intact.
+    if (billing) {
+      const state = await billing.state(user.id);
+      if (state.subscription && state.subscription.status !== "canceled") {
+        await billing.cancel(user.id);
+      }
+    }
+
+    // Read every private object before the auth-user delete cascades its rows.
+    // Without the bucket client the bytes cannot be enumerated or removed, so
+    // deleting the auth user would orphan them beyond any user's reach.
+    if (!mediaObjects) {
+      log.error("[account] MEDIA_OBJECTS_NOT_CONFIGURED");
+      throw new HttpError(
+        503,
+        "ACCOUNT_MEDIA_UNAVAILABLE",
+        "Private media storage is not configured, so the account cannot be deleted safely.",
+      );
+    }
+    const objectKeys = await listAccountObjectKeys(mediaObjects, user.id);
+
+    // Delete the private bytes before the account row disappears. A failure here
+    // leaves the account retryable instead of permanently orphaning objects that
+    // no signed-in user can reach. Deletes are idempotent, so a retry finishes
+    // whatever succeeded before the failure.
+    for (const key of objectKeys) {
+      try {
+        await mediaObjects.delete(key);
+      } catch {
+        throw new HttpError(
+          503,
+          "ACCOUNT_MEDIA_UNAVAILABLE",
+          "Private media could not be deleted. Retry after storage is reachable.",
+        );
+      }
+    }
+
+    await service.deleteAuthUser(user.id);
+
+    sendJson(response, 200, { ok: true, deleted: true });
   }
 
   async function handleProfile(request: IncomingMessage, response: ServerResponse): Promise<void> {
