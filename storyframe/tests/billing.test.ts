@@ -17,11 +17,16 @@ import { ACCOUNT_DELETE_CONFIRMATION } from "../shared/account-contract";
 
 const SECRET = "TEST_ONLY_FAKE_BILLING_WEBHOOK_SECRET";
 
-function event(type: string, data: Record<string, unknown>, id = randomUUID()): string {
+function event(
+  type: string,
+  data: Record<string, unknown>,
+  id: string = randomUUID(),
+  createdAt = new Date().toISOString(),
+): string {
   return JSON.stringify({
     id: `evt_${id}`,
     type,
-    created_at: new Date().toISOString(),
+    created_at: createdAt,
     data,
   });
 }
@@ -368,6 +373,138 @@ describe("billing plans and fake checkout", () => {
     });
   });
 
+  it("does not move a canceled subscription back to past_due from a late payment failure", async () => {
+    const checkout = await subscribe(app);
+    const completed = event(
+      "checkout.session.completed",
+      { providerSessionId: `fake_cs_${checkout.checkout.id}` },
+      "late-failure-checkout",
+      "2026-11-30T12:00:00.000Z",
+    );
+    expect((await postWebhook(app, completed)).status).toBe(200);
+    const subscriptionId = String(app.supabase.billingSubscriptions[0]?.provider_subscription_id);
+
+    const deleted = event(
+      "customer.subscription.deleted",
+      { providerSubscriptionId: subscriptionId },
+      "late-failure-deleted",
+      "2026-11-30T13:00:00.000Z",
+    );
+    expect((await postWebhook(app, deleted)).status).toBe(200);
+
+    // Delivered after cancellation but created before it.
+    const late = event(
+      "invoice.payment_failed",
+      { providerSubscriptionId: subscriptionId },
+      "late-failure-event",
+      "2026-11-30T12:30:00.000Z",
+    );
+    expect((await postWebhook(app, late)).status).toBe(200);
+    let response = await apiRequest(app.url, "/api/billing/subscription");
+    expect(((await response.json()) as BillingStateResponse).subscription?.status).toBe("canceled");
+
+    // A failure created after cancellation must not resurrect it either.
+    const after = event(
+      "invoice.payment_failed",
+      { providerSubscriptionId: subscriptionId },
+      "after-cancel-failure",
+      "2026-11-30T14:00:00.000Z",
+    );
+    expect((await postWebhook(app, after)).status).toBe(200);
+    response = await apiRequest(app.url, "/api/billing/subscription");
+    expect(((await response.json()) as BillingStateResponse).subscription?.status).toBe("canceled");
+  });
+
+  it("keeps newer subscription state when older events arrive late", async () => {
+    const checkout = await subscribe(app);
+    const completed = event(
+      "checkout.session.completed",
+      { providerSessionId: `fake_cs_${checkout.checkout.id}` },
+      "stale-order-checkout",
+      "2026-11-30T12:00:00.000Z",
+    );
+    expect((await postWebhook(app, completed)).status).toBe(200);
+    const subscriptionId = String(app.supabase.billingSubscriptions[0]?.provider_subscription_id);
+
+    const newer = event(
+      "customer.subscription.updated",
+      {
+        providerSubscriptionId: subscriptionId,
+        subscriptionStatus: "active",
+        cancelAtPeriodEnd: false,
+        currentPeriodStart: "2026-11-30T14:00:00.000Z",
+        currentPeriodEnd: "2026-12-30T14:00:00.000Z",
+      },
+      "newer-update",
+      "2026-11-30T14:00:00.000Z",
+    );
+    expect((await postWebhook(app, newer)).status).toBe(200);
+
+    const staleFailure = event(
+      "invoice.payment_failed",
+      { providerSubscriptionId: subscriptionId },
+      "stale-failure",
+      "2026-11-30T13:00:00.000Z",
+    );
+    expect((await postWebhook(app, staleFailure)).status).toBe(200);
+
+    const staleUpdate = event(
+      "customer.subscription.updated",
+      {
+        providerSubscriptionId: subscriptionId,
+        subscriptionStatus: "past_due",
+        cancelAtPeriodEnd: true,
+      },
+      "stale-update",
+      "2026-11-30T13:30:00.000Z",
+    );
+    expect((await postWebhook(app, staleUpdate)).status).toBe(200);
+
+    const response = await apiRequest(app.url, "/api/billing/subscription");
+    expect(((await response.json()) as BillingStateResponse).subscription).toMatchObject({
+      status: "active",
+      cancelAtPeriodEnd: false,
+      currentPeriodStart: "2026-11-30T14:00:00.000Z",
+      currentPeriodEnd: "2026-12-30T14:00:00.000Z",
+    });
+  });
+
+  it("processes only one of two concurrent duplicate deliveries", async () => {
+    const checkout = await subscribe(app);
+    const completed = event(
+      "checkout.session.completed",
+      { providerSessionId: `fake_cs_${checkout.checkout.id}` },
+      "concurrent-checkout",
+      "2026-11-30T12:00:00.000Z",
+    );
+    expect((await postWebhook(app, completed)).status).toBe(200);
+    const subscriptionId = String(app.supabase.billingSubscriptions[0]?.provider_subscription_id);
+
+    const raw = event(
+      "customer.subscription.updated",
+      {
+        providerSubscriptionId: subscriptionId,
+        subscriptionStatus: "past_due",
+        cancelAtPeriodEnd: false,
+      },
+      "concurrent-update",
+      "2026-11-30T14:00:00.000Z",
+    );
+    const [first, second] = await Promise.all([postWebhook(app, raw), postWebhook(app, raw)]);
+    const bodies = (await Promise.all([first.json(), second.json()])) as {
+      processed: boolean;
+      duplicate: boolean;
+    }[];
+    expect(bodies.filter((body) => body.duplicate === false)).toHaveLength(1);
+    expect(
+      app.supabase.billingEvents.filter((row) => row.provider_event_id === "evt_concurrent-update"),
+    ).toHaveLength(1);
+    expect(
+      app.supabase.billingEvents.find((row) => row.provider_event_id === "evt_concurrent-update")
+        ?.processed_at,
+    ).not.toBeNull();
+  });
+
   it("acknowledges late events only when their account was actually deleted", async () => {
     // Out-of-order events for a live account keep the 404 so the provider retries.
     const liveEvents = [
@@ -433,6 +570,365 @@ describe("billing plans and fake checkout", () => {
   });
 });
 
+describe("billing webhook concurrency", () => {
+  type SubscriptionRow = Parameters<BillingStore["updateSubscriptionIfNewer"]>[0];
+
+  async function startRaceHarness(
+    providerSubscriptionId: string,
+    hooks: {
+      beforeConditionalWrite?: (row: SubscriptionRow) => Promise<void>;
+      afterConditionalWrite?: (row: SubscriptionRow) => void;
+      afterCanceled?: () => void;
+    } = {},
+  ) {
+    const supabase = await startFakeSupabase();
+    const originalAt = "2026-11-01T00:00:00.000Z";
+    supabase.billingSubscriptions.push({
+      owner_id: USER_A.id,
+      plan_id: "creator",
+      term: "month",
+      status: "active",
+      seats: 1,
+      current_period_start: originalAt,
+      current_period_end: "2026-12-01T00:00:00.000Z",
+      cancel_at_period_end: false,
+      provider: "fake",
+      provider_customer_id: null,
+      provider_subscription_id: providerSubscriptionId,
+      created_at: originalAt,
+      updated_at: originalAt,
+    });
+    const supabaseStore = createSupabaseBillingStore({
+      url: supabase.url,
+      serviceRoleKey: SERVICE_ROLE_KEY,
+      timeoutMs: 5000,
+    });
+    const conditionalWrite = vi.fn(
+      supabaseStore.updateSubscriptionIfNewer.bind(supabaseStore),
+    );
+    let reads = 0;
+    let releaseReads!: () => void;
+    const bothRead = new Promise<void>((resolve) => {
+      releaseReads = resolve;
+    });
+    const store: BillingStore = {
+      ...supabaseStore,
+      // Both handlers must read the subscription before either can write, so
+      // the tests exercise the database condition rather than the read guard.
+      async findSubscriptionByProviderId(id) {
+        const row = await supabaseStore.findSubscriptionByProviderId(id);
+        reads += 1;
+        if (reads === 2) releaseReads();
+        await bothRead;
+        return row;
+      },
+      async upsertSubscription(row) {
+        await supabaseStore.upsertSubscription(row);
+        if (row.status === "canceled") hooks.afterCanceled?.();
+      },
+      async updateSubscriptionIfNewer(row) {
+        await hooks.beforeConditionalWrite?.(row);
+        const applied = await conditionalWrite(row);
+        hooks.afterConditionalWrite?.(row);
+        return applied;
+      },
+    };
+    const service = createBillingService({
+      store,
+      plans: DEFAULT_BILLING_PLANS.map((plan) => ({ ...plan })),
+      provider: createFakeBillingProvider({
+        webhookSecret: SECRET,
+        checkoutBaseUrl: "https://storyframe.test",
+      }),
+      webhookSecret: SECRET,
+    });
+    return { supabase, service, conditionalWrite, close: () => supabase.close() };
+  }
+
+  it("returns a retryable error when another delivery already owns the event", async () => {
+    let release!: () => void;
+    const bothChecked = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let checks = 0;
+    let recorded = false;
+    const existing = {
+      ownerId: USER_A.id,
+      planId: "creator" as const,
+      term: "month" as const,
+      status: "active" as const,
+      seats: 1,
+      currentPeriodStart: "2026-11-01T00:00:00.000Z",
+      currentPeriodEnd: "2026-12-01T00:00:00.000Z",
+      cancelAtPeriodEnd: false,
+      provider: "fake",
+      providerCustomerId: null,
+      providerSubscriptionId: "fake_sub_race",
+      createdAt: "2026-11-01T00:00:00.000Z",
+      updatedAt: "2026-11-01T00:00:00.000Z",
+    };
+    const store: BillingStore = {
+      getSubscription: vi.fn(async () => existing),
+      findSubscriptionByProviderId: vi.fn(async () => existing),
+      findCheckout: vi.fn(async () => null),
+      findCheckoutByKey: vi.fn(async () => null),
+      findCheckoutByProviderSession: vi.fn(async () => null),
+      listPendingCheckouts: vi.fn(async () => []),
+      recordOrphanedProviderSubscription: vi.fn(async () => undefined),
+      isOrphanedProviderSubscription: vi.fn(async () => false),
+      createCheckout: vi.fn(async (checkout) => checkout),
+      completeCheckout: vi.fn(async () => true),
+      upsertSubscription: vi.fn(async () => undefined),
+      updateSubscriptionIfNewer: vi.fn(async () => true),
+      recordEvent: vi.fn(async () => {
+        if (recorded) return false;
+        recorded = true;
+        return true;
+      }),
+      claimEvent: vi.fn(async () => false),
+      eventProcessed: vi.fn(async () => {
+        checks += 1;
+        if (checks === 2) release();
+        await bothChecked;
+        return false;
+      }),
+      markEventProcessed: vi.fn(async () => undefined),
+      renderCreditsSince: vi.fn(async () => 0),
+    };
+    const service = createBillingService({
+      store,
+      plans: DEFAULT_BILLING_PLANS.map((plan) => ({ ...plan })),
+      provider: createFakeBillingProvider({
+        webhookSecret: SECRET,
+        checkoutBaseUrl: "https://storyframe.test",
+      }),
+      webhookSecret: SECRET,
+    });
+    const raw = JSON.stringify({
+      id: "evt_concurrent_race",
+      type: "customer.subscription.updated",
+      created_at: "2026-11-30T14:00:00.000Z",
+      data: {
+        providerSubscriptionId: "fake_sub_race",
+        subscriptionStatus: "past_due",
+      },
+    });
+
+    // Both deliveries pass the processed check; the event row and the claim
+    // must let exactly one apply the state.
+    const results = await Promise.allSettled([
+      service.handleWebhook(raw, signature(raw)),
+      service.handleWebhook(raw, signature(raw)),
+    ]);
+    expect(store.updateSubscriptionIfNewer).toHaveBeenCalledTimes(1);
+    expect(store.markEventProcessed).toHaveBeenCalledTimes(1);
+
+    const rejected = results.filter(
+      (result): result is PromiseRejectedResult => result.status === "rejected",
+    );
+    expect(rejected).toHaveLength(1);
+    expect(rejected[0]?.reason).toMatchObject({
+      status: 503,
+      code: "BILLING_EVENT_IN_PROGRESS",
+    });
+  });
+
+  it("reclaims an unprocessed event after its lease expires", async () => {
+    const existing = {
+      ownerId: USER_A.id,
+      planId: "creator" as const,
+      term: "month" as const,
+      status: "active" as const,
+      seats: 1,
+      currentPeriodStart: "2026-11-01T00:00:00.000Z",
+      currentPeriodEnd: "2026-12-01T00:00:00.000Z",
+      cancelAtPeriodEnd: false,
+      provider: "fake",
+      providerCustomerId: null,
+      providerSubscriptionId: "fake_sub_stuck",
+      createdAt: "2026-11-01T00:00:00.000Z",
+      updatedAt: "2026-11-01T00:00:00.000Z",
+    };
+    const store: BillingStore = {
+      getSubscription: vi.fn(async () => existing),
+      findSubscriptionByProviderId: vi.fn(async () => existing),
+      findCheckout: vi.fn(async () => null),
+      findCheckoutByKey: vi.fn(async () => null),
+      findCheckoutByProviderSession: vi.fn(async () => null),
+      listPendingCheckouts: vi.fn(async () => []),
+      recordOrphanedProviderSubscription: vi.fn(async () => undefined),
+      isOrphanedProviderSubscription: vi.fn(async () => false),
+      createCheckout: vi.fn(async (checkout) => checkout),
+      completeCheckout: vi.fn(async () => true),
+      upsertSubscription: vi.fn(async () => undefined),
+      updateSubscriptionIfNewer: vi.fn(async () => true),
+      recordEvent: vi.fn(async () => false),
+      claimEvent: vi.fn(async () => true),
+      eventProcessed: vi.fn(async () => false),
+      markEventProcessed: vi.fn(async () => undefined),
+      renderCreditsSince: vi.fn(async () => 0),
+    };
+    const service = createBillingService({
+      store,
+      plans: DEFAULT_BILLING_PLANS.map((plan) => ({ ...plan })),
+      provider: createFakeBillingProvider({
+        webhookSecret: SECRET,
+        checkoutBaseUrl: "https://storyframe.test",
+      }),
+      webhookSecret: SECRET,
+      now: () => Date.parse("2026-11-30T15:00:00.000Z"),
+    });
+    const raw = JSON.stringify({
+      id: "evt_stuck_event",
+      type: "customer.subscription.updated",
+      created_at: "2026-11-30T14:00:00.000Z",
+      data: {
+        providerSubscriptionId: "fake_sub_stuck",
+        subscriptionStatus: "past_due",
+      },
+    });
+
+    await expect(service.handleWebhook(raw, signature(raw))).resolves.toEqual({
+      processed: true,
+      duplicate: false,
+    });
+    expect(store.claimEvent).toHaveBeenCalledWith(
+      "evt_stuck_event",
+      "2026-11-30T14:55:00.000Z",
+      "2026-11-30T15:00:00.000Z",
+    );
+    expect(store.updateSubscriptionIfNewer).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not let an older event overwrite a newer one that won the race", async () => {
+    const olderAt = "2026-11-30T13:00:00.000Z";
+    const newerAt = "2026-11-30T14:00:00.000Z";
+    let releaseNewer!: () => void;
+    const newerWritten = new Promise<void>((resolve) => {
+      releaseNewer = resolve;
+    });
+    const { supabase, service, conditionalWrite, close } = await startRaceHarness(
+      "fake_sub_interleaved",
+      {
+        beforeConditionalWrite: async (row) => {
+          // Both handlers already read the old row. Hold the older write until
+          // the newer one has committed, then prove the database filter stops it.
+          if (row.updatedAt === olderAt) await newerWritten;
+        },
+        afterConditionalWrite: (row) => {
+          if (row.updatedAt === newerAt) releaseNewer();
+        },
+      },
+    );
+    try {
+      const newerRaw = JSON.stringify({
+        id: "evt_interleave_newer",
+        type: "customer.subscription.updated",
+        created_at: newerAt,
+        data: {
+          providerSubscriptionId: "fake_sub_interleaved",
+          subscriptionStatus: "past_due",
+          cancelAtPeriodEnd: true,
+          currentPeriodStart: newerAt,
+          currentPeriodEnd: "2026-12-30T14:00:00.000Z",
+        },
+      });
+      const olderRaw = JSON.stringify({
+        id: "evt_interleave_older",
+        type: "customer.subscription.updated",
+        created_at: olderAt,
+        data: {
+          providerSubscriptionId: "fake_sub_interleaved",
+          subscriptionStatus: "active",
+          cancelAtPeriodEnd: false,
+        },
+      });
+
+      await Promise.all([
+        service.handleWebhook(newerRaw, signature(newerRaw)),
+        service.handleWebhook(olderRaw, signature(olderRaw)),
+      ]);
+
+      expect(conditionalWrite).toHaveBeenCalledTimes(2);
+      const stored = supabase.billingSubscriptions.find(
+        (row) => row.provider_subscription_id === "fake_sub_interleaved",
+      );
+      expect(stored).toMatchObject({
+        status: "past_due",
+        cancel_at_period_end: true,
+        current_period_start: newerAt,
+        current_period_end: "2026-12-30T14:00:00.000Z",
+        updated_at: newerAt,
+      });
+      expect(
+        supabase.billingEvents.filter(
+          (row) =>
+            typeof row.provider_event_id === "string" &&
+            row.provider_event_id.startsWith("evt_interleave_"),
+        ),
+      ).toHaveLength(2);
+    } finally {
+      await close();
+    }
+  });
+
+  it("does not let an update newer than a racing deletion resurrect the subscription", async () => {
+    const deletionAt = "2026-11-30T13:00:00.000Z";
+    const updateAt = "2026-11-30T14:00:00.000Z";
+    let releaseDeletion!: () => void;
+    const deletionWritten = new Promise<void>((resolve) => {
+      releaseDeletion = resolve;
+    });
+    const { supabase, service, conditionalWrite, close } = await startRaceHarness(
+      "fake_sub_deletion_race",
+      {
+        beforeConditionalWrite: async () => {
+          // The deletion commits first even though the update event is newer.
+          await deletionWritten;
+        },
+        afterCanceled: () => releaseDeletion(),
+      },
+    );
+    try {
+      const deletionRaw = JSON.stringify({
+        id: "evt_deletion_race",
+        type: "customer.subscription.deleted",
+        created_at: deletionAt,
+        data: { providerSubscriptionId: "fake_sub_deletion_race" },
+      });
+      const updateRaw = JSON.stringify({
+        id: "evt_update_race",
+        type: "customer.subscription.updated",
+        created_at: updateAt,
+        data: {
+          providerSubscriptionId: "fake_sub_deletion_race",
+          subscriptionStatus: "active",
+          cancelAtPeriodEnd: false,
+        },
+      });
+
+      await Promise.all([
+        service.handleWebhook(deletionRaw, signature(deletionRaw)),
+        service.handleWebhook(updateRaw, signature(updateRaw)),
+      ]);
+
+      expect(conditionalWrite).toHaveBeenCalledTimes(1);
+      const stored = supabase.billingSubscriptions.find(
+        (row) => row.provider_subscription_id === "fake_sub_deletion_race",
+      );
+      expect(stored).toMatchObject({
+        status: "canceled",
+        updated_at: deletionAt,
+      });
+      expect(supabase.billingEvents.map((row) => row.provider_event_id)).toEqual(
+        expect.arrayContaining(["evt_deletion_race", "evt_update_race"]),
+      );
+    } finally {
+      await close();
+    }
+  });
+});
+
 describe("billing entitlement guards", () => {
   function guardStore(term: "month" | "year", used: number): BillingStore {
     return {
@@ -462,7 +958,9 @@ describe("billing entitlement guards", () => {
       createCheckout: vi.fn(async (row) => row),
       completeCheckout: vi.fn(async () => true),
       upsertSubscription: vi.fn(async () => undefined),
+      updateSubscriptionIfNewer: vi.fn(async () => true),
       recordEvent: vi.fn(async () => true),
+      claimEvent: vi.fn(async () => false),
       eventProcessed: vi.fn(async () => false),
       markEventProcessed: vi.fn(async () => undefined),
       renderCreditsSince: vi.fn(async () => used),

@@ -29,6 +29,11 @@ interface BillingSubscriptionRow {
   providerCustomerId: string | null;
   providerSubscriptionId: string | null;
   createdAt: string;
+  /**
+   * State version: the provider event's created time for webhook-driven
+   * changes, or the server time for a local action such as cancellation.
+   * Older provider events must not overwrite a newer state.
+   */
   updatedAt: string;
 }
 
@@ -71,7 +76,21 @@ export interface BillingStore {
   createCheckout(row: BillingCheckoutRow): Promise<BillingCheckoutRow>;
   completeCheckout(ownerId: string, checkoutId: string, completedAt: string): Promise<boolean>;
   upsertSubscription(row: BillingSubscriptionRow): Promise<void>;
+  /**
+   * Applies a provider-driven update only when the stored state version is not
+   * newer than `row.updatedAt` and the stored status is not canceled. The
+   * condition and the write are one statement, so a concurrent newer event or
+   * a deletion cannot be overwritten after a read-side check. Returns false
+   * when no row matched.
+   */
+  updateSubscriptionIfNewer(row: BillingSubscriptionRow): Promise<boolean>;
   recordEvent(event: BillingWebhookEvent): Promise<boolean>;
+  /**
+   * Claims an unprocessed event whose last receive/claim time is older than
+   * `receivedBefore` by moving its lease forward. False means another delivery
+   * already owns it, or it has been processed.
+   */
+  claimEvent(eventId: string, receivedBefore: string, receivedAt: string): Promise<boolean>;
   eventProcessed(eventId: string): Promise<boolean>;
   markEventProcessed(eventId: string, processedAt: string): Promise<void>;
   renderCreditsSince(ownerId: string, sinceIso: string): Promise<number>;
@@ -481,6 +500,40 @@ export function createSupabaseBillingStore(input: {
       );
     },
 
+    async updateSubscriptionIfNewer(row) {
+      // `lte` keeps equal-timestamp events eligible so they apply in write
+      // order; the status filter makes cancellation terminal even when the
+      // update itself is newer.
+      const updated = rows(
+        await request(
+          table("billing_subscriptions", {
+            owner_id: `eq.${row.ownerId}`,
+            status: "neq.canceled",
+            updated_at: `lte.${row.updatedAt}`,
+          }),
+          {
+            method: "PATCH",
+            headers: writeHeaders,
+            body: JSON.stringify({
+              plan_id: row.planId,
+              term: row.term,
+              status: row.status,
+              seats: row.seats,
+              current_period_start: row.currentPeriodStart,
+              current_period_end: row.currentPeriodEnd,
+              cancel_at_period_end: row.cancelAtPeriodEnd,
+              provider: row.provider,
+              provider_customer_id: row.providerCustomerId,
+              provider_subscription_id: row.providerSubscriptionId,
+              updated_at: row.updatedAt,
+            }),
+          },
+          "the versioned subscription update",
+        ),
+      );
+      return updated.length > 0;
+    },
+
     async recordEvent(event) {
       const found = rows(
         await request(
@@ -515,6 +568,25 @@ export function createSupabaseBillingStore(input: {
         if (error instanceof ApiError && error.code === "BILLING_STORE_CONFLICT") return false;
         throw error;
       }
+    },
+
+    async claimEvent(eventId, receivedBefore, receivedAt) {
+      const claimed = rows(
+        await request(
+          table("billing_events", {
+            provider_event_id: `eq.${eventId}`,
+            processed_at: "is.null",
+            received_at: `lt.${receivedBefore}`,
+          }),
+          {
+            method: "PATCH",
+            headers: writeHeaders,
+            body: JSON.stringify({ received_at: receivedAt }),
+          },
+          "the billing event claim",
+        ),
+      );
+      return claimed.length > 0;
     },
 
     async eventProcessed(eventId) {
@@ -614,6 +686,22 @@ function nextPeriod(start: number, term: BillingTerm): number {
   return date.getTime();
 }
 
+/** True when a provider event predates the state already stored for it. */
+function eventIsStale(event: BillingWebhookEvent, existing: BillingSubscriptionRow): boolean {
+  const eventAt = Date.parse(event.createdAt);
+  const stateAt = Date.parse(existing.updatedAt);
+  return Number.isFinite(eventAt) && Number.isFinite(stateAt) && eventAt < stateAt;
+}
+
+/** Keeps the stored state version monotonic when an older event is still applied. */
+function laterTimestamp(first: string, second: string): string {
+  const firstAt = Date.parse(first);
+  const secondAt = Date.parse(second);
+  if (!Number.isFinite(firstAt)) return second;
+  if (!Number.isFinite(secondAt)) return first;
+  return secondAt > firstAt ? second : first;
+}
+
 function stringData(event: BillingWebhookEvent, key: string): string {
   const value = event.data[key];
   if (typeof value !== "string" || value.length === 0) {
@@ -636,6 +724,9 @@ function billingStatusData(event: BillingWebhookEvent): BillingStatus | null {
   const value = event.data.subscriptionStatus;
   return value === "active" || value === "past_due" || value === "canceled" ? value : null;
 }
+
+/** A webhook should finish in seconds; a retry may reclaim a stuck delivery after this. */
+const EVENT_PROCESSING_LEASE_MS = 5 * 60 * 1000;
 
 export function createBillingService(input: {
   store: BillingStore;
@@ -812,9 +903,27 @@ export function createBillingService(input: {
     }
     const event = input.provider.verifyWebhook(rawBody, signature);
     if (await input.store.eventProcessed(event.id)) return { processed: true, duplicate: true };
-    await input.store.recordEvent(event);
-
     const at = now();
+    const recorded = await input.store.recordEvent(event);
+    if (!recorded) {
+      // A concurrent delivery may already own this row. Reclaim it only after
+      // the previous attempt is old enough to have died; otherwise this is a
+      // duplicate and must not apply the event a second time.
+      const claimed = await input.store.claimEvent(
+        event.id,
+        new Date(at - EVENT_PROCESSING_LEASE_MS).toISOString(),
+        new Date(at).toISOString(),
+      );
+      if (!claimed) {
+        if (await input.store.eventProcessed(event.id)) return { processed: true, duplicate: true };
+        throw new ApiError(
+          503,
+          "BILLING_EVENT_IN_PROGRESS",
+          "The billing event is already being processed; retry it.",
+        );
+      }
+    }
+
     const isCheckoutCompletion =
       event.type === "checkout.session.completed" ||
       event.type === "checkout.session.async_payment_succeeded";
@@ -899,7 +1008,7 @@ export function createBillingService(input: {
             providerSubscriptionId:
               providerSubscriptionId ?? (fake ? `fake_sub_${checkout.ownerId}_${checkout.id}` : null),
             createdAt: existing?.createdAt ?? new Date(at).toISOString(),
-            updatedAt: new Date(at).toISOString(),
+            updatedAt: laterTimestamp(existing?.updatedAt ?? event.createdAt, event.createdAt),
           });
         }
       }
@@ -909,7 +1018,18 @@ export function createBillingService(input: {
       if (!existing) {
         return acknowledgeUnknownSubscription(event, at, providerSubscriptionId);
       }
-      await input.store.upsertSubscription({ ...existing, status: "past_due", updatedAt: new Date(at).toISOString() });
+      // Cancellation is terminal, and an older failure must not overwrite a
+      // newer active/past-due state. Acknowledging without applying still marks
+      // the event processed so the provider stops retrying it.
+      if (existing.status !== "canceled" && !eventIsStale(event, existing)) {
+        // The conditional write is authoritative: a newer event can win after
+        // this read, and then this older update applies zero rows.
+        await input.store.updateSubscriptionIfNewer({
+          ...existing,
+          status: "past_due",
+          updatedAt: event.createdAt,
+        });
+      }
     } else if (event.type === "customer.subscription.updated") {
       const providerSubscriptionId = stringData(event, "providerSubscriptionId");
       const existing = await input.store.findSubscriptionByProviderId(providerSubscriptionId);
@@ -920,8 +1040,8 @@ export function createBillingService(input: {
       // subscription must not restore an entitlement that already ended. Every
       // other update syncs the provider's status, scheduled cancellation, and
       // billing period (renewals move the period start, which resets metering).
-      if (existing.status !== "canceled") {
-        await input.store.upsertSubscription({
+      if (existing.status !== "canceled" && !eventIsStale(event, existing)) {
+        await input.store.updateSubscriptionIfNewer({
           ...existing,
           status: billingStatusData(event) ?? existing.status,
           cancelAtPeriodEnd:
@@ -930,7 +1050,7 @@ export function createBillingService(input: {
             optionalStringData(event, "currentPeriodStart") ?? existing.currentPeriodStart,
           currentPeriodEnd:
             optionalStringData(event, "currentPeriodEnd") ?? existing.currentPeriodEnd,
-          updatedAt: new Date(at).toISOString(),
+          updatedAt: event.createdAt,
         });
       }
     } else if (event.type === "customer.subscription.deleted") {
@@ -943,7 +1063,7 @@ export function createBillingService(input: {
         ...existing,
         status: "canceled",
         cancelAtPeriodEnd: false,
-        updatedAt: new Date(at).toISOString(),
+        updatedAt: laterTimestamp(existing.updatedAt, event.createdAt),
       });
     }
 

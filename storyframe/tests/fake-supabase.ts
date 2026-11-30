@@ -1711,6 +1711,8 @@ export async function startFakeSupabase(
                 if (String(value ?? "") !== raw.slice(3)) return false;
               } else if (raw.startsWith("lt.")) {
                 if (value === null || value === undefined || String(value) >= raw.slice(3)) return false;
+              } else if (raw.startsWith("lte.")) {
+                if (value === null || value === undefined || String(value) > raw.slice(4)) return false;
               } else if (raw.startsWith("gt.")) {
                 if (value === null || value === undefined || String(value) <= raw.slice(3)) return false;
               } else if (raw.startsWith("gte.")) {
@@ -1759,6 +1761,15 @@ export async function startFakeSupabase(
                 data.some((row) => row.owner_id === body.owner_id && row.status === "pending")
               ) {
                 sendJson(response, 409, { code: "23505", message: "duplicate pending generation" });
+                return;
+              }
+
+              // Mirrors billing_events_provider_event_key: one row per provider event.
+              if (
+                table === "billing_events" &&
+                data.some((row) => row.provider_event_id === body.provider_event_id)
+              ) {
+                sendJson(response, 409, { code: "23505", message: "duplicate billing event id" });
                 return;
               }
 
