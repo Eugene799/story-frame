@@ -3,11 +3,14 @@ import type {
   BillingCheckout,
   BillingCheckoutRequest,
   BillingCheckoutResponse,
+  BillingDriftDifference,
+  BillingDriftSnapshot,
   BillingPlan,
   BillingPlanId,
   BillingStateResponse,
   BillingStatus,
   BillingSubscription,
+  BillingSubscriptionDriftReport,
   BillingTerm,
 } from "../shared/billing-contract";
 import type { LongFormEntitlement } from "../shared/longform-contract";
@@ -129,6 +132,8 @@ export interface BillingService {
   readonly webhookSignatureHeader: string;
   plans(): BillingPlan[];
   state(ownerId: string): Promise<BillingStateResponse>;
+  /** Read-only comparison of the stored subscription with the provider. */
+  checkSubscriptionDrift(ownerId: string): Promise<BillingSubscriptionDriftReport>;
   createCheckout(
     ownerId: string,
     input: BillingCheckoutRequest,
@@ -698,6 +703,78 @@ function nextPeriod(start: number, term: BillingTerm): number {
   return date.getTime();
 }
 
+/**
+ * Checkout completion records the event time as the first local period, while
+ * Stripe records the subscription's own start a few seconds away. Ignore that
+ * small skew, but report a real renewal or period mismatch.
+ */
+const PERIOD_DRIFT_TOLERANCE_MS = 5 * 60 * 1000;
+
+function driftSnapshot(value: {
+  livemode: boolean;
+  status: BillingStatus;
+  planId: BillingPlanId | null;
+  term: BillingTerm | null;
+  seats: number | null;
+  currentPeriodStart: string;
+  currentPeriodEnd: string;
+  cancelAtPeriodEnd: boolean;
+}): BillingDriftSnapshot {
+  return {
+    livemode: value.livemode,
+    status: value.status,
+    planId: value.planId,
+    term: value.term,
+    seats: value.seats,
+    currentPeriodStart: value.currentPeriodStart,
+    currentPeriodEnd: value.currentPeriodEnd,
+    cancelAtPeriodEnd: value.cancelAtPeriodEnd,
+  };
+}
+
+function periodMatches(local: string, remote: string): boolean {
+  const localAt = Date.parse(local);
+  const remoteAt = Date.parse(remote);
+  if (!Number.isFinite(localAt) || !Number.isFinite(remoteAt)) return local === remote;
+  return Math.abs(localAt - remoteAt) <= PERIOD_DRIFT_TOLERANCE_MS;
+}
+
+function compareDrift(
+  local: BillingDriftSnapshot,
+  remote: BillingDriftSnapshot,
+): BillingDriftDifference[] {
+  const differences: BillingDriftDifference[] = [];
+  const add = (
+    field: BillingDriftDifference["field"],
+    localValue: BillingDriftDifference["local"],
+    providerValue: BillingDriftDifference["provider"],
+  ) => {
+    if (localValue !== providerValue) {
+      differences.push({ field, local: localValue, provider: providerValue });
+    }
+  };
+  add("status", local.status, remote.status);
+  add("planId", local.planId, remote.planId);
+  add("term", local.term, remote.term);
+  add("seats", local.seats, remote.seats);
+  add("cancelAtPeriodEnd", local.cancelAtPeriodEnd, remote.cancelAtPeriodEnd);
+  if (!periodMatches(local.currentPeriodStart, remote.currentPeriodStart)) {
+    differences.push({
+      field: "currentPeriodStart",
+      local: local.currentPeriodStart,
+      provider: remote.currentPeriodStart,
+    });
+  }
+  if (!periodMatches(local.currentPeriodEnd, remote.currentPeriodEnd)) {
+    differences.push({
+      field: "currentPeriodEnd",
+      local: local.currentPeriodEnd,
+      provider: remote.currentPeriodEnd,
+    });
+  }
+  return differences;
+}
+
 /** True when a provider event predates the state already stored for it. */
 function eventIsStale(event: BillingWebhookEvent, existing: BillingSubscriptionRow): boolean {
   const eventAt = Date.parse(event.createdAt);
@@ -777,6 +854,109 @@ export function createBillingService(input: {
         renderCreditsLimit: renderCreditsPerPeriod(plan, row.term),
       },
       fakeProvider: input.provider.name === "fake",
+    };
+  }
+
+  async function checkSubscriptionDrift(
+    ownerId: string,
+  ): Promise<BillingSubscriptionDriftReport> {
+    const checkedAt = new Date(now()).toISOString();
+    const retrieve = input.provider.retrieveSubscription;
+    if (!retrieve) {
+      throw new ApiError(
+        409,
+        "BILLING_DRIFT_UNSUPPORTED",
+        "This billing provider cannot check subscription drift.",
+      );
+    }
+    const row = await input.store.getSubscription(ownerId);
+    const base = {
+      ok: true as const,
+      checkedAt,
+      provider: input.provider.name,
+      subscriptionId: row?.providerSubscriptionId || null,
+    };
+    if (!row) {
+      return {
+        ...base,
+        checked: false,
+        drift: false,
+        reason: "no_subscription",
+        differences: [],
+        local: null,
+        remote: null,
+      };
+    }
+    if (row.provider !== input.provider.name) {
+      throw new ApiError(
+        409,
+        "BILLING_PROVIDER_MISMATCH",
+        "This subscription belongs to a different payment provider and cannot be checked here.",
+      );
+    }
+    const local = driftSnapshot(row);
+    if (!row.providerSubscriptionId) {
+      log.error("[billing] BILLING_SUBSCRIPTION_DRIFT subscription=unlinked fields=provider_subscription_id");
+      return {
+        ...base,
+        checked: false,
+        drift: true,
+        reason: "unlinked",
+        differences: [],
+        local,
+        remote: null,
+      };
+    }
+    const remoteValue = await retrieve.call(input.provider, row.providerSubscriptionId);
+    if (!remoteValue) {
+      log.error(
+        `[billing] BILLING_SUBSCRIPTION_DRIFT subscription=${row.providerSubscriptionId} fields=provider_missing`,
+      );
+      return {
+        ...base,
+        checked: true,
+        drift: true,
+        reason: "provider_missing",
+        differences: [],
+        local,
+        remote: null,
+      };
+    }
+    const remote = driftSnapshot(remoteValue);
+    if (remote.livemode !== local.livemode) {
+      const differences: BillingDriftDifference[] = [
+        { field: "livemode", local: local.livemode, provider: remote.livemode },
+      ];
+      log.error(
+        `[billing] BILLING_SUBSCRIPTION_DRIFT subscription=${row.providerSubscriptionId} fields=livemode`,
+      );
+      return {
+        ...base,
+        checked: true,
+        drift: true,
+        reason: "mode_mismatch",
+        differences,
+        local,
+        remote,
+      };
+    }
+    const differences = compareDrift(local, remote);
+    const drift = differences.length > 0;
+    if (drift) {
+      log.error(
+        `[billing] BILLING_SUBSCRIPTION_DRIFT subscription=${row.providerSubscriptionId} fields=${differences
+          .map((difference) => difference.field)
+          .join(",")}`,
+      );
+    }
+    return {
+      ...base,
+      checked: true,
+      drift,
+      reason: null,
+      differences,
+      local,
+      remote,
     };
   }
 
@@ -1290,6 +1470,7 @@ export function createBillingService(input: {
     webhookSignatureHeader: input.provider.webhookSignatureHeader,
     plans: () => input.plans,
     state,
+    checkSubscriptionDrift,
     createCheckout,
     handleWebhook,
     completeFakeCheckout,

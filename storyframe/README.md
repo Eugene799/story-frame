@@ -1341,7 +1341,9 @@ and requires `BILLING_WEBHOOK_SECRET`; `stripe` uses Checkout Sessions and requi
 `STRIPE_SECRET_KEY`, `STRIPE_WEBHOOK_SECRET`, and `APP_ORIGIN`. There is no implicit
 fallback from `stripe` to the fake adapter. `GET /api/billing/plans` and
 `GET /api/billing/subscription` return the public plan/subscription projection;
-`POST /api/billing/checkout` requires an `Idempotency-Key` and returns the exact
+`GET /api/billing/subscription/drift` performs a read-only, mode-aware comparison
+of the stored subscription with Stripe and reports differences without repairing
+or writing state; `POST /api/billing/checkout` requires an `Idempotency-Key` and returns the exact
 amount before work starts. A second checkout is refused with
 `409 BILLING_SUBSCRIPTION_ACTIVE` while a subscription is still in effect. If one
 completes anyway, the stored provider subscription id is kept and the duplicate is

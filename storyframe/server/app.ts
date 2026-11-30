@@ -3796,6 +3796,14 @@ export function createStoryframeServer(options: ServerOptions = {}): Server {
       return;
     }
 
+    if (path === "/api/billing/subscription/drift") {
+      if (method !== "GET") {
+        throw new HttpError(405, "METHOD_NOT_ALLOWED", "Use GET for the subscription drift check.");
+      }
+      sendJson(response, 200, await service.checkSubscriptionDrift(user.id));
+      return;
+    }
+
     if (path === "/api/billing/checkout") {
       if (method !== "POST") throw new HttpError(405, "METHOD_NOT_ALLOWED", "Use POST for checkout.");
       const input = parseBillingCheckoutRequest(await readJsonBody(request, PROJECT_LIMITS.bodyBytes));

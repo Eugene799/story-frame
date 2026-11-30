@@ -6,9 +6,11 @@ import type {
   BillingProvider,
   BillingProviderCheckoutRef,
   BillingProviderSession,
+  BillingProviderSubscription,
   BillingSubscriptionCancelResult,
   BillingWebhookEvent,
 } from "./billing-provider";
+import type { BillingPlanId, BillingTerm } from "../shared/billing-contract";
 
 /**
  * Stripe Checkout + signed webhook adapter. This does not use a browser SDK and
@@ -109,6 +111,29 @@ function invoiceSubscriptionId(object: Record<string, unknown>): string | null {
     if (current) return current;
   }
   return optionalId(object.subscription);
+}
+
+function metadataValue(payload: Record<string, unknown>, key: string): string | null {
+  if (!isRecord(payload.metadata)) return null;
+  const value = payload.metadata[key];
+  return typeof value === "string" && value.length > 0 ? value : null;
+}
+
+function metadataPlanId(payload: Record<string, unknown>): BillingPlanId | null {
+  const value = metadataValue(payload, "plan_id");
+  return value === "creator" || value === "pro" || value === "studio" ? value : null;
+}
+
+function metadataTerm(payload: Record<string, unknown>): BillingTerm | null {
+  const value = metadataValue(payload, "term");
+  return value === "month" || value === "year" ? value : null;
+}
+
+function metadataSeats(payload: Record<string, unknown>): number | null {
+  const value = metadataValue(payload, "seats");
+  if (!value || !/^\d+$/.test(value)) return null;
+  const parsed = Number(value);
+  return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : null;
 }
 
 /** Maps Stripe's subscription statuses onto the three local entitlement states. */
@@ -233,7 +258,17 @@ export function createStripeBillingProvider(input: {
   const now = input.now ?? (() => Date.now());
   const appOrigin = input.appOrigin.replace(/\/+$/, "");
 
-  async function stripeRequest(path: string, init: RequestInit): Promise<Record<string, unknown>> {
+  async function stripeRequest(path: string, init: RequestInit): Promise<Record<string, unknown>>;
+  async function stripeRequest(
+    path: string,
+    init: RequestInit,
+    allowNotFound: true,
+  ): Promise<Record<string, unknown> | null>;
+  async function stripeRequest(
+    path: string,
+    init: RequestInit,
+    allowNotFound = false,
+  ): Promise<Record<string, unknown> | null> {
     let response: Response;
     try {
       response = await fetchImpl(`${STRIPE_API}${path}`, {
@@ -245,6 +280,7 @@ export function createStripeBillingProvider(input: {
     }
     const payload: unknown = await response.json().catch(() => null);
     if (!response.ok) {
+      if (allowNotFound && response.status === 404) return null;
       throw new ApiError(
         502,
         "BILLING_PROVIDER_FAILED",
@@ -348,6 +384,69 @@ export function createStripeBillingProvider(input: {
         throw new ApiError(502, "BILLING_PROVIDER_FAILED", "The payment provider returned an insecure checkout URL.");
       }
       return checkoutUrl;
+    },
+
+    async retrieveSubscription(
+      providerSubscriptionId: string,
+    ): Promise<BillingProviderSubscription | null> {
+      const payload = await stripeRequest(
+        `/subscriptions/${encodeURIComponent(providerSubscriptionId)}`,
+        {
+          method: "GET",
+          headers: { Authorization: `Bearer ${input.secretKey}` },
+        },
+        true,
+      );
+      if (!payload) return null;
+      const id = stringField(
+        payload,
+        "id",
+        "The payment provider did not return the subscription id.",
+      );
+      if (id !== providerSubscriptionId) {
+        throw new ApiError(
+          502,
+          "BILLING_PROVIDER_FAILED",
+          "The payment provider returned a different subscription id.",
+        );
+      }
+      const status = subscriptionStatusFor(
+        stringField(payload, "status", "The payment provider did not return the subscription status."),
+      );
+      if (!status) {
+        throw new ApiError(
+          502,
+          "BILLING_PROVIDER_FAILED",
+          "The payment provider returned an unknown subscription status.",
+        );
+      }
+      const periods = subscriptionPeriods(payload);
+      if (!periods.start || !periods.end) {
+        throw new ApiError(
+          502,
+          "BILLING_PROVIDER_FAILED",
+          "The payment provider did not return the subscription period.",
+        );
+      }
+      return {
+        providerSubscriptionId: id,
+        livemode: booleanField(
+          payload,
+          "livemode",
+          "The payment provider did not return the subscription mode.",
+        ),
+        status,
+        cancelAtPeriodEnd: booleanField(
+          payload,
+          "cancel_at_period_end",
+          "The payment provider did not return the scheduled cancellation state.",
+        ),
+        currentPeriodStart: periods.start,
+        currentPeriodEnd: periods.end,
+        planId: metadataPlanId(payload),
+        term: metadataTerm(payload),
+        seats: metadataSeats(payload),
+      };
     },
 
     async closeCheckout(providerSessionId: string): Promise<BillingCheckoutCloseResult> {

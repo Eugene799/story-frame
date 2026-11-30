@@ -1,4 +1,4 @@
-import type { BillingPlanId, BillingTerm } from "../shared/billing-contract";
+import type { BillingPlanId, BillingStatus, BillingTerm } from "../shared/billing-contract";
 
 /**
  * The payment-provider seam. Implementations are selected explicitly at
@@ -55,12 +55,35 @@ export interface BillingWebhookEvent {
   data: Record<string, unknown>;
 }
 
+/**
+ * Normalized authoritative subscription state for reconciliation. The mode is
+ * part of the object, not inferred from the key, because a key can be switched
+ * while old rows remain in the other mode.
+ */
+export interface BillingProviderSubscription {
+  providerSubscriptionId: string;
+  livemode: boolean;
+  status: BillingStatus;
+  cancelAtPeriodEnd: boolean;
+  currentPeriodStart: string;
+  currentPeriodEnd: string;
+  planId: BillingPlanId | null;
+  term: BillingTerm | null;
+  seats: number | null;
+}
+
 export interface BillingProvider {
   readonly name: string;
   readonly webhookSignatureHeader: string;
   createCheckout(input: BillingCheckoutInput): Promise<BillingProviderSession>;
   /** Resolves the hosted checkout URL for a replay, including a provider read. */
   checkoutUrl(checkout: BillingProviderCheckoutRef): Promise<string>;
+  /**
+   * Reads authoritative subscription state for a read-only drift check. Null
+   * means the provider has no such subscription. Implementations must return
+   * `livemode` so test and live objects are never compared as one namespace.
+   */
+  retrieveSubscription?(providerSubscriptionId: string): Promise<BillingProviderSubscription | null>;
   /**
    * Stops the provider subscription: at the end of the paid period by default,
    * or immediately when `immediate` is set. Resolves only after the provider
