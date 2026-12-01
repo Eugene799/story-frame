@@ -25,8 +25,9 @@ provider and every card stays demo-labeled.
   logs one reason-only startup warning; a missing migration 41 fails closed at the
   first reservation.
 - `GET /api/studio/discover` is read-only. An absent or expired current batch
-  returns `needsBatch: true` with no cards; only `POST
-  /api/studio/discover/refresh` reserves quota and creates a batch.
+  returns `needsBatch: true` with no cards; saving preferences reloads this GET
+  and never creates a batch. Only `POST /api/studio/discover/refresh` reserves
+  quota and creates a batch.
 - `server/youtube-data.ts` — injected `search.list`/`videos.list` client. It refuses
   any value that is not a 39-character `AIza` Data API key, so the OAuth secret
   currently stored under `YOUTUBE_DATA_API_KEY` cannot be sent to Google.

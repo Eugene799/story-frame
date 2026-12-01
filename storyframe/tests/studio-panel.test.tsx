@@ -211,6 +211,13 @@ const DISCOVERY: DiscoveryStateResponse = {
   ],
 };
 
+const NEEDS_BATCH: DiscoveryStateResponse = {
+  ...DISCOVERY,
+  needsBatch: true,
+  staleBatch: true,
+  ideas: [],
+};
+
 describe("StudioPanel fake expansion", () => {
   beforeEach(() => {
     apiMocks.listProjects.mockResolvedValue([PROJECT]);
@@ -257,6 +264,27 @@ describe("StudioPanel fake expansion", () => {
     expect(screen.getByText("Demo discovery: live YouTube quota is not used.")).toBeTruthy();
     expect(apiMocks.listProjects).toHaveBeenCalledWith("token");
     expect(apiMocks.getDiscovery).toHaveBeenCalledWith("token", "short");
+  });
+
+  it("saves preferences through the read-only load and shows needsBatch", async () => {
+    apiMocks.putDiscoveryPreferences.mockResolvedValue(DISCOVERY.preferences);
+    render(<StudioPanel getAccessToken={async () => "token"} />);
+    await screen.findByText("The three-minute coffee ritual");
+
+    apiMocks.getDiscovery.mockResolvedValue(NEEDS_BATCH);
+    fireEvent.click(screen.getByRole("button", { name: "Edit preferences" }));
+    fireEvent.click(screen.getByRole("button", { name: "Save preferences" }));
+
+    await waitFor(() => expect(apiMocks.putDiscoveryPreferences).toHaveBeenCalledWith("token", DISCOVERY.preferences));
+    await waitFor(() => expect(apiMocks.getDiscovery).toHaveBeenCalledTimes(2));
+    expect(apiMocks.refreshDiscovery).not.toHaveBeenCalled();
+    expect(
+      await screen.findByText("Preferences saved. No batch was generated; use Generate new ideas when ready."),
+    ).toBeTruthy();
+    expect(
+      screen.getByText("No batch is ready. Use Generate new ideas when you are ready to spend quota."),
+    ).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Generate new ideas" })).toBeTruthy();
   });
 
   it("loads brands when the brands tab opens", async () => {

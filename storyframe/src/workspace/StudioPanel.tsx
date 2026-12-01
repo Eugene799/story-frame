@@ -274,12 +274,11 @@ export function StudioPanel({ getAccessToken, onBusyChange, onProjectCreated }: 
     await withBusy(async () => {
       const token = await getAccessToken();
       await putDiscoveryPreferences(token, preferences);
-      // Saving is an explicit action, so the paid batch is created through the
-      // refresh route rather than the read-only discovery GET.
-      const state = await refreshDiscovery(token, format);
-      setDiscovery(state);
+      // Saving must not spend quota, even when the old batch is invalid. Reload
+      // the read-only state and leave generation to the explicit action.
+      await loadDiscovery();
       setEditingPreferences(false);
-      setNotice("Preferences saved. New ideas generated; saved ideas remain.");
+      setNotice("Preferences saved. No batch was generated; use Generate new ideas when ready.");
     });
   }
 
@@ -888,7 +887,11 @@ export function StudioPanel({ getAccessToken, onBusyChange, onProjectCreated }: 
           )}
 
           {!discovery?.needsPreferences && discovery?.ideas.length === 0 && (
-            <p className="empty-state">No cards in this batch. Generate new ideas or change preferences.</p>
+            <p className="empty-state">
+              {discovery.needsBatch
+                ? "No batch is ready. Use Generate new ideas when you are ready to spend quota."
+                : "No cards in this batch. Generate new ideas or change preferences."}
+            </p>
           )}
 
           {showSaved && (
