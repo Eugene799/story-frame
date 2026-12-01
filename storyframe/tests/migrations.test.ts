@@ -11,6 +11,7 @@ const YOUTUBE_OAUTH_MIGRATION = "20261129210000_add_youtube_oauth_kind.sql";
 const BILLING_ORPHANED_MIGRATION =
   "20261130120000_create_billing_orphaned_subscriptions.sql";
 const BILLING_LIVEMODE_MIGRATION = "20261130130000_add_billing_livemode.sql";
+const YOUTUBE_QUOTA_MIGRATION = "20261201120000_add_youtube_quota_ledger.sql";
 
 const USER_A = "11111111-1111-4111-8111-111111111111";
 const USER_B = "22222222-2222-4222-8222-222222222222";
@@ -112,7 +113,7 @@ describe("migration discovery", () => {
 
 describe("studio migration upgrade path", () => {
   it(
-    "applies migrations 36 through 40 over rows seeded at migration 35",
+    "applies migrations 36 through 41 over rows seeded at migration 35",
     async () => {
       const migrations = listMigrations();
       const studioAt = migrations.indexOf(STUDIO_MIGRATION);
@@ -303,6 +304,69 @@ describe("studio migration upgrade path", () => {
         ]);
         expect(await count(db, "billing_subscriptions", "livemode = false")).toBe(1);
         expect(await count(db, "billing_checkout_sessions", "livemode = false")).toBe(1);
+
+        // Migration 41 adds the service-only Pacific-Time quota ledger. Its
+        // function must enforce the daily bucket in one statement so two server
+        // instances cannot both take the last unit.
+        const quotaMigration = upgradeMigrations.shift()!;
+        await db.exec(readFileSync(join(MIGRATIONS_DIR, quotaMigration), "utf8"));
+        expect(quotaMigration).toBe(YOUTUBE_QUOTA_MIGRATION);
+        expect(await tableExists(db, "public.youtube_quota_ledger")).toBe(true);
+
+        const reserve = async (
+          day: string,
+          bucket: string,
+          units: number,
+          limit: number,
+        ): Promise<number | null> =>
+          (
+            await as<{ reserved: number | null }>(
+              db,
+              "service_role",
+              null,
+              "select public.reserve_youtube_quota($1::date, $2, $3, $4) as reserved",
+              [day, bucket, units, limit],
+            )
+          )[0]?.reserved ?? null;
+
+        expect(await reserve("2026-12-01", "search", 1, 2)).toBe(1);
+        expect(await reserve("2026-12-01", "search", 1, 2)).toBe(2);
+        expect(await reserve("2026-12-01", "search", 1, 2)).toBeNull();
+        expect(
+          await count(
+            db,
+            "youtube_quota_ledger",
+            "day = '2026-12-01' and bucket = 'search' and used = 2",
+          ),
+        ).toBe(1);
+
+        // A reservation larger than the whole bucket is refused on a fresh day
+        // instead of inserting an over-limit row.
+        expect(await reserve("2026-12-01", "units", 20_000, 10_000)).toBeNull();
+        expect(await count(db, "youtube_quota_ledger", "bucket = 'units'")).toBe(0);
+        // The next Pacific day starts a new bucket.
+        expect(await reserve("2026-12-02", "search", 1, 2)).toBe(1);
+
+        expect(
+          (
+            await as<{ allowed: boolean }>(
+              db,
+              "service_role",
+              null,
+              `select has_function_privilege(
+                 'authenticated',
+                 'public.reserve_youtube_quota(date, text, integer, integer)',
+                 'execute'
+               ) as allowed`,
+            )
+          )[0].allowed,
+        ).toBe(false);
+        expect(
+          await errorCode(() =>
+            as(db, "authenticated", USER_A, "select count(*) from public.youtube_quota_ledger"),
+          ),
+        ).toBe("42501");
+
         expect(upgradeMigrations).toEqual([]);
         expect(await count(db, "studio_records", "true")).toBe(3);
 

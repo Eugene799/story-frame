@@ -40,7 +40,7 @@ evidence of a live provider, hosted migration, or production capacity check.
 | 20 | Fake-backed | Account connection, exact draft preview, confirmation, stale refusal, demo analytics with definitions/windows. **Publishing** tab lists drafts, loads demo analytics, and has real YouTube connect/status/disconnect controls. OAuth callback, signed state, PKCE, encrypted token storage, refresh, and revoke are implemented and tested against local doubles; `npm run verify:youtube-gate` checks the gate. | Live OAuth client/channel verification, real publishing/analytics adapters, and the Cloud quota/audit gate. Manual/export is the default unless every gate input is green and Data Access is approved. |
 | 21 | Fake-backed | Hashed API keys, scoped public project/job routes, quotas, sanitized templates, and durable signed webhook delivery with HTTPS/SSRF destination checks pinned to the validated address, idempotency, exponential retries, keyset-paginated lease-backed sweeps, and persisted failure records. **Developer** Studio tab added. | Live endpoint acceptance, key rotation policy, and external-client acceptance tests. The public job result itself remains explicitly fake. |
 | 22 | **Open gate** | Local concurrent-read smoke, backup restore into a fresh fake instance, and a read-only `npm run verify:load` harness with p50/p95/p99, status counts, and thresholds. | Measured hosted load, multi-instance behavior, isolated disaster-recovery restore, and documented RPO/RTO. |
-| D1–D5 | Fake-backed | Preferences, demo evidence cards, save/dismiss/replace/feedback, refresh, conversion with provenance. | Real evidence via YouTube Data API under the D1–D5 quota budget. SerpApi Google Trends is deferred unless search-interest is in launch scope. Production discovery policy remains. |
+| D1–D5 | Fake-backed | Preferences, demo evidence cards, save/dismiss/replace/feedback, refresh, conversion with provenance. A read-only YouTube adapter with an injected Data API client and a Pacific-Time quota ledger is implemented and fake-backed tested, but it is not wired and every card stays demo-labeled. | Wire the adapter with a real `AIza` Data API key and apply migration 41; then verify real evidence, metrics, and the D1–D5 quota budget. SerpApi Google Trends is deferred unless search-interest is in launch scope. Production discovery policy remains. |
 | D6 | **Open gate** | Local discovery audit checks every idea/evidence item is demo-labeled and conversion provenance is retained. | Production provider audit, metric definitions, source licensing, and claim review. |
 
 ## Minimum-launch scope and checklist
@@ -72,9 +72,9 @@ read them yet.
 
 ### Required order
 
-- [ ] **0. Hosted foundation** — apply migrations 24–34 in filename order; they remain
-  local/unapplied, and the spend, footage, edit-plan, credit, and related routes fail
-  until they exist. Migrations 35–40 (billing, studio records, YouTube OAuth kind,
+- [ ] **0. Hosted foundation** — apply migrations 24–34 and 41 in filename order; they remain
+  local/unapplied, and the spend, footage, edit-plan, credit, discovery-quota, and related
+  routes fail until they exist. Migrations 35–40 (billing, studio records, YouTube OAuth kind,
   orphan tombstones, and billing livemode) are applied. Required existing values:
   `APP_ORIGIN` (exact deployed HTTPS origin, no path or trailing slash), `SUPABASE_URL`,
   `SUPABASE_PUBLISHABLE_KEY` (or `SUPABASE_ANON_KEY`), `SUPABASE_SERVICE_ROLE_KEY`,
@@ -91,8 +91,11 @@ read them yet.
   invitation and the signed-in acceptance path. No dependency on Stripe; can run in parallel.
 - [ ] **3. Google Cloud + YouTube Data API key — D1–D5** — create a Data API key and
   set it as `YOUTUBE_DATA_API_KEY`; the name currently holds the OAuth client secret under a
-  wrong label, so no Data API key exists and no code path reads it yet;
-  YouTube Data API v3 enabled, key restricted to that API. Default quota is 100
+  wrong label, so no Data API key exists and the adapter stays unwired;
+  YouTube Data API v3 enabled, key restricted to that API. A read-only adapter with an
+  injected client and a Pacific-Time quota ledger exists (`server/youtube-data.ts`,
+  `server/discovery-youtube.ts`, `server/discovery-quota.ts`, migration 41) but is not
+  connected to the routes, so discovery stays demo-labeled. Default quota is 100
   `search.list` calls/day plus 10,000 units/day for other endpoints; use `videos.list` /
   `playlistItems.list` for known IDs and reserve search. This supplies live evidence and
   current public video statistics. No OAuth required for public data. Quota budget:
@@ -482,13 +485,15 @@ binds `0.0.0.0:3000`) and the API at `http://127.0.0.1:8787`. `APP_ORIGIN` must 
 browser origin exactly, with no path or trailing slash; `localhost` and `127.0.0.1` are
 different origins. These are the defaults from `vite.config.ts` and `server/index.ts`.
 
-### 1. Schema gate — migrations 35–40 applied; 24–34 pending
+### 1. Schema gate — migrations 35–40 applied; 24–34 and 41 pending
 
 Migrations 35–40, the Phase 15/launch additions below, were applied through the Supabase
 management API on 2026-11-30 and verified. Migration 40 was applied after 35–39, and a catalog
 probe confirmed `livemode boolean not null default false` on both billing tables; migrations
-24–34 remain pending and must be applied in filename order before the spend, footage,
-edit-plan, credit, and other routes work. The additions are:
+24–34 and the new 41 remain pending and must be applied in filename order before the spend,
+footage, edit-plan, credit, discovery-quota, and other routes work. Migration 41 adds the
+service-only `youtube_quota_ledger` and its atomic Pacific-Time reservation function; it is
+newer than the hosted schema and has not been applied there. The additions are:
 
 1. `20261128180000_create_billing.sql` — creates `billing_subscriptions`,
    `billing_checkout_sessions`, and `billing_events`, with RLS and service-role grants.

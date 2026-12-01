@@ -12,6 +12,25 @@ demo labels to make the surface look finished.
 > client ID. A YouTube account is connected to Freebuff integrations, but that
 > connection gives the server no credential and no token.
 
+## 0. Implemented locally, not wired
+
+The read-only slice exists and is fake-backed tested; none of it is connected to
+`/api/studio/discover`, so every route still uses the fake provider and every card
+stays demo-labeled.
+
+- `server/youtube-data.ts` — injected `search.list`/`videos.list` client. It refuses
+  any value that does not start with `AIza`, so the OAuth secret currently stored
+  under `YOUTUBE_DATA_API_KEY` cannot be sent to Google.
+- `server/discovery-youtube.ts` — maps public videos to evidence with observed
+  metrics, `demo: false`, and a 30-day expiry. It reserves quota before every call
+  and never downloads media, transcripts, or comments.
+- `server/discovery-quota.ts` plus migration 41 — Pacific-Time daily `search` and
+  `units` buckets, reserved atomically by one SQL statement so two instances cannot
+  both take the last unit.
+
+Wiring requires all of: an `AIza` Data API key, migration 41 applied to the target
+schema, and a recorded product decision. Until then the adapter is inert.
+
 ## 1. Current local evidence
 
 ```bash

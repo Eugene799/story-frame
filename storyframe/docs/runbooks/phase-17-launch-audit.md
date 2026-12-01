@@ -54,8 +54,9 @@ prove the hosted service is reachable or that the hosted schema is current.
 ## 4. Data and storage
 
 - [ ] Every migration through the current filename set is applied in order; the
-      hosted catalog matches the local migration test. Migrations 24–34 are
-      currently local/unapplied and must be applied before their routes work.
+      hosted catalog matches the local migration test. Migrations 24–34 and 41
+      (the YouTube quota ledger) are currently local/unapplied and must be
+      applied before their routes work.
 - [ ] RLS is enabled on the tables that contain user data; browser roles cannot
       read service-only tables.
 - [ ] R2 is private; presigned URLs are short-lived, are not logged, and are not
