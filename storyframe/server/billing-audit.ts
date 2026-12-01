@@ -37,13 +37,17 @@ function accountId(flag: string, value: string): string {
   return value.toLowerCase();
 }
 
+/** Rejects a value that is not a whole number within 1..max. */
+function boundedWholeNumber(name: string, value: number, max: number): number {
+  if (!Number.isInteger(value) || value < 1 || value > max) {
+    throw new Error(`${name} must be a whole number from 1 to ${max}.`);
+  }
+  return value;
+}
+
 function wholeNumber(flag: string, value: string | undefined, fallback: number, max: number): number {
   if (value === undefined) return fallback;
-  const parsed = /^\d+$/.test(value) ? Number(value) : 0;
-  if (parsed < 1 || parsed > max) {
-    throw new Error(`${flag} must be a whole number from 1 to ${max}.`);
-  }
-  return parsed;
+  return boundedWholeNumber(flag, /^\d+$/.test(value) ? Number(value) : 0, max);
 }
 
 /** Parses one account or a bounded sweep without touching configuration. */
@@ -214,6 +218,21 @@ export function formatBillingAuditSweep(report: BillingAuditSweepReport): string
   return lines.join("\n");
 }
 
+/** The audit only reads subscriptions, so webhook configuration is unused. */
+function auditService(input: {
+  store: BillingStore;
+  provider: BillingProvider;
+  now?: () => number;
+}) {
+  return createBillingService({
+    store: input.store,
+    plans: DEFAULT_BILLING_PLANS.map((plan) => ({ ...plan })),
+    provider: input.provider,
+    webhookSecret: "",
+    now: input.now,
+  });
+}
+
 /**
  * Reads one provider/mode page at a time and audits each account in isolation:
  * a failed read is recorded and the sweep continues with the next account.
@@ -229,15 +248,10 @@ export async function runBillingAuditSweep(input: {
   after?: string | null;
   now?: () => number;
 }): Promise<BillingAuditSweepReport> {
+  const limit = boundedWholeNumber("limit", input.limit, MAX_PAGE_SIZE);
+  const maxAccounts = boundedWholeNumber("maxAccounts", input.maxAccounts, MAX_ACCOUNTS);
   const startedAt = new Date(input.now?.() ?? Date.now()).toISOString();
-  const service = createBillingService({
-    store: input.store,
-    plans: DEFAULT_BILLING_PLANS.map((plan) => ({ ...plan })),
-    provider: input.provider,
-    // This command only calls checkSubscriptionDrift; webhook configuration is unused.
-    webhookSecret: "",
-    now: input.now,
-  });
+  const service = auditService({ store: input.store, provider: input.provider, now: input.now });
   const entries: BillingAuditSweepEntry[] = [];
   let checked = 0;
   let clean = 0;
@@ -249,13 +263,13 @@ export async function runBillingAuditSweep(input: {
   for (;;) {
     const page = await input.store.listSubscriptions({
       after: after ?? undefined,
-      limit: input.limit,
+      limit,
       provider: input.provider.name,
       livemode: input.livemode,
     });
     if (page.rows.length === 0) break;
 
-    const rows = page.rows.slice(0, input.maxAccounts - checked);
+    const rows = page.rows.slice(0, maxAccounts - checked);
     for (const row of rows) {
       checked += 1;
       try {
@@ -284,7 +298,7 @@ export async function runBillingAuditSweep(input: {
     }
     if (page.nextOwnerId === null) break;
     after = page.nextOwnerId;
-    if (checked >= input.maxAccounts) {
+    if (checked >= maxAccounts) {
       // A full page always yields a cursor, so one more read is needed to tell
       // "more rows exist" from "the table ended exactly at the limit".
       const probe = await input.store.listSubscriptions({
@@ -308,13 +322,6 @@ export async function runBillingDriftAudit(input: {
   provider: BillingProvider;
   now?: () => number;
 }): Promise<BillingSubscriptionDrift> {
-  const service = createBillingService({
-    store: input.store,
-    plans: DEFAULT_BILLING_PLANS.map((plan) => ({ ...plan })),
-    provider: input.provider,
-    // This command only calls checkSubscriptionDrift; webhook configuration is unused.
-    webhookSecret: "",
-    now: input.now,
-  });
+  const service = auditService({ store: input.store, provider: input.provider, now: input.now });
   return service.checkSubscriptionDrift(input.ownerId);
 }

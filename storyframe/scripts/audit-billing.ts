@@ -111,6 +111,6 @@ try {
 } catch (error) {
   // A failed check is not "clean": report it as a failure, never as drift-free.
   const detail = error instanceof Error ? error.message : "unknown error";
-  console.error(`\nFAIL  The drift check could not complete, so drift is unknown: ${detail}`);
+  console.error(`\nFAIL  The billing audit could not complete, so drift is unknown: ${detail}`);
   process.exitCode = 1;
 }

@@ -370,6 +370,29 @@ describe("billing drift audit sweep", () => {
     expect(billingAuditSweepExitCode(resumed)).toBe(0);
   });
 
+  it("rejects invalid limits before reading", async () => {
+    const rows = OWNERS.map((owner) => row(owner));
+    const { store, listSubscriptions } = sweepStore(rows);
+    const base = { store, provider: providerFor(rows), livemode: false };
+
+    await expect(
+      runBillingAuditSweep({ ...base, limit: 0, maxAccounts: 10 }),
+    ).rejects.toThrow("limit must be a whole number from 1 to 200");
+    await expect(
+      runBillingAuditSweep({ ...base, limit: 201, maxAccounts: 10 }),
+    ).rejects.toThrow("limit must be a whole number from 1 to 200");
+    await expect(
+      runBillingAuditSweep({ ...base, limit: 1.5, maxAccounts: 10 }),
+    ).rejects.toThrow("limit must be a whole number");
+    await expect(
+      runBillingAuditSweep({ ...base, limit: 2, maxAccounts: 0 }),
+    ).rejects.toThrow("maxAccounts must be a whole number from 1 to 1000");
+    await expect(
+      runBillingAuditSweep({ ...base, limit: 2, maxAccounts: 1001 }),
+    ).rejects.toThrow("maxAccounts must be a whole number from 1 to 1000");
+    expect(listSubscriptions).not.toHaveBeenCalled();
+  });
+
   it("confirms an exactly full last page instead of reporting a false resume", async () => {
     const rows = OWNERS.slice(0, 4).map((owner) => row(owner));
     const { store, listSubscriptions } = sweepStore(rows);
