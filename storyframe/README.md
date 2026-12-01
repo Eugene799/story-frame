@@ -1392,10 +1392,11 @@ local row nor a deliberate orphan tombstone. It scans at most 1,000
 subscriptions per run; a run that reaches the end of the list exactly at that
 cap is complete, otherwise `nextCursor` is printed and can resume through
 `--cursor`. `--state-file` does that automatically between runs; it manages the
-cursor and cannot be combined with `--cursor`. If the provider rejects a resumed
-page, for example because the cursor's subscription was canceled or removed,
-the run restarts once from the beginning instead of failing every scheduled
-pass; the report marks that run with `restarted`. `--coverage-alarm` prints an
+cursor and cannot be combined with `--cursor`. If a page request made with a
+cursor fails, for example because the cursor's subscription was canceled or
+removed, the run restarts once from the beginning instead of failing every
+scheduled pass; the report marks that run with `restarted`. `--coverage-alarm`
+prints an
 `ALARM` line to stderr and exits `1` for a finding, a remaining cursor, or zero
 scanned subscriptions. A live key is refused; it never writes provider or local
 billing state.

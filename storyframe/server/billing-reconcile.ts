@@ -117,8 +117,6 @@ export async function runBillingProviderReconciliation(input: {
       // discard any partial page results.
       restarted = true;
       cursor = null;
-      lastProcessedId = null;
-      nextCursor = null;
       scanned = 0;
       linked = 0;
       tombstoned = 0;
@@ -206,7 +204,7 @@ export function formatBillingProviderReconciliation(
   ];
   if (report.restarted) {
     lines.push(
-      "RESTART the resumed page was rejected; the audit restarted from the beginning. Nothing was changed.",
+      "RESTART a resumed page failed; the audit restarted from the beginning. Nothing was changed.",
     );
   }
   for (const finding of report.findings) {
