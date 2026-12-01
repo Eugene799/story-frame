@@ -114,13 +114,8 @@ export function parseBillingAuditArguments(argv: string[]): BillingAuditArgument
   const providerFirst = flags.has("--provider-first");
   const owner = values.get("--owner");
   if (providerFirst) {
-    for (const name of flags) {
-      if (name !== "--provider-first" && name !== "--json") {
-        throw new Error(`${name} cannot be combined with --provider-first.`);
-      }
-    }
-    for (const name of values.keys()) {
-      if (name !== "--cursor") {
+    for (const name of [...flags, ...values.keys()]) {
+      if (name !== "--provider-first" && name !== "--json" && name !== "--cursor") {
         throw new Error(`${name} cannot be combined with --provider-first.`);
       }
     }
