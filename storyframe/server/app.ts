@@ -89,7 +89,12 @@ import {
   type YouTubeOAuthService,
   type YouTubeOAuthSettings,
 } from "./youtube-oauth";
-import { discoveryStartupWarning, selectStudioProviders } from "./studio-providers";
+import {
+  discoveryStartupWarning,
+  selectStudioProviders,
+  type StudioProvidersSelection,
+} from "./studio-providers";
+import type { StudioProviders } from "./fake-studio";
 import { sendInvitationEmail } from "./resend";
 import {
   createHttpWebhookTransport,
@@ -401,6 +406,8 @@ export interface ServerOptions {
   hostLookup?: HostLookup;
   /** Pinned HTTPS POST for webhook delivery; tests inject a local double. */
   webhookRequest?: WebhookHttpsRequest;
+  /** Test seam for a fake-backed Studio provider bundle. */
+  studioProviders?: StudioProviders;
 }
 
 class HttpError extends Error {
@@ -538,7 +545,10 @@ function toErrorResponse(error: unknown): { status: number; body: AiErrorRespons
   }
   if (error instanceof DiscoveryQuotaError) {
     return {
-      status: error.code === "DISCOVERY_QUOTA_EXCEEDED" ? 429 : 503,
+      status:
+        error.code === "DISCOVERY_QUOTA_EXCEEDED" || error.code === "DISCOVERY_ACCOUNT_LIMIT"
+          ? 429
+          : 503,
       body: failure(error.code, error.message),
     };
   }
@@ -1593,13 +1603,18 @@ export function createStoryframeServer(options: ServerOptions = {}): Server {
   // fake bundle unless YOUTUBE_DISCOVERY_MODE=live and every prerequisite is
   // present. Ideas, translation, publishing, and analytics stay demo.
   const studioEnv = options.env ?? process.env;
-  const studioProviders = selectStudioProviders({
-    env: studioEnv,
-    supabaseUrl: config.supabaseUrl,
-    supabaseServiceRoleKey: config.supabaseServiceRoleKey,
-    timeoutMs: config.authTimeoutMs,
-    fetchImpl,
-  });
+  const studioProviders: StudioProvidersSelection = options.studioProviders
+    ? {
+        providers: options.studioProviders,
+        discovery: { mode: "demo", reason: "disabled" },
+      }
+    : selectStudioProviders({
+        env: studioEnv,
+        supabaseUrl: config.supabaseUrl,
+        supabaseServiceRoleKey: config.supabaseServiceRoleKey,
+        timeoutMs: config.authTimeoutMs,
+        fetchImpl,
+      });
   const discoveryWarning = discoveryStartupWarning(studioEnv, studioProviders.discovery);
   if (discoveryWarning) log.warn?.(discoveryWarning);
 

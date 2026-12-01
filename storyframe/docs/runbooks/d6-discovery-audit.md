@@ -26,8 +26,13 @@ provider and every card stays demo-labeled.
   first reservation.
 - `GET /api/studio/discover` is read-only. An absent or expired current batch
   returns `needsBatch: true` with no cards; saving preferences reloads this GET
-  and never creates a batch. Only `POST /api/studio/discover/refresh` reserves
-  quota and creates a batch.
+  and never creates a batch. `POST /api/studio/discover/refresh` creates the
+  first batch with one search, but a refresh of an existing batch reuses its
+  saved video ids through one `videos.list` call (one data unit, no search).
+  User traffic is capped at 80 searches and 9,500 units, holding 20 searches and
+  500 units back for QA, retries, and this audit; each account also gets four
+  new batches/day, one refresh/day, ten minutes between batches, and one search
+  in flight.
 - `server/youtube-data.ts` — injected `search.list`/`videos.list` client. It refuses
   any value that is not a 39-character `AIza` Data API key, so the OAuth secret
   currently stored under `YOUTUBE_DATA_API_KEY` cannot be sent to Google.
@@ -36,10 +41,11 @@ provider and every card stays demo-labeled.
   and never downloads media, transcripts, or comments.
 - `server/discovery-quota.ts` plus migration 41 — Pacific-Time daily `search` and
   `units` buckets, reserved atomically by one SQL statement so two instances cannot
-  both take the last unit. Discovery responses include read-only usage for both
-  buckets, the next batch cost, and a `canRefresh` reason; the Discover panel shows
-  the remaining budget and disables refresh before an exhausted bucket would refuse
-  the request.
+  both take the last unit, plus the per-account batch/refresh counters and search
+  lease. Discovery responses include read-only usage for both buckets, the next
+  batch and saved-refresh costs, and `canRefresh` reasons; the Discover panel shows
+  the remaining budget and disables the action before an exhausted bucket would
+  refuse it. Per-account caps are enforced by the ledger when the action runs.
 
 Wiring requires all of: `YOUTUBE_DISCOVERY_MODE=live`, an `AIza` Data API key,
 migration 41 applied to the target schema, and a recorded product decision. Until

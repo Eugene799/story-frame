@@ -8,6 +8,7 @@ import {
 import { startTestServer } from "./server-helpers";
 
 const NOW = Date.parse("2026-12-01T12:00:00.000Z");
+const OWNER = "11111111-1111-4111-8111-111111111111";
 const KEY = "AIzaTestOnlyDiscoveryKey1234567890abcde";
 const SUPABASE_URL = "https://supabase.test";
 const SERVICE_ROLE_KEY = "test-service-role";
@@ -105,7 +106,7 @@ describe("selectStudioProviders", () => {
     });
 
     expect(selection.discovery).toEqual({ mode: "demo", reason });
-    const evidence = await selection.providers.evidence(PREFS, NOW);
+    const evidence = await selection.providers.evidence(OWNER, PREFS, NOW);
     expect(evidence).toHaveLength(6);
     expect(evidence.every((item) => item.demo)).toBe(true);
     expect(await selection.providers.discoveryQuota(NOW)).toMatchObject({
@@ -125,6 +126,9 @@ describe("selectStudioProviders", () => {
       fetchImpl: (async (input: RequestInfo | URL, init?: RequestInit) => {
         const url = new URL(String(input));
         calls.push(`${init?.method ?? "GET"} ${url.pathname}`);
+        if (url.pathname === "/rest/v1/rpc/reserve_youtube_discovery_batch") return json(true);
+        if (url.pathname === "/rest/v1/rpc/reserve_youtube_discovery_refresh") return json(true);
+        if (url.pathname === "/rest/v1/rpc/release_youtube_discovery_search") return json(null);
         if (url.pathname === "/rest/v1/rpc/reserve_youtube_quota") return json(1);
         if (url.pathname === "/rest/v1/youtube_quota_ledger") return json([{ used: 0 }]);
         if (url.pathname === "/youtube/v3/search") {
@@ -152,7 +156,7 @@ describe("selectStudioProviders", () => {
     // Constructing the selection must not spend quota; the provider is lazy.
     expect(calls).toEqual([]);
 
-    const evidence = await selection.providers.evidence(PREFS, NOW);
+    const evidence = await selection.providers.evidence(OWNER, PREFS, NOW);
     expect(evidence.map((item) => item.id)).toEqual(["youtube-live-1", "youtube-live-2"]);
     expect(evidence[0]).toMatchObject({
       provider: "youtube-data",
@@ -162,10 +166,12 @@ describe("selectStudioProviders", () => {
     expect(evidence[1]?.metricObservedAt).toBeNull();
 
     expect(calls).toEqual([
+      "POST /rest/v1/rpc/reserve_youtube_discovery_batch",
       "POST /rest/v1/rpc/reserve_youtube_quota",
       "POST /rest/v1/rpc/reserve_youtube_quota",
       "GET /youtube/v3/search",
       "GET /youtube/v3/videos",
+      "POST /rest/v1/rpc/release_youtube_discovery_search",
     ]);
 
     const quota = await selection.providers.discoveryQuota(NOW);
@@ -175,8 +181,21 @@ describe("selectStudioProviders", () => {
       canRefresh: true,
       reason: null,
       batchCost: { search: 1, units: 101 },
+      refreshCost: { search: 0, units: 1 },
+      canRefreshSaved: true,
     });
     expect(quota.buckets.map((bucket) => bucket.bucket)).toEqual(["search", "units"]);
+
+    // The live bundle must install the saved-id refresh too, not the fake one.
+    const refreshed = await selection.providers.refreshEvidence(
+      OWNER,
+      ["youtube-live-1"],
+      PREFS,
+      NOW + 1_000,
+    );
+    expect(refreshed.map((item) => item.id)).toEqual(["youtube-live-1"]);
+    expect(calls).toContain("POST /rest/v1/rpc/reserve_youtube_discovery_refresh");
+    expect(calls.filter((call) => call === "GET /youtube/v3/search")).toHaveLength(1);
 
     // Live evidence does not make the generated ideas live.
     const ideas = await selection.providers.ideas({

@@ -13,9 +13,11 @@ import {
   type YouTubeVideo,
   type YouTubeVideosInput,
 } from "../server/youtube-data";
+import { createMemoryDiscoveryAccountLedger } from "./fake-discovery-account";
 import { createMemoryDiscoveryQuotaLedger } from "./fake-discovery-quota";
 
 const KEY = "AIzaFakeKeyForTestsOnly1234567890abcdef";
+const OWNER = "11111111-1111-4111-8111-111111111111";
 const NOW = Date.parse("2026-12-01T12:00:00.000Z");
 const DAY = "2026-12-01";
 
@@ -77,9 +79,13 @@ describe("YouTube discovery evidence", () => {
       videos: [video("video-1"), video("video-2", { metrics: {} })],
     });
     const memory = createMemoryDiscoveryQuotaLedger();
-    const provider = createYouTubeDiscoveryEvidence({ client, ledger: memory.ledger });
+    const provider = createYouTubeDiscoveryEvidence({
+      client,
+      ledger: memory.ledger,
+      account: createMemoryDiscoveryAccountLedger().ledger,
+    });
 
-    const evidence = await provider.evidence(PREFS, NOW);
+    const evidence = await provider.evidence(OWNER, PREFS, NOW);
 
     expect(evidence).toHaveLength(2);
     expect(evidence[0]).toEqual({
@@ -125,9 +131,13 @@ describe("YouTube discovery evidence", () => {
       videos: [first, second],
     });
     const memory = createMemoryDiscoveryQuotaLedger();
-    const provider = createYouTubeDiscoveryEvidence({ client, ledger: memory.ledger });
+    const provider = createYouTubeDiscoveryEvidence({
+      client,
+      ledger: memory.ledger,
+      account: createMemoryDiscoveryAccountLedger().ledger,
+    });
 
-    const evidence = await provider.evidence(PREFS, NOW);
+    const evidence = await provider.evidence(OWNER, PREFS, NOW);
     expect(evidence.map((item) => item.sourceId)).toEqual(["video-2", "video-1"]);
   });
 
@@ -137,9 +147,10 @@ describe("YouTube discovery evidence", () => {
     const provider = createYouTubeDiscoveryEvidence({
       client,
       ledger: createMemoryDiscoveryQuotaLedger().ledger,
+      account: createMemoryDiscoveryAccountLedger().ledger,
     });
 
-    const evidence = await provider.evidence(PREFS, NOW);
+    const evidence = await provider.evidence(OWNER, PREFS, NOW);
     expect(evidence).toHaveLength(6);
     expect(calls.search[0]?.maxResults).toBe(6);
   });
@@ -147,10 +158,14 @@ describe("YouTube discovery evidence", () => {
   it("reserves the next day separately", async () => {
     const { client } = fakeClient({ videos: [video("video-1")] });
     const memory = createMemoryDiscoveryQuotaLedger();
-    const provider = createYouTubeDiscoveryEvidence({ client, ledger: memory.ledger });
+    const provider = createYouTubeDiscoveryEvidence({
+      client,
+      ledger: memory.ledger,
+      account: createMemoryDiscoveryAccountLedger().ledger,
+    });
 
-    await provider.evidence(PREFS, NOW);
-    await provider.evidence(PREFS, NOW + 24 * 60 * 60 * 1000);
+    await provider.evidence(OWNER, PREFS, NOW);
+    await provider.evidence(OWNER, PREFS, NOW + 24 * 60 * 60 * 1000);
 
     expect(memory.used(DAY, "search")).toBe(1);
     expect(memory.used("2026-12-02", "search")).toBe(1);
@@ -161,9 +176,13 @@ describe("YouTube discovery evidence", () => {
   it("refuses before any provider call when the search bucket is exhausted", async () => {
     const { client, calls } = fakeClient({ videos: [video("video-1")] });
     const memory = createMemoryDiscoveryQuotaLedger({ [`${DAY}:search`]: 100 });
-    const provider = createYouTubeDiscoveryEvidence({ client, ledger: memory.ledger });
+    const provider = createYouTubeDiscoveryEvidence({
+      client,
+      ledger: memory.ledger,
+      account: createMemoryDiscoveryAccountLedger().ledger,
+    });
 
-    await expect(provider.evidence(PREFS, NOW)).rejects.toMatchObject({
+    await expect(provider.evidence(OWNER, PREFS, NOW)).rejects.toMatchObject({
       code: "DISCOVERY_QUOTA_EXCEEDED",
     });
     expect(calls.search).toHaveLength(0);
@@ -175,9 +194,13 @@ describe("YouTube discovery evidence", () => {
   it("refuses before any provider call when the data-unit bucket is exhausted", async () => {
     const { client, calls } = fakeClient({ videos: [video("video-1")] });
     const memory = createMemoryDiscoveryQuotaLedger({ [`${DAY}:units`]: 9_950 });
-    const provider = createYouTubeDiscoveryEvidence({ client, ledger: memory.ledger });
+    const provider = createYouTubeDiscoveryEvidence({
+      client,
+      ledger: memory.ledger,
+      account: createMemoryDiscoveryAccountLedger().ledger,
+    });
 
-    await expect(provider.evidence(PREFS, NOW)).rejects.toMatchObject({
+    await expect(provider.evidence(OWNER, PREFS, NOW)).rejects.toMatchObject({
       code: "DISCOVERY_QUOTA_EXCEEDED",
     });
     expect(calls.search).toHaveLength(0);
@@ -193,9 +216,13 @@ describe("YouTube discovery evidence", () => {
       searchError: new YouTubeDataError("QUOTA_EXCEEDED", "provider quota"),
     });
     const memory = createMemoryDiscoveryQuotaLedger();
-    const provider = createYouTubeDiscoveryEvidence({ client, ledger: memory.ledger });
+    const provider = createYouTubeDiscoveryEvidence({
+      client,
+      ledger: memory.ledger,
+      account: createMemoryDiscoveryAccountLedger().ledger,
+    });
 
-    await expect(provider.evidence(PREFS, NOW)).rejects.toMatchObject({
+    await expect(provider.evidence(OWNER, PREFS, NOW)).rejects.toMatchObject({
       code: "QUOTA_EXCEEDED",
     });
     // A refused provider call still consumed its reserved quota.
@@ -206,9 +233,13 @@ describe("YouTube discovery evidence", () => {
   it("does not reserve quota without a usable niche", async () => {
     const { client, calls } = fakeClient({ videos: [video("video-1")] });
     const memory = createMemoryDiscoveryQuotaLedger();
-    const provider = createYouTubeDiscoveryEvidence({ client, ledger: memory.ledger });
+    const provider = createYouTubeDiscoveryEvidence({
+      client,
+      ledger: memory.ledger,
+      account: createMemoryDiscoveryAccountLedger().ledger,
+    });
 
-    const evidence = await provider.evidence({ ...PREFS, niche: "   " }, NOW);
+    const evidence = await provider.evidence(OWNER, { ...PREFS, niche: "   " }, NOW);
     expect(evidence).toEqual([]);
     expect(calls.search).toHaveLength(0);
     expect(memory.reservations).toEqual([]);
@@ -216,12 +247,13 @@ describe("YouTube discovery evidence", () => {
 
   it("reports usage and a refusal before the next batch would fail", async () => {
     const memory = createMemoryDiscoveryQuotaLedger({
-      [`${DAY}:search`]: 99,
-      [`${DAY}:units`]: 9_900,
+      [`${DAY}:search`]: 79,
+      [`${DAY}:units`]: 9_499,
     });
     const provider = createYouTubeDiscoveryEvidence({
       client: fakeClient().client,
       ledger: memory.ledger,
+      account: createMemoryDiscoveryAccountLedger().ledger,
     });
 
     const quota = await provider.quota(NOW);
@@ -231,18 +263,114 @@ describe("YouTube discovery evidence", () => {
       canRefresh: false,
       reason: "insufficient-units",
       batchCost: { search: 1, units: 101 },
+      refreshCost: { search: 0, units: 1 },
+      canRefreshSaved: true,
     });
     expect(quota.buckets).toEqual([
-      { bucket: "search", used: 99, limit: 100, remaining: 1, exhausted: false },
-      { bucket: "units", used: 9_900, limit: 10_000, remaining: 100, exhausted: false },
+      { bucket: "search", used: 79, limit: 80, remaining: 1, exhausted: false },
+      { bucket: "units", used: 9_499, limit: 9_500, remaining: 1, exhausted: false },
     ]);
   });
 
+  it("refreshes saved video ids with one videos.list call and no search", async () => {
+    const { client, calls } = fakeClient({
+      videos: [video("video-1"), video("video-2", { metrics: { views: 9 } })],
+    });
+    const memory = createMemoryDiscoveryQuotaLedger();
+    const account = createMemoryDiscoveryAccountLedger();
+    const provider = createYouTubeDiscoveryEvidence({
+      client,
+      ledger: memory.ledger,
+      account: account.ledger,
+    });
+
+    const evidence = await provider.refreshEvidence(
+      OWNER,
+      ["youtube-video-2", "youtube-video-1"],
+      PREFS,
+      NOW,
+    );
+
+    expect(evidence.map((item) => item.sourceId)).toEqual(["video-2", "video-1"]);
+    expect(calls.search).toHaveLength(0);
+    expect(calls.videos).toEqual([
+      { ids: ["video-2", "video-1"], regionCode: "US", language: "en" },
+    ]);
+    expect(memory.used(DAY, "search")).toBe(0);
+    expect(memory.used(DAY, "units")).toBe(1);
+    expect(account.used(OWNER, DAY).refreshes).toBe(1);
+  });
+
+  it("refuses a second refresh for the account without another videos.list call", async () => {
+    const { client, calls } = fakeClient({ videos: [video("video-1")] });
+    const memory = createMemoryDiscoveryQuotaLedger();
+    const provider = createYouTubeDiscoveryEvidence({
+      client,
+      ledger: memory.ledger,
+      account: createMemoryDiscoveryAccountLedger().ledger,
+    });
+
+    await provider.refreshEvidence(OWNER, ["video-1"], PREFS, NOW);
+    await expect(provider.refreshEvidence(OWNER, ["video-1"], PREFS, NOW + 1_000)).rejects.toMatchObject({
+      code: "DISCOVERY_ACCOUNT_LIMIT",
+    });
+    expect(calls.videos).toHaveLength(1);
+    expect(memory.used(DAY, "units")).toBe(1);
+  });
+
+  it("enforces the account batch gap, daily cap, and one-search-in-flight lock", async () => {
+    const { client, calls } = fakeClient({ videos: [video("video-1")] });
+    const memory = createMemoryDiscoveryQuotaLedger();
+    const account = createMemoryDiscoveryAccountLedger();
+    const provider = createYouTubeDiscoveryEvidence({
+      client,
+      ledger: memory.ledger,
+      account: account.ledger,
+    });
+
+    await provider.evidence(OWNER, PREFS, NOW);
+    await expect(provider.evidence(OWNER, PREFS, NOW + 60_000)).rejects.toMatchObject({
+      code: "DISCOVERY_ACCOUNT_LIMIT",
+    });
+    expect(calls.search).toHaveLength(1);
+
+    // Ten minutes later a second batch is allowed. The fourth batch is the
+    // last one for this Pacific day.
+    for (const offset of [10, 20, 30]) {
+      await provider.evidence(OWNER, PREFS, NOW + offset * 60_000);
+    }
+    await expect(provider.evidence(OWNER, PREFS, NOW + 40 * 60_000)).rejects.toMatchObject({
+      code: "DISCOVERY_ACCOUNT_LIMIT",
+    });
+    expect(calls.search).toHaveLength(4);
+
+    const other = createMemoryDiscoveryAccountLedger();
+    const otherProvider = createYouTubeDiscoveryEvidence({
+      client,
+      ledger: memory.ledger,
+      account: other.ledger,
+    });
+    await other.ledger.reserveBatch({
+      ownerId: "22222222-2222-4222-8222-222222222222",
+      day: DAY,
+      limit: 4,
+      minGapMs: 600_000,
+      holder: "holder-1",
+      searchLeaseMs: 120_000,
+      now: NOW + 60 * 60_000,
+    });
+    await expect(
+      otherProvider.evidence("22222222-2222-4222-8222-222222222222", PREFS, NOW + 60 * 60_000),
+    ).rejects.toMatchObject({ code: "DISCOVERY_ACCOUNT_LIMIT" });
+    expect(calls.search).toHaveLength(4);
+  });
+
   it("marks an exhausted search bucket and allows a fully available day", async () => {
-    const exhausted = createMemoryDiscoveryQuotaLedger({ [`${DAY}:search`]: 100 });
+    const exhausted = createMemoryDiscoveryQuotaLedger({ [`${DAY}:search`]: 80 });
     const blocked = createYouTubeDiscoveryEvidence({
       client: fakeClient().client,
       ledger: exhausted.ledger,
+      account: createMemoryDiscoveryAccountLedger().ledger,
     });
     expect(await blocked.quota(NOW)).toMatchObject({
       canRefresh: false,
@@ -250,12 +378,13 @@ describe("YouTube discovery evidence", () => {
     });
 
     const exact = createMemoryDiscoveryQuotaLedger({
-      [`${DAY}:search`]: 99,
-      [`${DAY}:units`]: 9_899,
+      [`${DAY}:search`]: 79,
+      [`${DAY}:units`]: 9_399,
     });
     const enough = createYouTubeDiscoveryEvidence({
       client: fakeClient().client,
       ledger: exact.ledger,
+      account: createMemoryDiscoveryAccountLedger().ledger,
     });
     expect(await enough.quota(NOW)).toMatchObject({
       status: "ok",
@@ -267,6 +396,7 @@ describe("YouTube discovery evidence", () => {
     const ready = createYouTubeDiscoveryEvidence({
       client: fakeClient().client,
       ledger: fresh.ledger,
+      account: createMemoryDiscoveryAccountLedger().ledger,
     });
     expect(await ready.quota(NOW)).toMatchObject({
       status: "ok",

@@ -80,7 +80,11 @@ export interface DiscoveryQuotaView {
   buckets: DiscoveryQuotaBucketView[];
   /** Cost of one new evidence batch: one search and one videos.list call. */
   batchCost: { search: number; units: number };
+  /** Cost of refreshing a saved batch from its stored video ids. */
+  refreshCost: { search: number; units: number };
   canRefresh: boolean;
+  /** A saved-id refresh needs only one data-pool unit, not a search. */
+  canRefreshSaved: boolean;
   reason: DiscoveryQuotaReason | null;
 }
 
@@ -94,6 +98,8 @@ export interface DiscoveryStateResponse {
   needsPreferences: boolean;
   /** GET is read-only; the refresh route creates a new batch. */
   needsBatch: boolean;
+  /** True when refresh can reuse saved evidence ids instead of searching. */
+  savedBatch: boolean;
   staleBatch: boolean;
   quota: DiscoveryQuotaView;
 }

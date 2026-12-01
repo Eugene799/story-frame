@@ -367,6 +367,94 @@ describe("studio migration upgrade path", () => {
           ),
         ).toBe("42501");
 
+        // Migration 41 also adds the per-account fairness ledger. The batch
+        // function must atomically enforce the gap, the daily cap, and the one
+        // search-in-flight holder; refresh has its own daily counter.
+        expect(await tableExists(db, "public.youtube_discovery_account_ledger")).toBe(true);
+        const HOLDER_1 = "33333333-3333-4333-8333-333333333333";
+        const HOLDER_2 = "44444444-4444-4444-8444-444444444444";
+        const HOLDER_3 = "55555555-5555-4555-8555-555555555555";
+        const HOLDER_4 = "66666666-6666-4666-8666-666666666666";
+        const HOLDER_5 = "77777777-7777-4777-8777-777777777777";
+        const reserveBatch = async (
+          owner: string,
+          at: string,
+          holder: string,
+        ): Promise<boolean> =>
+          (
+            await as<{ reserved: boolean }>(
+              db,
+              "service_role",
+              null,
+              `select public.reserve_youtube_discovery_batch(
+                 $1::uuid, '2026-12-03'::date, 4, 600, $2::uuid, 900, $3::timestamptz
+               ) as reserved`,
+              [owner, holder, at],
+            )
+          )[0]?.reserved ?? false;
+        const releaseSearch = async (owner: string, holder: string): Promise<void> => {
+          await as(db, "service_role", null,
+            "select public.release_youtube_discovery_search($1::uuid, '2026-12-03'::date, $2::uuid)",
+            [owner, holder]);
+        };
+        const reserveRefresh = async (owner: string): Promise<boolean> =>
+          (
+            await as<{ reserved: boolean }>(
+              db,
+              "service_role",
+              null,
+              `select public.reserve_youtube_discovery_refresh(
+                 $1::uuid, '2026-12-03'::date, 1, '2026-12-03T12:00:00Z'::timestamptz
+               ) as reserved`,
+              [owner],
+            )
+          )[0]?.reserved ?? false;
+
+        expect(await reserveBatch(USER_A, "2026-12-03T12:00:00Z", HOLDER_1)).toBe(true);
+        // The first search is still in flight, so the next batch is refused.
+        expect(await reserveBatch(USER_A, "2026-12-03T12:10:00Z", HOLDER_2)).toBe(false);
+        await releaseSearch(USER_A, HOLDER_1);
+        // The gap has elapsed, so the next batch succeeds and claims a new holder.
+        expect(await reserveBatch(USER_A, "2026-12-03T12:10:00Z", HOLDER_2)).toBe(true);
+        await releaseSearch(USER_A, HOLDER_2);
+        // Ten minutes is the minimum, not an average.
+        expect(await reserveBatch(USER_A, "2026-12-03T12:10:01Z", HOLDER_3)).toBe(false);
+        expect(await reserveBatch(USER_A, "2026-12-03T12:20:00Z", HOLDER_3)).toBe(true);
+        await releaseSearch(USER_A, HOLDER_3);
+        expect(await reserveBatch(USER_A, "2026-12-03T12:30:00Z", HOLDER_4)).toBe(true);
+        await releaseSearch(USER_A, HOLDER_4);
+        // The fourth batch is the last for the Pacific day.
+        expect(await reserveBatch(USER_A, "2026-12-03T12:40:00Z", HOLDER_5)).toBe(false);
+        expect(await reserveRefresh(USER_A)).toBe(true);
+        expect(await reserveRefresh(USER_A)).toBe(false);
+        expect(
+          await count(
+            db,
+            "youtube_discovery_account_ledger",
+            "owner_id = $1 and day = '2026-12-03' and batches = 4 and refreshes = 1",
+            [USER_A],
+          ),
+        ).toBe(1);
+        expect(
+          await errorCode(() =>
+            as(db, "authenticated", USER_A, "select count(*) from public.youtube_discovery_account_ledger"),
+          ),
+        ).toBe("42501");
+        expect(
+          (
+            await as<{ allowed: boolean }>(
+              db,
+              "service_role",
+              null,
+              `select has_function_privilege(
+                 'authenticated',
+                 'public.reserve_youtube_discovery_batch(uuid, date, integer, integer, uuid, integer, timestamptz)',
+                 'execute'
+               ) as allowed`,
+            )
+          )[0].allowed,
+        ).toBe(false);
+
         expect(upgradeMigrations).toEqual([]);
         expect(await count(db, "studio_records", "true")).toBe(3);
 

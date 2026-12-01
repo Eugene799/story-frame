@@ -165,13 +165,16 @@ const DISCOVERY: DiscoveryStateResponse = {
   format: "short",
   needsPreferences: false,
   needsBatch: false,
+  savedBatch: true,
   staleBatch: false,
   quota: {
     status: "demo",
     day: null,
     buckets: [],
     batchCost: { search: 1, units: 101 },
+    refreshCost: { search: 0, units: 1 },
     canRefresh: true,
+    canRefreshSaved: true,
     reason: "demo",
   },
   evidence: [],
@@ -214,6 +217,7 @@ const DISCOVERY: DiscoveryStateResponse = {
 const NEEDS_BATCH: DiscoveryStateResponse = {
   ...DISCOVERY,
   needsBatch: true,
+  savedBatch: false,
   staleBatch: true,
   ideas: [],
 };

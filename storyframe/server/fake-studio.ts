@@ -26,7 +26,13 @@ export interface IdeaDraft {
 export interface StudioProviders {
   readonly name: "fake";
   readonly translator: "fake";
-  evidence(preferences: DiscoveryPreferences, now: number): Promise<DiscoveryEvidence[]>;
+  evidence(ownerId: string, preferences: DiscoveryPreferences, now: number): Promise<DiscoveryEvidence[]>;
+  refreshEvidence(
+    ownerId: string,
+    ids: string[],
+    preferences: DiscoveryPreferences,
+    now: number,
+  ): Promise<DiscoveryEvidence[]>;
   discoveryQuota(now: number): Promise<DiscoveryQuotaView>;
   ideas(input: {
     preferences: DiscoveryPreferences;
@@ -73,6 +79,34 @@ const LANGUAGE_LABELS: Record<string, string> = {
   ja: "日本語",
 };
 
+function fakeEvidence(preferences: DiscoveryPreferences, now: number): DiscoveryEvidence[] {
+  const stamp = new Date(now).toISOString();
+  const expires = new Date(now + 6 * 60 * 60 * 1000).toISOString();
+  const topics = [
+    ["A practical question", "Why does this topic matter now?"],
+    ["A common mistake", "The mistake almost everyone repeats"],
+    ["A small experiment", "What happens when you try it this way"],
+    ["A beginner walkthrough", "A clear first step for a newcomer"],
+    ["A surprising comparison", "Two approaches, one measurable difference"],
+    ["A field note", "What practitioners actually do"],
+  ];
+  return topics.map(([title, angle], index) => ({
+    id: `evidence-demo-${hash(`${preferences.niche}:${index}`)}`,
+    provider: "fake-demo",
+    sourceUrl: `https://example.invalid/demo/${encodeURIComponent(preferences.niche)}/${index + 1}`,
+    sourceId: `demo-${index + 1}`,
+    title: `${title}: ${preferences.niche}`,
+    publishedAt: null,
+    retrievedAt: stamp,
+    region: preferences.region,
+    language: preferences.language,
+    metrics: {},
+    metricObservedAt: null,
+    expiresAt: expires,
+    demo: true,
+  }));
+}
+
 /**
  * Deterministic local stand-in for trend, idea, translation, publishing, and
  * analytics providers. It never fetches a URL or posts to an account. Every
@@ -84,32 +118,16 @@ export function createFakeStudioProviders(): StudioProviders {
     name: "fake",
     translator: "fake",
 
-    async evidence(preferences, now) {
-      const stamp = new Date(now).toISOString();
-      const expires = new Date(now + 6 * 60 * 60 * 1000).toISOString();
-      const topics = [
-        ["A practical question", "Why does this topic matter now?"],
-        ["A common mistake", "The mistake almost everyone repeats"],
-        ["A small experiment", "What happens when you try it this way"],
-        ["A beginner walkthrough", "A clear first step for a newcomer"],
-        ["A surprising comparison", "Two approaches, one measurable difference"],
-        ["A field note", "What practitioners actually do"],
-      ];
-      return topics.map(([title, angle], index) => ({
-        id: `evidence-demo-${hash(`${preferences.niche}:${index}`)}`,
-        provider: "fake-demo",
-        sourceUrl: `https://example.invalid/demo/${encodeURIComponent(preferences.niche)}/${index + 1}`,
-        sourceId: `demo-${index + 1}`,
-        title: `${title}: ${preferences.niche}`,
-        publishedAt: null,
-        retrievedAt: stamp,
-        region: preferences.region,
-        language: preferences.language,
-        metrics: {},
-        metricObservedAt: null,
-        expiresAt: expires,
-        demo: true,
-      }));
+    async evidence(_ownerId, preferences, now) {
+      return fakeEvidence(preferences, now);
+    },
+
+    async refreshEvidence(_ownerId, ids, preferences, now) {
+      const wanted = new Set(ids);
+      // The fake provider is deterministic, so its fresh demo rows carry the
+      // same ids as the saved batch. This exercises the saved-id path without
+      // pretending a live provider was called.
+      return fakeEvidence(preferences, now).filter((item) => wanted.has(item.id));
     },
 
     async discoveryQuota() {
@@ -118,7 +136,9 @@ export function createFakeStudioProviders(): StudioProviders {
         day: null,
         buckets: [],
         batchCost: { search: 1, units: 101 },
+        refreshCost: { search: 0, units: 1 },
         canRefresh: true,
+        canRefreshSaved: true,
         reason: "demo",
       };
     },

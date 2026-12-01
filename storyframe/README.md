@@ -107,7 +107,7 @@ Other commands:
 
 ```bash
 npm run check             # TypeScript type-check (app, server, scripts, tests)
-npm test                  # Vitest (100 files / 934 tests; mocked providers + fake Supabase)
+npm test                  # Vitest (101 files / 942 tests; mocked providers + fake Supabase)
 npm run verify:local-gates # local fake-backed checks for Phase 17/22/D6 gates
 npm run verify:load -- --help # Phase 22 read-only load harness; --approve sends requests
 npm run verify:youtube-gate # YouTube OAuth preflight; add --technical before Google facts exist
@@ -1569,8 +1569,11 @@ for comments and exact-fingerprint approval.
   `YOUTUBE_DISCOVERY_MODE=live`, an `AIza` Data API key, and the Supabase ledger
   configuration all exist. A `live` request that falls back logs one reason-only
   startup warning. `GET /api/studio/discover` is read-only; an absent or expired
-  batch returns `needsBatch` and waits for the explicit refresh route. No `AIza`
-  key exists, so every card stays demo-labeled.
+  batch returns `needsBatch` and waits for the explicit refresh route. A refresh
+  of an existing batch reuses its saved video ids through one `videos.list`
+  call, with no `search.list`; first batches, per-account caps, the search lock,
+  and the held-back 20-search/500-unit reserve are enforced by migration 41.
+  No `AIza` key exists, so every card stays demo-labeled.
 
 Migrations 24–34 and 41 (the YouTube quota ledger) remain **local/unapplied**;
 migrations 35–40 are applied. Phase 17

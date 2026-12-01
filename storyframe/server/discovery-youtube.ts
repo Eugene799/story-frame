@@ -1,14 +1,18 @@
 /**
  * D1-D5 live evidence adapter.
  *
- * This is the only place a YouTube read can become discovery evidence. It
- * reserves the Pacific-Time day's quota before any provider call and maps the
- * response to the existing `DiscoveryEvidence` shape with `demo: false` and a
- * 30-day expiry. It is deliberately not wired into the Studio routes yet: the
- * routes still use the deterministic fake provider and keep every demo label
- * until a real `AIza` Data API key exists and the ledger migration is applied.
+ * This is the only place a YouTube read can become discovery evidence. A new
+ * batch reserves the global Pacific-Time buckets and an account's daily batch
+ * slot before calling `search.list` + `videos.list`. A refresh re-reads the
+ * batch's saved video ids with one `videos.list` call, so it never spends the
+ * scarce 100/day search bucket.
+ *
+ * The returned evidence has `demo: false` and a 30-day expiry. The rest of the
+ * studio provider bundle remains fake until each live path is separately
+ * enabled and verified.
  */
 
+import { randomUUID } from "node:crypto";
 import type {
   DiscoveryEvidence,
   DiscoveryPreferences,
@@ -16,9 +20,12 @@ import type {
   DiscoveryQuotaView,
 } from "../shared/studio-contract";
 import {
+  DEFAULT_DISCOVERY_ACCOUNT_LIMITS,
   DEFAULT_DISCOVERY_QUOTA_LIMITS,
   DiscoveryQuotaError,
   pacificDay,
+  type DiscoveryAccountLedger,
+  type DiscoveryAccountRefusalReason,
   type DiscoveryQuotaBucket,
   type DiscoveryQuotaLedger,
 } from "./discovery-quota";
@@ -33,21 +40,39 @@ const DISCOVERY_VIDEOS_UNITS = 1;
 /** One idea batch holds six cards, so one search page is enough. */
 const DISCOVERY_MAX_EVIDENCE = 6;
 
-/** What one evidence batch reserves: one search and one videos.list call. */
+/** What one new evidence batch reserves: one search and one videos.list call. */
 const DISCOVERY_BATCH_COST = {
   search: 1,
   units: DISCOVERY_SEARCH_UNITS + DISCOVERY_VIDEOS_UNITS,
 } as const;
+/** A saved-id refresh reuses the batch's ids, so it spends no search call. */
+const DISCOVERY_REFRESH_COST = {
+  search: 0,
+  units: DISCOVERY_VIDEOS_UNITS,
+} as const;
 
 export interface DiscoveryEvidenceProvider {
-  evidence(preferences: DiscoveryPreferences, now: number): Promise<DiscoveryEvidence[]>;
-  /** Read-only usage for the current Pacific day; never creates a ledger row. */
+  /** New batch: one search call plus one videos.list call. */
+  evidence(
+    ownerId: string,
+    preferences: DiscoveryPreferences,
+    now: number,
+  ): Promise<DiscoveryEvidence[]>;
+  /** Refresh: one videos.list call for the batch's already-saved video ids. */
+  refreshEvidence(
+    ownerId: string,
+    ids: string[],
+    preferences: DiscoveryPreferences,
+    now: number,
+  ): Promise<DiscoveryEvidence[]>;
+  /** Read-only global usage for the current Pacific day; no ledger row is created. */
   quota(now: number): Promise<DiscoveryQuotaView>;
 }
 
 export interface YouTubeDiscoveryEvidenceOptions {
   client: YouTubeDataClient;
   ledger: DiscoveryQuotaLedger;
+  account: DiscoveryAccountLedger;
 }
 
 function queryFor(preferences: DiscoveryPreferences): string | null {
@@ -84,6 +109,19 @@ function toEvidence(
   };
 }
 
+function sourceIdFromEvidenceId(id: string): string {
+  return id.startsWith("youtube-") ? id.slice("youtube-".length) : id;
+}
+
+function videoById(ids: string[], videos: YouTubeVideo[]): YouTubeVideo[] {
+  const byId = new Map(videos.map((video) => [video.id, video]));
+  // Keep the saved/search order instead of the videos.list order.
+  return ids.flatMap((id) => {
+    const video = byId.get(id);
+    return video ? [video] : [];
+  });
+}
+
 async function reserve(
   ledger: DiscoveryQuotaLedger,
   day: string,
@@ -101,6 +139,17 @@ async function reserve(
   );
 }
 
+function accountRefusal(
+  reason: DiscoveryAccountRefusalReason,
+): DiscoveryQuotaError {
+  const limits = DEFAULT_DISCOVERY_ACCOUNT_LIMITS;
+  const message =
+    reason === "refresh-limit"
+      ? `The daily limit of ${limits.refreshesPerDay} discovery refresh is exhausted; no provider call was made.`
+      : `The account discovery batch limit was reached (daily cap of ${limits.batchesPerDay}, the ${Math.round(limits.minBatchGapMs / 60_000)}-minute spacing, or another search in flight); no provider call was made.`;
+  return new DiscoveryQuotaError("DISCOVERY_ACCOUNT_LIMIT", message);
+}
+
 function bucketView(
   bucket: DiscoveryQuotaBucket,
   used: number,
@@ -113,45 +162,88 @@ function bucketView(
 export function createYouTubeDiscoveryEvidence(
   options: YouTubeDiscoveryEvidenceOptions,
 ): DiscoveryEvidenceProvider {
+  const accountLimits = DEFAULT_DISCOVERY_ACCOUNT_LIMITS;
+
   return {
-    async evidence(preferences, now) {
+    async evidence(ownerId, preferences, now) {
       const query = queryFor(preferences);
       if (!query) return [];
 
       const day = pacificDay(now);
       const limits = DEFAULT_DISCOVERY_QUOTA_LIMITS;
-      // Search first: if the much smaller search bucket refuses, only one call
-      // could have been wasted; reserving data units first would waste 100.
-      await reserve(options.ledger, day, "search", 1, limits.search);
-      await reserve(
-        options.ledger,
+      const holder = randomUUID();
+      const account = await options.account.reserveBatch({
+        ownerId,
         day,
-        "units",
-        DISCOVERY_SEARCH_UNITS + DISCOVERY_VIDEOS_UNITS,
-        limits.units,
-      );
-
-      const ids = await options.client.search({
-        query,
-        regionCode: preferences.region,
-        language: preferences.language,
-        maxResults: DISCOVERY_MAX_EVIDENCE,
+        limit: accountLimits.batchesPerDay,
+        minGapMs: accountLimits.minBatchGapMs,
+        holder,
+        searchLeaseMs: accountLimits.searchLeaseMs,
+        now,
       });
-      if (ids.length === 0) return [];
+      if (!account.ok) throw accountRefusal(account.reason);
 
+      try {
+        // Search first: if the much smaller search bucket refuses, only one
+        // call could have been wasted; reserving data units first would waste
+        // 100 units. The account batch slot is already counted for this attempt.
+        await reserve(options.ledger, day, "search", 1, limits.search);
+        await reserve(
+          options.ledger,
+          day,
+          "units",
+          DISCOVERY_SEARCH_UNITS + DISCOVERY_VIDEOS_UNITS,
+          limits.units,
+        );
+
+        const ids = await options.client.search({
+          query,
+          regionCode: preferences.region,
+          language: preferences.language,
+          maxResults: DISCOVERY_MAX_EVIDENCE,
+        });
+        if (ids.length === 0) return [];
+
+        const videos = await options.client.videos({
+          ids,
+          regionCode: preferences.region,
+          language: preferences.language,
+        });
+        return videoById(ids, videos)
+          .slice(0, DISCOVERY_MAX_EVIDENCE)
+          .map((video) => toEvidence(video, preferences, now));
+      } finally {
+        // A failed provider call must not hold the account's search slot until
+        // the lease expires. A failed release is bounded by the lease TTL.
+        await options.account.releaseSearch({ ownerId, day, holder }).catch(() => undefined);
+      }
+    },
+
+    async refreshEvidence(ownerId, ids, preferences, now) {
+      const unique = [...new Set(ids.filter((id) => id.trim().length > 0))]
+        .slice(0, DISCOVERY_MAX_EVIDENCE)
+        .map(sourceIdFromEvidenceId);
+      if (unique.length === 0) return [];
+
+      const day = pacificDay(now);
+      const limits = DEFAULT_DISCOVERY_QUOTA_LIMITS;
+      const account = await options.account.reserveRefresh({
+        ownerId,
+        day,
+        limit: accountLimits.refreshesPerDay,
+        now,
+      });
+      if (!account.ok) throw accountRefusal(account.reason);
+
+      // Refresh deliberately has no search reservation: it only re-reads the
+      // saved ids, which is one data-pool unit.
+      await reserve(options.ledger, day, "units", DISCOVERY_VIDEOS_UNITS, limits.units);
       const videos = await options.client.videos({
-        ids,
+        ids: unique,
         regionCode: preferences.region,
         language: preferences.language,
       });
-      const byId = new Map(videos.map((video) => [video.id, video]));
-      // Keep the search relevance order instead of the videos.list order.
-      return ids
-        .flatMap((id) => {
-          const video = byId.get(id);
-          return video ? [toEvidence(video, preferences, now)] : [];
-        })
-        .slice(0, DISCOVERY_MAX_EVIDENCE);
+      return videoById(unique, videos).map((video) => toEvidence(video, preferences, now));
     },
 
     async quota(now) {
@@ -166,12 +258,15 @@ export function createYouTubeDiscoveryEvidence(
       const canRefresh =
         search.remaining >= DISCOVERY_BATCH_COST.search &&
         units.remaining >= DISCOVERY_BATCH_COST.units;
+      const canRefreshSaved = units.remaining >= DISCOVERY_REFRESH_COST.units;
       return {
         status: "ok",
         day,
         buckets: [search, units],
         batchCost: { ...DISCOVERY_BATCH_COST },
+        refreshCost: { ...DISCOVERY_REFRESH_COST },
         canRefresh,
+        canRefreshSaved,
         reason: canRefresh
           ? null
           : search.remaining < DISCOVERY_BATCH_COST.search

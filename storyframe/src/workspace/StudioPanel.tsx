@@ -91,7 +91,7 @@ function toError(cause: unknown): AiRequestError {
   );
 }
 
-function quotaText(quota: DiscoveryQuotaView): string {
+function quotaText(quota: DiscoveryQuotaView, savedBatch: boolean): string {
   if (quota.status === "demo") return "Demo discovery: live YouTube quota is not used.";
   if (quota.status === "unavailable") {
     return "YouTube quota status is unavailable; refresh is disabled until it can be read.";
@@ -100,8 +100,13 @@ function quotaText(quota: DiscoveryQuotaView): string {
     .map((bucket) => `${bucket.bucket === "search" ? "searches" : "units"} ${bucket.used}/${bucket.limit}`)
     .join(", ");
   const base = `YouTube quota today (Pacific): ${usage}.`;
-  if (quota.canRefresh) return base;
-  return `${base} The next batch needs ${quota.batchCost.search} search and ${quota.batchCost.units} units, so refresh will be refused until the Pacific-Time reset.`;
+  const canRefresh = savedBatch ? quota.canRefreshSaved : quota.canRefresh;
+  if (canRefresh) return base;
+  const cost = savedBatch ? quota.refreshCost : quota.batchCost;
+  const costText = savedBatch
+    ? `A saved-evidence refresh needs ${cost.units} data unit`
+    : `The next batch needs ${cost.search} search and ${cost.units} units`;
+  return `${base} ${costText}, so refresh will be refused until the Pacific-Time reset.`;
 }
 
 function seconds(idea: DiscoveryIdea): string {
@@ -295,7 +300,7 @@ export function StudioPanel({ getAccessToken, onBusyChange, onProjectCreated }: 
       const token = await getAccessToken();
       const state = await refreshDiscovery(token, format);
       setDiscovery(state);
-      setNotice("New ideas generated from the same demo evidence. Saved ideas remain in your account.");
+      setNotice("New ideas generated from the same evidence. Saved ideas remain in your account.");
     });
   }
 
@@ -725,7 +730,14 @@ export function StudioPanel({ getAccessToken, onBusyChange, onProjectCreated }: 
                 type="button"
                 className="button-secondary button-small"
                 onClick={() => void refreshCards()}
-                disabled={busy || discovery?.quota?.canRefresh === false}
+                disabled={
+                  busy ||
+                  (discovery?.quota
+                    ? discovery.savedBatch
+                      ? !discovery.quota.canRefreshSaved
+                      : !discovery.quota.canRefresh
+                    : false)
+                }
               >
                 Generate new ideas
               </button>
@@ -739,12 +751,15 @@ export function StudioPanel({ getAccessToken, onBusyChange, onProjectCreated }: 
             <p
               className={
                 discovery.quota.status === "unavailable" ||
-                (discovery.quota.status === "ok" && !discovery.quota.canRefresh)
+                (discovery.quota.status === "ok" &&
+                  (discovery.savedBatch
+                    ? !discovery.quota.canRefreshSaved
+                    : !discovery.quota.canRefresh))
                   ? "status status-warn"
                   : "hint"
               }
             >
-              {quotaText(discovery.quota)}
+              {quotaText(discovery.quota, discovery.savedBatch)}
             </p>
           )}
 

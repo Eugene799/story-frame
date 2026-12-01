@@ -5,6 +5,8 @@
  * leave the adapter using the wrong window for 7-8 hours. Every reservation is
  * keyed by the Pacific-Time day and a bucket, and the durable reserve is a
  * single SQL statement so two server instances cannot both take the last unit.
+ * A second service-only ledger enforces each account's daily batch/refresh
+ * counts, the ten-minute batch gap, and the single in-flight search lease.
  */
 
 const PACIFIC_TIME_ZONE = "America/Los_Angeles";
@@ -21,10 +23,32 @@ export interface DiscoveryQuotaLimits {
   units: number;
 }
 
-export const DEFAULT_DISCOVERY_QUOTA_LIMITS: DiscoveryQuotaLimits = {
+/** The full Google Cloud project buckets, kept separate from the user cap. */
+export const GOOGLE_DISCOVERY_QUOTA_LIMITS: DiscoveryQuotaLimits = {
   search: 100,
   units: 10_000,
 };
+
+/** Reserved for QA, retries, and the D6 audit; never available to user traffic. */
+export const DISCOVERY_QUOTA_RESERVE: DiscoveryQuotaLimits = {
+  search: 20,
+  units: 500,
+};
+
+export const DEFAULT_DISCOVERY_QUOTA_LIMITS: DiscoveryQuotaLimits = {
+  // Hold back 20 search calls and 500 units from user traffic for QA, retries,
+  // and the D6 audit. The project's Google buckets remain 100 / 10,000.
+  search: GOOGLE_DISCOVERY_QUOTA_LIMITS.search - DISCOVERY_QUOTA_RESERVE.search,
+  units: GOOGLE_DISCOVERY_QUOTA_LIMITS.units - DISCOVERY_QUOTA_RESERVE.units,
+};
+
+/** Per-account fairness limits from the D1-D5 budget. */
+export const DEFAULT_DISCOVERY_ACCOUNT_LIMITS = {
+  batchesPerDay: 4,
+  refreshesPerDay: 1,
+  minBatchGapMs: 10 * 60 * 1000,
+  searchLeaseMs: 2 * 60 * 1000,
+} as const;
 
 export interface DiscoveryQuotaReservation {
   /** Pacific-Time calendar day, `YYYY-MM-DD`. */
@@ -47,6 +71,7 @@ export interface DiscoveryQuotaLedger {
 
 export type DiscoveryQuotaErrorCode =
   | "DISCOVERY_QUOTA_EXCEEDED"
+  | "DISCOVERY_ACCOUNT_LIMIT"
   | "DISCOVERY_LEDGER_UNAVAILABLE";
 
 export class DiscoveryQuotaError extends Error {
@@ -76,6 +101,34 @@ export function pacificDay(now: number): string {
   const part = (type: Intl.DateTimeFormatPartTypes): string =>
     parts.find((entry) => entry.type === type)?.value ?? "";
   return `${part("year")}-${part("month")}-${part("day")}`;
+}
+
+export type DiscoveryAccountRefusalReason = "batch-limit" | "refresh-limit";
+
+export type DiscoveryAccountReservation =
+  | { ok: true }
+  | { ok: false; reason: DiscoveryAccountRefusalReason };
+
+export interface DiscoveryAccountLedger {
+  /** Atomically counts a new batch, enforces the gap, and claims the search lock. */
+  reserveBatch(input: {
+    ownerId: string;
+    day: string;
+    limit: number;
+    minGapMs: number;
+    holder: string;
+    searchLeaseMs: number;
+    now: number;
+  }): Promise<DiscoveryAccountReservation>;
+  /** Atomically counts one refresh for the account and Pacific day. */
+  reserveRefresh(input: {
+    ownerId: string;
+    day: string;
+    limit: number;
+    now: number;
+  }): Promise<DiscoveryAccountReservation>;
+  /** Releases only the caller's search lock. */
+  releaseSearch(input: { ownerId: string; day: string; holder: string }): Promise<void>;
 }
 
 export interface SupabaseDiscoveryQuotaOptions {
@@ -198,6 +251,129 @@ export function createSupabaseDiscoveryQuotaLedger(
         );
       }
       return used;
+    },
+  };
+}
+
+const ACCOUNT_BATCH_RPC = "reserve_youtube_discovery_batch";
+const ACCOUNT_REFRESH_RPC = "reserve_youtube_discovery_refresh";
+const ACCOUNT_RELEASE_RPC = "release_youtube_discovery_search";
+
+function accountInputError(message: string): DiscoveryQuotaError {
+  return new DiscoveryQuotaError("DISCOVERY_LEDGER_UNAVAILABLE", message);
+}
+
+function validAccountInput(input: {
+  ownerId: string;
+  day: string;
+  limit: number;
+  now: number;
+}): void {
+  if (input.ownerId.trim().length === 0) throw accountInputError("A discovery account id is required.");
+  if (!DAY_PATTERN.test(input.day)) throw accountInputError("The discovery quota day must be YYYY-MM-DD.");
+  if (!Number.isInteger(input.limit) || input.limit < 1) {
+    throw accountInputError("A discovery account limit must be a positive whole number.");
+  }
+  if (!Number.isFinite(input.now)) throw accountInputError("A finite discovery timestamp is required.");
+}
+
+export function createSupabaseDiscoveryAccountLedger(
+  options: SupabaseDiscoveryQuotaOptions,
+): DiscoveryAccountLedger {
+  const base = options.url.replace(/\/+$/, "");
+  const headers = {
+    apikey: options.serviceRoleKey,
+    Authorization: `Bearer ${options.serviceRoleKey}`,
+    "Content-Type": "application/json",
+    Accept: "application/json",
+  };
+  const fetchImpl = options.fetchImpl ?? fetch;
+
+  async function request(target: string, init: RequestInit): Promise<unknown> {
+    let response: Response;
+    try {
+      response = await fetchImpl(target, {
+        ...init,
+        headers: { ...headers, ...(init.headers ?? {}) },
+        signal: AbortSignal.timeout(options.timeoutMs),
+      });
+    } catch {
+      throw accountInputError("The discovery account ledger is unreachable.");
+    }
+    if (!response.ok) {
+      throw accountInputError(`The discovery account ledger is unavailable (HTTP ${response.status}).`);
+    }
+    return response.json().catch(() => null);
+  }
+
+  async function reserve(
+    rpc: string,
+    body: Record<string, unknown>,
+    refusalReason: DiscoveryAccountRefusalReason,
+  ): Promise<DiscoveryAccountReservation> {
+    const payload = await request(`${base}/rest/v1/rpc/${rpc}`, {
+      method: "POST",
+      body: JSON.stringify(body),
+    });
+    if (payload === false || payload === null) return { ok: false, reason: refusalReason };
+    if (payload !== true) throw accountInputError("The discovery account ledger returned an unreadable reservation.");
+    return { ok: true };
+  }
+
+  return {
+    async reserveBatch(input) {
+      validAccountInput(input);
+      if (!Number.isInteger(input.minGapMs) || input.minGapMs < 0) {
+        throw accountInputError("The discovery batch gap must be a non-negative whole number.");
+      }
+      if (!Number.isInteger(input.searchLeaseMs) || input.searchLeaseMs < 1) {
+        throw accountInputError("The discovery search lease must be a positive whole number.");
+      }
+      if (input.holder.trim().length === 0) throw accountInputError("A discovery search holder is required.");
+      return reserve(
+        ACCOUNT_BATCH_RPC,
+        {
+          p_owner_id: input.ownerId,
+          p_day: input.day,
+          p_limit: input.limit,
+          p_min_gap_seconds: Math.ceil(input.minGapMs / 1000),
+          p_holder: input.holder,
+          p_search_ttl_seconds: Math.ceil(input.searchLeaseMs / 1000),
+          p_now: new Date(input.now).toISOString(),
+        },
+        "batch-limit",
+      );
+    },
+
+    async reserveRefresh(input) {
+      validAccountInput(input);
+      return reserve(
+        ACCOUNT_REFRESH_RPC,
+        {
+          p_owner_id: input.ownerId,
+          p_day: input.day,
+          p_limit: input.limit,
+          p_now: new Date(input.now).toISOString(),
+        },
+        "refresh-limit",
+      );
+    },
+
+    async releaseSearch(input) {
+      if (input.ownerId.trim().length === 0 || !DAY_PATTERN.test(input.day) || input.holder.trim().length === 0) {
+        throw accountInputError("A discovery search release needs an owner, day, and holder.");
+      }
+      await request(
+        `${base}/rest/v1/rpc/${ACCOUNT_RELEASE_RPC}`,
+        {
+          method: "POST",
+          body: JSON.stringify({
+            p_owner_id: input.ownerId,
+            p_day: input.day,
+            p_holder: input.holder,
+          }),
+        },
+      );
     },
   };
 }

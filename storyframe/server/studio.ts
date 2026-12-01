@@ -380,7 +380,9 @@ export function createStudioService(input: {
         day: null,
         buckets: [],
         batchCost: { search: 1, units: 101 },
+        refreshCost: { search: 0, units: 1 },
         canRefresh: false,
+        canRefreshSaved: false,
         reason: "ledger-unavailable",
       };
     }
@@ -466,21 +468,22 @@ export function createStudioService(input: {
     return created;
   }
 
-  async function generateBatch(ownerId: string, preferences: DiscoveryPreferences, format: DiscoveryFormat): Promise<{
-    ideas: DiscoveryIdea[];
-    evidence: DiscoveryEvidence[];
-  }> {
-    const at = now();
-    const evidenceDrafts = await input.providers.evidence(preferences, at);
+  async function storeEvidence(
+    ownerId: string,
+    drafts: DiscoveryEvidence[],
+    at: number,
+    forceRefresh: boolean,
+  ): Promise<DiscoveryEvidence[]> {
     const evidence: DiscoveryEvidence[] = [];
-    for (const draft of evidenceDrafts) {
+    for (const draft of drafts) {
       const existing = await input.store.findByKey(ownerId, "evidence", draft.id);
-      if (existing && evidenceIsFresh(existing, at)) {
+      if (existing && !forceRefresh && evidenceIsFresh(existing, at)) {
         evidence.push(evidenceFrom(existing));
         continue;
       }
       if (existing) {
-        // An expired row is refreshed in place so the citation id stays stable.
+        // A refreshed or expired row is updated in place so the citation id
+        // stays stable across a saved-ID refresh.
         const updated = await input.store.update(
           ownerId,
           "evidence",
@@ -494,6 +497,15 @@ export function createStudioService(input: {
       const row = await input.store.create(ownerId, "evidence", draft.id, { ...draft, id: draft.id });
       evidence.push(evidenceFrom(row));
     }
+    return evidence;
+  }
+
+  async function createIdeaBatch(
+    ownerId: string,
+    preferences: DiscoveryPreferences,
+    format: DiscoveryFormat,
+    evidence: DiscoveryEvidence[],
+  ): Promise<{ ideas: DiscoveryIdea[]; evidence: DiscoveryEvidence[] }> {
     const preferencesFingerprint = fingerprint(preferences);
     const batchId = randomUUID();
     const drafts = await input.providers.ideas({
@@ -513,6 +525,30 @@ export function createStudioService(input: {
     return { ideas: await storeIdeas(ownerId, { id: batchId, format }, drafts), evidence };
   }
 
+  async function generateBatch(ownerId: string, preferences: DiscoveryPreferences, format: DiscoveryFormat): Promise<{
+    ideas: DiscoveryIdea[];
+    evidence: DiscoveryEvidence[];
+  }> {
+    const at = now();
+    const evidenceDrafts = await input.providers.evidence(ownerId, preferences, at);
+    const evidence = await storeEvidence(ownerId, evidenceDrafts, at, false);
+    return createIdeaBatch(ownerId, preferences, format, evidence);
+  }
+
+  async function currentBatch(
+    ownerId: string,
+    preferences: DiscoveryPreferences,
+    format: DiscoveryFormat,
+  ): Promise<StudioRow | null> {
+    const preferencesFingerprint = fingerprint(preferences);
+    return (await list(ownerId, "idea_batch")).find(
+      (row) =>
+        row.data.format === format &&
+        row.data.stale !== true &&
+        row.data.preferencesFingerprint === preferencesFingerprint,
+    ) ?? null;
+  }
+
   async function discover(ownerId: string, format: DiscoveryFormat): Promise<DiscoveryStateResponse> {
     const preferences = await currentPreferences(ownerId);
     if (!preferences) {
@@ -525,12 +561,14 @@ export function createStudioService(input: {
         evidence: [],
         needsPreferences: true,
         needsBatch: false,
+        savedBatch: false,
         staleBatch: false,
         quota: await quotaView(),
       };
     }
     const preferencesFingerprint = fingerprint(preferences);
     const batches = await list(ownerId, "idea_batch");
+    let savedBatch = false;
     const current = batches.find(
       (row) =>
         row.data.format === format &&
@@ -542,6 +580,7 @@ export function createStudioService(input: {
       const batchId = typeof current.data.id === "string" ? current.data.id : current.id;
       const ideas = await ideasFor(ownerId, batchId);
       const citedIds = [...new Set(ideas.flatMap((idea) => idea.evidenceIds))];
+      savedBatch = ideas.length > 0 && citedIds.length > 0;
       const evidence = await evidenceFor(ownerId, citedIds);
       // A valid current batch returns its cards. Expired or missing evidence
       // makes the GET report needsBatch; it never regenerates or retires rows.
@@ -555,6 +594,7 @@ export function createStudioService(input: {
           evidence,
           needsPreferences: false,
           needsBatch: false,
+          savedBatch: true,
           staleBatch: false,
           quota: await quotaView(),
         };
@@ -571,6 +611,7 @@ export function createStudioService(input: {
       evidence: [],
       needsPreferences: false,
       needsBatch: true,
+      savedBatch,
       staleBatch: Boolean(current) || batches.some((row) => row.data.stale === true),
       quota: await quotaView(),
     };
@@ -579,7 +620,50 @@ export function createStudioService(input: {
   async function refresh(ownerId: string, format: DiscoveryFormat): Promise<DiscoveryStateResponse> {
     const preferences = await currentPreferences(ownerId);
     if (!preferences) throw new ApiError(400, "DISCOVERY_PREFERENCES_REQUIRED", "Set preferences before generating ideas.");
-    const generated = await generateBatch(ownerId, preferences, format);
+    const current = await currentBatch(ownerId, preferences, format);
+    let generated: { ideas: DiscoveryIdea[]; evidence: DiscoveryEvidence[] };
+    if (current) {
+      // The current batch already has the video ids. Re-read those ids with one
+      // videos.list call instead of spending another search, then generate the
+      // next set of cards from the refreshed evidence.
+      const batchId = typeof current.data.id === "string" ? current.data.id : current.id;
+      const ideas = await ideasFor(ownerId, batchId);
+      const ids = [...new Set(ideas.flatMap((idea) => idea.evidenceIds))];
+      if (ideas.length > 0 && ids.length > 0) {
+        const at = now();
+        const evidenceDrafts = await input.providers.refreshEvidence(ownerId, ids, preferences, at);
+        const evidence = await storeEvidence(ownerId, evidenceDrafts, at, true);
+        generated = await createIdeaBatch(ownerId, preferences, format, evidence);
+        // Keep the old cards saved but stop presenting their batch as current.
+        // A concurrent refresh may already have done this; either way the new
+        // batch is the newest record and becomes current.
+        await input.store
+          .update(ownerId, "idea_batch", current.id, { ...current.data, stale: true }, current.version)
+          .catch(() => undefined);
+        return {
+          ok: true,
+          demo: isDemoBatch(generated.ideas, generated.evidence),
+          preferences,
+          format,
+          ideas: generated.ideas,
+          evidence: generated.evidence,
+          needsPreferences: false,
+          needsBatch: false,
+          savedBatch: generated.evidence.length > 0,
+          staleBatch: true,
+          quota: await quotaView(),
+        };
+      }
+    }
+
+    // No saved batch exists (or it has no saved ids), so this is a new batch and
+    // must use search. The live provider counts it against the batch cap.
+    generated = await generateBatch(ownerId, preferences, format);
+    if (current) {
+      await input.store
+        .update(ownerId, "idea_batch", current.id, { ...current.data, stale: true }, current.version)
+        .catch(() => undefined);
+    }
     return {
       ok: true,
       demo: isDemoBatch(generated.ideas, generated.evidence),
@@ -589,6 +673,7 @@ export function createStudioService(input: {
       evidence: generated.evidence,
       needsPreferences: false,
       needsBatch: false,
+      savedBatch: generated.evidence.length > 0,
       staleBatch: true,
       quota: await quotaView(),
     };

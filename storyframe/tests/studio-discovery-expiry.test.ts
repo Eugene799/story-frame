@@ -80,6 +80,7 @@ describe("discovery evidence expiry and demo labels", () => {
 
     const waiting = await discover(app);
     expect(waiting.needsBatch).toBe(true);
+    expect(waiting.savedBatch).toBe(true);
     expect(waiting.ideas).toHaveLength(0);
     expect(waiting.evidence).toHaveLength(0);
     // GET is read-only: it does not create a replacement batch.
@@ -87,6 +88,7 @@ describe("discovery evidence expiry and demo labels", () => {
 
     const second = await refresh(app);
     expect(second.needsBatch).toBe(false);
+    expect(second.savedBatch).toBe(true);
     expect(second.evidence.length).toBeGreaterThan(0);
     expect(second.evidence.every((item) => Date.parse(item.expiresAt) > Date.now())).toBe(true);
     // The same deterministic source ids were refreshed in place, not duplicated.

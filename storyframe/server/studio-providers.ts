@@ -3,8 +3,9 @@
  *
  * D1-D5 live evidence is opt-in and off by default. The returned bundle always
  * keeps the deterministic fake idea, translation, publishing, and analytics
- * providers, so those paths stay demo-labeled. Only `evidence` is replaced,
- * and only when every prerequisite exists:
+ * providers, so those paths stay demo-labeled. Only `evidence`, its saved-id
+ * refresh, and its quota read are replaced, and only when every prerequisite
+ * exists:
  *
  *   1. `YOUTUBE_DISCOVERY_MODE=live`
  *   2. `YOUTUBE_DATA_API_KEY` is a real Data API key (`AIza...`)
@@ -16,7 +17,10 @@
  * falling back to demo evidence.
  */
 
-import { createSupabaseDiscoveryQuotaLedger } from "./discovery-quota";
+import {
+  createSupabaseDiscoveryAccountLedger,
+  createSupabaseDiscoveryQuotaLedger,
+} from "./discovery-quota";
 import { createYouTubeDiscoveryEvidence } from "./discovery-youtube";
 import { createFakeStudioProviders, type StudioProviders } from "./fake-studio";
 import { createYouTubeDataClient, isYouTubeDataApiKey } from "./youtube-data";
@@ -76,10 +80,21 @@ export function selectStudioProviders(
     apiKey,
     fetchImpl: options.fetchImpl,
   });
-  const evidence = createYouTubeDiscoveryEvidence({ client, ledger });
+  const account = createSupabaseDiscoveryAccountLedger({
+    url,
+    serviceRoleKey,
+    timeoutMs: options.timeoutMs ?? 5_000,
+    fetchImpl: options.fetchImpl,
+  });
+  const evidence = createYouTubeDiscoveryEvidence({ client, ledger, account });
 
   return {
-    providers: { ...fake, evidence: evidence.evidence, discoveryQuota: evidence.quota },
+    providers: {
+      ...fake,
+      evidence: evidence.evidence,
+      refreshEvidence: evidence.refreshEvidence,
+      discoveryQuota: evidence.quota,
+    },
     discovery: { mode: "youtube" },
   };
 }

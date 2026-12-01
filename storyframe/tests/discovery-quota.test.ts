@@ -1,7 +1,12 @@
 import { describe, expect, it } from "vitest";
 import {
+  createSupabaseDiscoveryAccountLedger,
   createSupabaseDiscoveryQuotaLedger,
+  DEFAULT_DISCOVERY_ACCOUNT_LIMITS,
+  DEFAULT_DISCOVERY_QUOTA_LIMITS,
+  DISCOVERY_QUOTA_RESERVE,
   DiscoveryQuotaError,
+  GOOGLE_DISCOVERY_QUOTA_LIMITS,
   pacificDay,
 } from "../server/discovery-quota";
 import { createMemoryDiscoveryQuotaLedger } from "./fake-discovery-quota";
@@ -25,6 +30,20 @@ describe("Pacific-Time quota day", () => {
 
   it("rejects a non-finite timestamp", () => {
     expect(() => pacificDay(Number.NaN)).toThrow(/finite timestamp/);
+  });
+});
+
+describe("discovery quota budget", () => {
+  it("holds back 20 searches and 500 units from user traffic", () => {
+    expect(GOOGLE_DISCOVERY_QUOTA_LIMITS).toEqual({ search: 100, units: 10_000 });
+    expect(DISCOVERY_QUOTA_RESERVE).toEqual({ search: 20, units: 500 });
+    expect(DEFAULT_DISCOVERY_QUOTA_LIMITS).toEqual({ search: 80, units: 9_500 });
+    expect(DEFAULT_DISCOVERY_ACCOUNT_LIMITS).toEqual({
+      batchesPerDay: 4,
+      refreshesPerDay: 1,
+      minBatchGapMs: 600_000,
+      searchLeaseMs: 120_000,
+    });
   });
 });
 
@@ -159,5 +178,76 @@ describe("Supabase quota ledger", () => {
       ledger.used({ day: "12/01/2026", bucket: "search" }),
     ).rejects.toMatchObject({ code: "DISCOVERY_LEDGER_UNAVAILABLE" });
     expect(calls).toHaveLength(0);
+  });
+});
+
+function accountLedgerWith(respond: (url: string, init: RequestInit) => Response) {
+  const { calls, fetchImpl } = fakeFetch(respond);
+  return {
+    calls,
+    ledger: createSupabaseDiscoveryAccountLedger({
+      url: "https://project.supabase.co/",
+      serviceRoleKey: "service-role-test",
+      timeoutMs: 1_000,
+      fetchImpl,
+    }),
+  };
+}
+
+describe("Supabase discovery account ledger", () => {
+  it("reserves a batch through the atomic RPC with gap and search-lease bounds", async () => {
+    const { calls, ledger } = accountLedgerWith(() => new Response("true", { status: 200 }));
+    expect(
+      await ledger.reserveBatch({
+        ownerId: "11111111-1111-4111-8111-111111111111",
+        day: "2026-12-01",
+        limit: 4,
+        minGapMs: 600_000,
+        holder: "22222222-2222-4222-8222-222222222222",
+        searchLeaseMs: 120_000,
+        now: Date.parse("2026-12-01T12:00:00.000Z"),
+      }),
+    ).toEqual({ ok: true });
+
+    expect(calls).toHaveLength(1);
+    expect(calls[0]?.url).toBe(
+      "https://project.supabase.co/rest/v1/rpc/reserve_youtube_discovery_batch",
+    );
+    expect(JSON.parse(String(calls[0]?.init.body))).toEqual({
+      p_owner_id: "11111111-1111-4111-8111-111111111111",
+      p_day: "2026-12-01",
+      p_limit: 4,
+      p_min_gap_seconds: 600,
+      p_holder: "22222222-2222-4222-8222-222222222222",
+      p_search_ttl_seconds: 120,
+      p_now: "2026-12-01T12:00:00.000Z",
+    });
+  });
+
+  it("reports a refused refresh and releases only through the holder RPC", async () => {
+    const refused = accountLedgerWith(() => new Response("false", { status: 200 }));
+    expect(
+      await refused.ledger.reserveRefresh({
+        ownerId: "11111111-1111-4111-8111-111111111111",
+        day: "2026-12-01",
+        limit: 1,
+        now: Date.parse("2026-12-01T12:00:00.000Z"),
+      }),
+    ).toEqual({ ok: false, reason: "refresh-limit" });
+
+    const released = accountLedgerWith(() => new Response("null", { status: 200 }));
+    await released.ledger.releaseSearch({
+      ownerId: "11111111-1111-4111-8111-111111111111",
+      day: "2026-12-01",
+      holder: "22222222-2222-4222-8222-222222222222",
+    });
+    expect(released.calls[0]?.url).toBe(
+      "https://project.supabase.co/rest/v1/rpc/release_youtube_discovery_search",
+    );
+    expect(JSON.parse(String(released.calls[0]?.init.body))).toEqual({
+      p_owner_id: "11111111-1111-4111-8111-111111111111",
+      p_day: "2026-12-01",
+      p_holder: "22222222-2222-4222-8222-222222222222",
+    });
   });
 });
