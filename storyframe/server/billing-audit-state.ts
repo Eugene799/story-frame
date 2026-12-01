@@ -18,8 +18,6 @@ export interface BillingAuditState {
   /** Owner id of the last fully checked row; null when the last pass finished. */
   after: string | null;
   updatedAt: string;
-  /** Last time a sweep reached the end of its filtered rows. */
-  lastCompletedAt: string | null;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -59,8 +57,6 @@ export function parseBillingAuditState(value: unknown): BillingAuditState {
     mode,
     after: typeof after === "string" ? after.toLowerCase() : null,
     updatedAt: timestamp(value.updatedAt, "updatedAt"),
-    lastCompletedAt:
-      value.lastCompletedAt === null ? null : timestamp(value.lastCompletedAt, "lastCompletedAt"),
   };
 }
 
@@ -99,21 +95,16 @@ export async function writeBillingAuditState(
 
 /** The state a completed or partially completed sweep should persist. */
 export function nextBillingAuditState(input: {
-  previous: BillingAuditState | null;
   report: BillingAuditSweepReport;
   provider: string;
   mode: BillingAuditStateMode;
-  now: number;
 }): BillingAuditState {
-  const at = new Date(input.now).toISOString();
   return {
     version: 1,
     provider: input.provider,
     mode: input.mode,
     after: input.report.nextOwnerId,
-    updatedAt: at,
-    lastCompletedAt:
-      input.report.nextOwnerId === null ? at : input.previous?.lastCompletedAt ?? null,
+    updatedAt: input.report.finishedAt,
   };
 }
 

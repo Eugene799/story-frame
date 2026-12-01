@@ -47,8 +47,7 @@ jobs:
           --state-file .billing-audit-state.json
           --coverage-alarm
       - name: Save sweep cursor
-        if: always()
-        continue-on-error: true
+        if: always() && hashFiles('.billing-audit-state.json') != ''
         uses: actions/cache/save@v4
         with:
           path: .billing-audit-state.json

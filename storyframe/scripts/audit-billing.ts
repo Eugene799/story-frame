@@ -164,11 +164,9 @@ try {
         await writeBillingAuditState(
           request.stateFile,
           nextBillingAuditState({
-            previous: previousState,
             report,
             provider: provider.name,
             mode,
-            now: Date.now(),
           }),
         );
       } catch (error) {

@@ -22,7 +22,6 @@ function state(overrides: Partial<BillingAuditState> = {}): BillingAuditState {
     mode: "test",
     after: OWNER_ID,
     updatedAt: CHECKED_AT,
-    lastCompletedAt: null,
     ...overrides,
   };
 }
@@ -68,19 +67,16 @@ describe("billing audit state", () => {
     expect(() => parseBillingAuditState({ ...state(), updatedAt: "not-a-time" })).toThrow(
       "updatedAt",
     );
-    expect(() => parseBillingAuditState({ ...state(), lastCompletedAt: "not-a-time" })).toThrow(
-      "lastCompletedAt",
-    );
   });
 
-  it("advances the cursor and records the last completed pass", () => {
-    const previous = state({ lastCompletedAt: "2026-11-30T00:00:00.000Z" });
+  it("advances or clears the cursor from the sweep itself", () => {
     const incomplete = nextBillingAuditState({
-      previous,
-      report: report({ nextOwnerId: OWNER_ID }),
+      report: report({
+        nextOwnerId: OWNER_ID,
+        finishedAt: "2026-12-01T01:00:00.000Z",
+      }),
       provider: "stripe",
       mode: "test",
-      now: Date.parse("2026-12-01T01:00:00.000Z"),
     });
     expect(incomplete).toEqual({
       version: 1,
@@ -88,15 +84,15 @@ describe("billing audit state", () => {
       mode: "test",
       after: OWNER_ID,
       updatedAt: "2026-12-01T01:00:00.000Z",
-      lastCompletedAt: "2026-11-30T00:00:00.000Z",
     });
 
     const complete = nextBillingAuditState({
-      previous: incomplete,
-      report: report({ nextOwnerId: null }),
+      report: report({
+        nextOwnerId: null,
+        finishedAt: "2026-12-02T01:00:00.000Z",
+      }),
       provider: "stripe",
       mode: "test",
-      now: Date.parse("2026-12-02T01:00:00.000Z"),
     });
     expect(complete).toEqual({
       version: 1,
@@ -104,7 +100,6 @@ describe("billing audit state", () => {
       mode: "test",
       after: null,
       updatedAt: "2026-12-02T01:00:00.000Z",
-      lastCompletedAt: "2026-12-02T01:00:00.000Z",
     });
   });
 
@@ -125,10 +120,8 @@ describe("billing audit state", () => {
     await expect(readBillingAuditState(path)).resolves.toEqual(state());
     expect((await readdir(join(dir, "nested"))).sort()).toEqual(["state.json"]);
 
-    await writeBillingAuditState(path, state({ after: null, lastCompletedAt: CHECKED_AT }));
-    await expect(readBillingAuditState(path)).resolves.toEqual(
-      state({ after: null, lastCompletedAt: CHECKED_AT }),
-    );
+    await writeBillingAuditState(path, state({ after: null }));
+    await expect(readBillingAuditState(path)).resolves.toEqual(state({ after: null }));
     expect((await readdir(join(dir, "nested"))).sort()).toEqual(["state.json"]);
   });
 
