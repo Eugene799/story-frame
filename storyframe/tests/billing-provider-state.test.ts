@@ -36,6 +36,7 @@ function report(
     ignored: 0,
     findings: [],
     nextCursor: null,
+    restarted: false,
     ...overrides,
   };
 }

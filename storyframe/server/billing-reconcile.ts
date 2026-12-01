@@ -1,5 +1,5 @@
 import type { BillingStore } from "./billing";
-import type { BillingProvider } from "./billing-provider";
+import type { BillingProvider, BillingProviderSubscriptionPage } from "./billing-provider";
 
 const DEFAULT_PAGE_LIMIT = 100;
 const MAX_PAGE_LIMIT = 100;
@@ -30,6 +30,8 @@ export interface BillingProviderReconciliationReport {
   findings: BillingProviderOrphan[];
   /** Provider cursor for the next run; null when the enumeration ended. */
   nextCursor: string | null;
+  /** True when a page request failed and the scan restarted from the beginning. */
+  restarted: boolean;
 }
 
 function boundedWholeNumber(name: string, value: number, max: number): number {
@@ -49,7 +51,8 @@ export function billingProviderReconciliationExitCode(
 /**
  * Reasons a scheduled coverage alarm should fire for this reconciliation.
  * A resumed run can legitimately reach an empty page, so a zero scan only
- * alarms when the enumeration started from the beginning.
+ * alarms when the enumeration effectively started from the beginning; a
+ * restart counts as starting over.
  */
 export function billingProviderReconciliationAlarm(
   report: BillingProviderReconciliationReport,
@@ -58,7 +61,9 @@ export function billingProviderReconciliationAlarm(
   const reasons: string[] = [];
   if (report.findings.length > 0) reasons.push("findings");
   if (report.nextCursor !== null) reasons.push("incomplete");
-  if (report.scanned === 0 && !options.resumed) reasons.push("no subscriptions scanned");
+  if (report.scanned === 0 && (report.restarted || !options.resumed)) {
+    reasons.push("no subscriptions scanned");
+  }
   return reasons;
 }
 
@@ -98,9 +103,29 @@ export async function runBillingProviderReconciliation(input: {
   let cursor: string | null = input.cursor ?? null;
   let lastProcessedId: string | null = null;
   let nextCursor: string | null = null;
+  let restarted = false;
 
   for (;;) {
-    const page = await list.call(input.provider, { cursor, limit });
+    let page: BillingProviderSubscriptionPage;
+    try {
+      page = await list.call(input.provider, { cursor, limit });
+    } catch (error) {
+      if (restarted || cursor === null) throw error;
+      // The provider can reject a cursor whose subscription was canceled or
+      // removed since the last run. A read-only rescan is safer than failing
+      // the scheduled audit forever, so restart once from the beginning and
+      // discard any partial page results.
+      restarted = true;
+      cursor = null;
+      lastProcessedId = null;
+      nextCursor = null;
+      scanned = 0;
+      linked = 0;
+      tombstoned = 0;
+      ignored = 0;
+      findings.length = 0;
+      continue;
+    }
     if (page.subscriptions.length === 0) break;
 
     let stopped = false;
@@ -166,6 +191,7 @@ export async function runBillingProviderReconciliation(input: {
     ignored,
     findings,
     nextCursor,
+    restarted,
   };
 }
 
@@ -178,6 +204,11 @@ export function formatBillingProviderReconciliation(
     `scanned: ${report.scanned}  linked: ${report.linked}  tombstones: ${report.tombstoned}  ignored: ${report.ignored}  findings: ${report.findings.length}`,
     `checked at: ${report.checkedAt}`,
   ];
+  if (report.restarted) {
+    lines.push(
+      "RESTART the resumed page was rejected; the audit restarted from the beginning. Nothing was changed.",
+    );
+  }
   for (const finding of report.findings) {
     lines.push(
       `ORPHAN ${finding.providerSubscriptionId} owner=${finding.ownerId ?? "none"} status=active period_end=${finding.currentPeriodEnd ?? "unknown"}`,
@@ -208,6 +239,7 @@ export function formatBillingProviderReconciliationJson(
       checkedAt: report.checkedAt,
       finishedAt: report.finishedAt,
       durationMs: report.durationMs,
+      restarted: report.restarted,
       counts: {
         scanned: report.scanned,
         linked: report.linked,

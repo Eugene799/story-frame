@@ -53,6 +53,7 @@ function reconcileReport(
     ignored: 0,
     findings: [],
     nextCursor: null,
+    restarted: false,
     ...overrides,
   };
 }
@@ -207,9 +208,115 @@ describe("provider-first billing reconciliation", () => {
     });
 
     expect(calls).toEqual([null]);
-    expect(report).toMatchObject({ scanned: 2, nextCursor: null, findings: [] });
+    expect(report).toMatchObject({ scanned: 2, nextCursor: null, findings: [], restarted: false });
     expect(formatBillingProviderReconciliation(report)).toContain("PASS no active provider");
     expect(billingProviderReconciliationExitCode(report)).toBe(0);
+  });
+
+  it("restarts once from the beginning when a resumed cursor is rejected", async () => {
+    const calls: (string | null)[] = [];
+    const provider = {
+      name: "stripe",
+      async listSubscriptions(input: { cursor?: string | null } = {}) {
+        const cursor = input.cursor ?? null;
+        calls.push(cursor);
+        if (cursor === "sub_deleted") throw new Error("No such subscription");
+        return page([summary("sub_orphan")]);
+      },
+    } as unknown as BillingProvider;
+
+    const report = await runBillingProviderReconciliation({
+      store: reconcileStore(),
+      provider,
+      livemode: false,
+      limit: 10,
+      cursor: "sub_deleted",
+    });
+
+    expect(calls).toEqual(["sub_deleted", null]);
+    expect(report).toMatchObject({ restarted: true, scanned: 1, nextCursor: null });
+    expect(report.findings.map((finding) => finding.providerSubscriptionId)).toEqual([
+      "sub_orphan",
+    ]);
+    expect(formatBillingProviderReconciliation(report)).toContain("RESTART");
+    expect(billingProviderReconciliationExitCode(report)).toBe(1);
+  });
+
+  it("discards partial results when a later page is rejected", async () => {
+    let freshCalls = 0;
+    const calls: (string | null)[] = [];
+    const provider = {
+      name: "stripe",
+      async listSubscriptions(input: { cursor?: string | null } = {}) {
+        const cursor = input.cursor ?? null;
+        calls.push(cursor);
+        if (cursor === "sub_page") throw new Error("No such subscription");
+        freshCalls += 1;
+        return freshCalls === 1
+          ? page([summary("sub_orphan"), summary("sub_page")], "sub_page")
+          : page([summary("sub_linked")]);
+      },
+    } as unknown as BillingProvider;
+
+    const report = await runBillingProviderReconciliation({
+      store: reconcileStore(["sub_linked"]),
+      provider,
+      livemode: false,
+      limit: 10,
+    });
+
+    expect(calls).toEqual([null, "sub_page", null]);
+    expect(report).toMatchObject({
+      restarted: true,
+      scanned: 1,
+      linked: 1,
+      findings: [],
+      nextCursor: null,
+    });
+    expect(billingProviderReconciliationExitCode(report)).toBe(0);
+  });
+
+  it("does not restart when the first page from the beginning fails", async () => {
+    const calls: (string | null)[] = [];
+    const provider = {
+      name: "stripe",
+      async listSubscriptions(input: { cursor?: string | null } = {}) {
+        calls.push(input.cursor ?? null);
+        throw new Error("provider unavailable");
+      },
+    } as unknown as BillingProvider;
+
+    await expect(
+      runBillingProviderReconciliation({
+        store: reconcileStore(),
+        provider,
+        livemode: false,
+        limit: 10,
+      }),
+    ).rejects.toThrow("provider unavailable");
+    expect(calls).toEqual([null]);
+  });
+
+  it("fails instead of restarting a second time", async () => {
+    const calls: (string | null)[] = [];
+    const provider = {
+      name: "stripe",
+      async listSubscriptions(input: { cursor?: string | null } = {}) {
+        calls.push(input.cursor ?? null);
+        throw new Error("provider unavailable");
+      },
+    } as unknown as BillingProvider;
+
+    await expect(
+      runBillingProviderReconciliation({
+        store: reconcileStore(),
+        provider,
+        livemode: false,
+        limit: 10,
+        cursor: "sub_deleted",
+      }),
+    ).rejects.toThrow("provider unavailable");
+    expect(calls).toEqual(["sub_deleted", null]);
   });
 
   it("records timing from the injected clock", async () => {
@@ -283,6 +390,7 @@ describe("provider-first billing reconciliation", () => {
     const parsed = JSON.parse(formatBillingProviderReconciliationJson(report, "test"));
     expect(parsed).toMatchObject({
       mode: "test",
+      restarted: false,
       counts: { scanned: 1, linked: 0, tombstoned: 0, ignored: 0, findings: 1 },
       nextCursor: null,
     });
@@ -303,6 +411,9 @@ describe("provider-first billing reconciliation", () => {
       "no subscriptions scanned",
     ]);
     expect(billingProviderReconciliationAlarm(reconcileReport(), { resumed: true })).toEqual([]);
+    expect(
+      billingProviderReconciliationAlarm(reconcileReport({ restarted: true }), { resumed: true }),
+    ).toEqual(["no subscriptions scanned"]);
     expect(
       billingProviderReconciliationAlarm(reconcileReport({ scanned: 2, linked: 2 }), {
         resumed: false,
