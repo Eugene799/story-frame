@@ -123,7 +123,7 @@ npm run verify:clip-edit-live -- --approve # opt-in: one real JSON2Video clip pl
 npm run verify:sql        # apply every migration to in-memory PostgreSQL and assert RLS, triggers, cascades
 npm run audit:media       # read-only bucket-vs-database orphan audit (needs hosted Supabase + R2 values)
 npm run audit:billing -- --owner <uuid> # read-only Stripe-vs-local subscription check
-npm run audit:billing -- --provider-first [--json] # read-only provider-first check (test mode)
+npm run audit:billing -- --provider-first [--cursor <id>] [--json] # read-only provider-first check (test mode)
 npm run start:server      # server without watch
 npm start                 # production start, after npm run build
 ```
@@ -1385,12 +1385,14 @@ incomplete until its final page. Run the same resumable check locally with
 `npm run audit:billing -- --all --state-file .billing-audit-state.json
 --coverage-alarm`.
 
-`npm run audit:billing -- --provider-first [--json]` is the reverse, read-only
-check: it pages every Stripe test-mode subscription and reports active ones that
-have neither a local row nor a deliberate orphan tombstone. It scans at most
-1,000 subscriptions per run, prints `nextCursor` when it stops at that cap, and
-exits `1` for a finding or a remaining cursor. A live key is refused; it never
-writes provider or local billing state.
+`npm run audit:billing -- --provider-first [--cursor <id>] [--json]` is the
+reverse, read-only check: it pages every Stripe test-mode subscription and
+reports active ones that have neither a local row nor a deliberate orphan
+tombstone. It scans at most 1,000 subscriptions per run; a run that reaches the
+end of the list exactly at that cap is complete, otherwise the reported
+`nextCursor` resumes the next run through `--cursor`. It exits `1` for a finding
+or a remaining cursor. A live key is refused; it never writes provider or local
+billing state.
 
 The Stripe adapter creates a subscription-mode Checkout Session server-side with
 the exact amount, plan/owner metadata, and the checkout id as Stripe's idempotency

@@ -129,6 +129,7 @@ try {
       store,
       provider,
       livemode: mode === "live",
+      cursor: request.cursor,
     });
     if (request.json) {
       console.log(formatBillingProviderReconciliationJson(report, mode));

@@ -174,6 +174,25 @@ describe("provider-first billing reconciliation", () => {
     expect(report.nextCursor).toBe("sub_b");
   });
 
+  it("reports complete when the list ends exactly at the subscription cap", async () => {
+    const pages = new Map<string, BillingProviderSubscriptionPage>([
+      ["START", page([summary("sub_a"), summary("sub_b")])],
+    ]);
+    const { provider, calls } = pagedProvider(pages);
+    const report = await runBillingProviderReconciliation({
+      store: reconcileStore(["sub_a", "sub_b"]),
+      provider,
+      livemode: false,
+      limit: 10,
+      maxSubscriptions: 2,
+    });
+
+    expect(calls).toEqual([null]);
+    expect(report).toMatchObject({ scanned: 2, nextCursor: null, findings: [] });
+    expect(formatBillingProviderReconciliation(report)).toContain("PASS no active provider");
+    expect(billingProviderReconciliationExitCode(report)).toBe(0);
+  });
+
   it("records timing from the injected clock", async () => {
     const startedMs = Date.parse(CHECKED_AT);
     let calls = 0;

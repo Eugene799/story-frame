@@ -211,15 +211,20 @@ describe("billing drift audit arguments", () => {
     });
   });
 
-  it("accepts the provider-first mode with only JSON output", () => {
+  it("accepts the provider-first mode with optional JSON output and resume cursor", () => {
     expect(parseBillingAuditArguments(["--provider-first"])).toEqual({
       mode: "provider",
+      cursor: null,
       json: false,
     });
     expect(parseBillingAuditArguments(["--provider-first", "--json"])).toEqual({
       mode: "provider",
+      cursor: null,
       json: true,
     });
+    expect(
+      parseBillingAuditArguments(["--provider-first", "--cursor", "sub_123", "--json"]),
+    ).toEqual({ mode: "provider", cursor: "sub_123", json: true });
   });
 
   it("rejects provider-first combinations that imply a sweep", () => {
@@ -230,7 +235,7 @@ describe("billing drift audit arguments", () => {
       ["--provider-first", "--limit", "10"],
       ["--provider-first", "--state-file", "state.json"],
     ]) {
-      expect(() => parseBillingAuditArguments(argv)).toThrow("only be combined with --json");
+      expect(() => parseBillingAuditArguments(argv)).toThrow("cannot be combined");
     }
     expect(() => parseBillingAuditArguments(["--provider-first=1"])).toThrow(
       "does not take a value",
@@ -254,6 +259,12 @@ describe("billing drift audit arguments", () => {
     expect(() => parseBillingAuditArguments(["--all", "--all"])).toThrow("only be given once");
     expect(() => parseBillingAuditArguments(["--all=1"])).toThrow("does not take a value");
     expect(() => parseBillingAuditArguments(["--limit", "10"])).toThrow("requires --all");
+    expect(() => parseBillingAuditArguments(["--all", "--cursor", "sub_123"])).toThrow(
+      "requires --provider-first",
+    );
+    expect(() => parseBillingAuditArguments(["--provider-first", "--cursor"])).toThrow(
+      "requires a value",
+    );
     expect(() => parseBillingAuditArguments(["--all", "--limit", "0"])).toThrow("1 to 200");
     expect(() => parseBillingAuditArguments(["--all", "--limit", "201"])).toThrow("1 to 200");
     expect(() => parseBillingAuditArguments(["--all", "--limit", "1.5"])).toThrow("whole number");

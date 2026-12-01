@@ -11,7 +11,7 @@ import { DEFAULT_BILLING_PLANS } from "./billing-plans";
 export const BILLING_AUDIT_USAGE =
   "Usage: npm run audit:billing -- --owner <uuid>\n" +
   "       npm run audit:billing -- --all [--limit <n>] [--max-accounts <n>] [--max-runtime <seconds>] [--after <uuid>] [--state-file <path>] [--coverage-alarm] [--json]\n" +
-  "       npm run audit:billing -- --provider-first [--json]";
+  "       npm run audit:billing -- --provider-first [--cursor <id>] [--json]";
 
 const OWNER_ID_PATTERN =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -27,7 +27,7 @@ type StripeKeyMode = "test" | "live";
 
 export type BillingAuditArguments =
   | { mode: "owner"; ownerId: string }
-  | { mode: "provider"; json: boolean }
+  | { mode: "provider"; cursor: string | null; json: boolean }
   | {
       mode: "sweep";
       after: string | null;
@@ -87,6 +87,7 @@ export function parseBillingAuditArguments(argv: string[]): BillingAuditArgument
     if (
       name !== "--owner" &&
       name !== "--after" &&
+      name !== "--cursor" &&
       name !== "--limit" &&
       name !== "--max-accounts" &&
       name !== "--max-runtime" &&
@@ -113,11 +114,19 @@ export function parseBillingAuditArguments(argv: string[]): BillingAuditArgument
   const providerFirst = flags.has("--provider-first");
   const owner = values.get("--owner");
   if (providerFirst) {
-    if (all || coverageAlarm || owner !== undefined || values.size > 0) {
-      throw new Error("--provider-first can only be combined with --json.");
+    for (const name of flags) {
+      if (name !== "--provider-first" && name !== "--json") {
+        throw new Error(`${name} cannot be combined with --provider-first.`);
+      }
     }
-    return { mode: "provider", json };
+    for (const name of values.keys()) {
+      if (name !== "--cursor") {
+        throw new Error(`${name} cannot be combined with --provider-first.`);
+      }
+    }
+    return { mode: "provider", cursor: values.get("--cursor") ?? null, json };
   }
+  if (values.has("--cursor")) throw new Error("--cursor requires --provider-first.");
   if (all && owner !== undefined) throw new Error("--owner and --all cannot be combined.");
   if (!all) {
     if (values.has("--after")) throw new Error("--after requires --all.");

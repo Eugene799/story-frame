@@ -130,11 +130,12 @@ export async function runBillingProviderReconciliation(input: {
       }
     }
     if (stopped) break;
+    // A page that ends the list is complete even when it filled the cap exactly.
+    if (page.nextCursor === null) break;
     if (scanned >= maxSubscriptions) {
       nextCursor = lastProcessedId;
       break;
     }
-    if (page.nextCursor === null) break;
     cursor = page.nextCursor;
   }
 
@@ -168,7 +169,7 @@ export function formatBillingProviderReconciliation(
   }
   if (report.nextCursor !== null) {
     lines.push(
-      `INCOMPLETE  stopped at the subscription cap; resume after ${report.nextCursor}. Nothing was changed.`,
+      `INCOMPLETE  stopped at the subscription cap; resume with --provider-first --cursor ${report.nextCursor}. Nothing was changed.`,
     );
   } else if (report.findings.length === 0) {
     lines.push("PASS no active provider subscriptions without a local row or tombstone.");
