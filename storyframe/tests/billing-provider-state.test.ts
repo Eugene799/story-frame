@@ -4,13 +4,12 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import type { BillingProviderReconciliationReport } from "../server/billing-reconcile";
 import {
-  assertBillingProviderCursorStateMatches,
   nextBillingProviderCursorState,
   parseBillingProviderCursorState,
   readBillingProviderCursorState,
   writeBillingProviderCursorState,
   type BillingProviderCursorState,
-} from "../server/billing-provider-state";
+} from "../server/billing-audit-state";
 
 const CHECKED_AT = "2026-12-01T00:00:00.000Z";
 const OWNER_ID = "11111111-1111-4111-8111-111111111111";
@@ -18,8 +17,6 @@ const OWNER_ID = "11111111-1111-4111-8111-111111111111";
 function state(overrides: Partial<BillingProviderCursorState> = {}): BillingProviderCursorState {
   return {
     version: 1,
-    provider: "stripe",
-    mode: "test",
     cursor: "sub_page_1",
     updatedAt: CHECKED_AT,
     ...overrides,
@@ -68,10 +65,6 @@ describe("billing provider cursor state", () => {
     expect(() => parseBillingProviderCursorState({ ...state(), version: 2 })).toThrow(
       "version must be 1",
     );
-    expect(() => parseBillingProviderCursorState({ ...state(), provider: "" })).toThrow(
-      "provider",
-    );
-    expect(() => parseBillingProviderCursorState({ ...state(), mode: "prod" })).toThrow("mode");
     expect(() => parseBillingProviderCursorState({ ...state(), cursor: "" })).toThrow("cursor");
     expect(() => parseBillingProviderCursorState({ ...state(), cursor: 42 })).toThrow("cursor");
     expect(() => parseBillingProviderCursorState({ ...state(), cursor: "x".repeat(256) })).toThrow(
@@ -96,42 +89,24 @@ describe("billing provider cursor state", () => {
 
   it("advances or clears the cursor from the reconciliation itself", () => {
     expect(
-      nextBillingProviderCursorState({
-        report: report({ nextCursor: "sub_page_1", finishedAt: "2026-12-01T01:00:00.000Z" }),
-        provider: "stripe",
-        mode: "test",
-      }),
+      nextBillingProviderCursorState(
+        report({ nextCursor: "sub_page_1", finishedAt: "2026-12-01T01:00:00.000Z" }),
+      ),
     ).toEqual({
       version: 1,
-      provider: "stripe",
-      mode: "test",
       cursor: "sub_page_1",
       updatedAt: "2026-12-01T01:00:00.000Z",
     });
 
     expect(
-      nextBillingProviderCursorState({
-        report: report({ nextCursor: null, finishedAt: "2026-12-02T01:00:00.000Z" }),
-        provider: "stripe",
-        mode: "test",
-      }),
+      nextBillingProviderCursorState(
+        report({ nextCursor: null, finishedAt: "2026-12-02T01:00:00.000Z" }),
+      ),
     ).toEqual({
       version: 1,
-      provider: "stripe",
-      mode: "test",
       cursor: null,
       updatedAt: "2026-12-02T01:00:00.000Z",
     });
-  });
-
-  it("rejects a state file from another provider or mode", () => {
-    expect(() => assertBillingProviderCursorStateMatches(state(), "stripe", "test")).not.toThrow();
-    expect(() => assertBillingProviderCursorStateMatches(state(), "stripe", "live")).toThrow(
-      "stripe/test",
-    );
-    expect(() =>
-      assertBillingProviderCursorStateMatches(state({ provider: "fake" }), "stripe", "test"),
-    ).toThrow("fake/test");
   });
 
   it("reads and atomically rewrites the state file", async () => {

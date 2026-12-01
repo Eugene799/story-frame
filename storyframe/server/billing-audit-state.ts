@@ -1,6 +1,7 @@
 import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { dirname } from "node:path";
 import type { BillingAuditSweepReport } from "./billing-audit";
+import type { BillingProviderReconciliationReport } from "./billing-reconcile";
 
 const OWNER_ID_PATTERN =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -20,6 +21,17 @@ export interface BillingAuditState {
   updatedAt: string;
 }
 
+/**
+ * The small, Git-ignored file that lets a scheduled provider-first audit
+ * resume after the subscription id where the previous run stopped.
+ */
+export interface BillingProviderCursorState {
+  version: 1;
+  /** Provider subscription id of the last scanned row; null when complete. */
+  cursor: string | null;
+  updatedAt: string;
+}
+
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
@@ -31,7 +43,35 @@ function timestamp(value: unknown, field: string): string {
   return value;
 }
 
-/** Parses persisted audit metadata and fails closed on an incompatible file. */
+/** Reads audit metadata; a missing file means this is the first run. */
+async function readJsonState(path: string, label: string): Promise<unknown | null> {
+  let raw: string;
+  try {
+    raw = await readFile(path, "utf8");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+    throw error;
+  }
+  try {
+    return JSON.parse(raw) as unknown;
+  } catch {
+    throw new Error(`The ${label} file at ${path} is not valid JSON.`);
+  }
+}
+
+/** Replaces the state file atomically so a crash cannot leave half a cursor. */
+async function writeJsonState(path: string, state: unknown): Promise<void> {
+  await mkdir(dirname(path), { recursive: true });
+  const temporary = `${path}.${process.pid}.${Date.now()}.tmp`;
+  try {
+    await writeFile(temporary, `${JSON.stringify(state, null, 2)}\n`, "utf8");
+    await rename(temporary, path);
+  } finally {
+    await rm(temporary, { force: true });
+  }
+}
+
+/** Parses persisted sweep metadata and fails closed on an incompatible file. */
 export function parseBillingAuditState(value: unknown): BillingAuditState {
   if (!isRecord(value)) throw new Error("Billing audit state must be a JSON object.");
   if (value.version !== 1) throw new Error("Billing audit state version must be 1.");
@@ -60,37 +100,18 @@ export function parseBillingAuditState(value: unknown): BillingAuditState {
   };
 }
 
-/** Reads the cursor state; a missing file means this is the first run. */
+/** Reads the sweep cursor state; a missing file means this is the first run. */
 export async function readBillingAuditState(path: string): Promise<BillingAuditState | null> {
-  let raw: string;
-  try {
-    raw = await readFile(path, "utf8");
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
-    throw error;
-  }
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(raw);
-  } catch {
-    throw new Error(`The billing audit state file at ${path} is not valid JSON.`);
-  }
-  return parseBillingAuditState(parsed);
+  const parsed = await readJsonState(path, "billing audit state");
+  return parsed === null ? null : parseBillingAuditState(parsed);
 }
 
-/** Replaces the state file atomically so a crash cannot leave half a cursor. */
+/** Replaces the sweep state file atomically. */
 export async function writeBillingAuditState(
   path: string,
   state: BillingAuditState,
 ): Promise<void> {
-  await mkdir(dirname(path), { recursive: true });
-  const temporary = `${path}.${process.pid}.${Date.now()}.tmp`;
-  try {
-    await writeFile(temporary, `${JSON.stringify(state, null, 2)}\n`, "utf8");
-    await rename(temporary, path);
-  } finally {
-    await rm(temporary, { force: true });
-  }
+  await writeJsonState(path, state);
 }
 
 /** The state a completed or partially completed sweep should persist. */
@@ -119,4 +140,57 @@ export function assertBillingAuditStateMatches(
       `The billing audit state belongs to ${state.provider}/${state.mode}; this run is ${provider}/${mode}.`,
     );
   }
+}
+
+/** Parses persisted provider metadata and fails closed on an incompatible file. */
+export function parseBillingProviderCursorState(value: unknown): BillingProviderCursorState {
+  if (!isRecord(value)) throw new Error("Billing provider state must be a JSON object.");
+  if (value.version !== 1) throw new Error("Billing provider state version must be 1.");
+
+  const rawCursor = value.cursor;
+  let cursor: string | null;
+  if (rawCursor === null) {
+    cursor = null;
+  } else if (
+    typeof rawCursor === "string" &&
+    rawCursor.length > 0 &&
+    rawCursor.length <= 255
+  ) {
+    cursor = rawCursor;
+  } else {
+    throw new Error("Billing provider state cursor must be a provider subscription id or null.");
+  }
+
+  return {
+    version: 1,
+    cursor,
+    updatedAt: timestamp(value.updatedAt, "updatedAt"),
+  };
+}
+
+/** Reads the provider cursor state; a missing file means this is the first run. */
+export async function readBillingProviderCursorState(
+  path: string,
+): Promise<BillingProviderCursorState | null> {
+  const parsed = await readJsonState(path, "billing provider state");
+  return parsed === null ? null : parseBillingProviderCursorState(parsed);
+}
+
+/** Replaces the provider state file atomically. */
+export async function writeBillingProviderCursorState(
+  path: string,
+  state: BillingProviderCursorState,
+): Promise<void> {
+  await writeJsonState(path, state);
+}
+
+/** The state a completed or partially completed reconciliation should persist. */
+export function nextBillingProviderCursorState(
+  report: BillingProviderReconciliationReport,
+): BillingProviderCursorState {
+  return {
+    version: 1,
+    cursor: report.nextCursor,
+    updatedAt: report.finishedAt,
+  };
 }

@@ -298,13 +298,16 @@ describe("provider-first billing reconciliation", () => {
     expect(billingProviderReconciliationExitCode(clean)).toBe(0);
   });
 
-  it("alarms on findings, an incomplete run, or zero scanned subscriptions", () => {
-    expect(billingProviderReconciliationAlarm(reconcileReport())).toEqual([
+  it("alarms on findings, an incomplete run, or a fresh run that scanned nothing", () => {
+    expect(billingProviderReconciliationAlarm(reconcileReport(), { resumed: false })).toEqual([
       "no subscriptions scanned",
     ]);
-    expect(billingProviderReconciliationAlarm(reconcileReport({ scanned: 2, linked: 2 }))).toEqual(
-      [],
-    );
+    expect(billingProviderReconciliationAlarm(reconcileReport(), { resumed: true })).toEqual([]);
+    expect(
+      billingProviderReconciliationAlarm(reconcileReport({ scanned: 2, linked: 2 }), {
+        resumed: false,
+      }),
+    ).toEqual([]);
     expect(
       billingProviderReconciliationAlarm(
         reconcileReport({
@@ -319,16 +322,15 @@ describe("provider-first billing reconciliation", () => {
             },
           ],
         }),
+        { resumed: true },
       ),
     ).toEqual(["findings"]);
     expect(
-      billingProviderReconciliationAlarm(reconcileReport({ scanned: 2, nextCursor: "sub_page_1" })),
-    ).toEqual(["incomplete"]);
-    expect(
       billingProviderReconciliationAlarm(
-        reconcileReport({ scanned: 0, nextCursor: "sub_page_1" }),
+        reconcileReport({ scanned: 2, nextCursor: "sub_page_1" }),
+        { resumed: false },
       ),
-    ).toEqual(["incomplete", "no subscriptions scanned"]);
+    ).toEqual(["incomplete"]);
   });
 });
 

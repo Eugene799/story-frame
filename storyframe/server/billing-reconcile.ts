@@ -46,14 +46,19 @@ export function billingProviderReconciliationExitCode(
   return report.findings.length > 0 || report.nextCursor !== null ? 1 : 0;
 }
 
-/** Reasons a scheduled coverage alarm should fire for this reconciliation. */
+/**
+ * Reasons a scheduled coverage alarm should fire for this reconciliation.
+ * A resumed run can legitimately reach an empty page, so a zero scan only
+ * alarms when the enumeration started from the beginning.
+ */
 export function billingProviderReconciliationAlarm(
   report: BillingProviderReconciliationReport,
+  options: { resumed: boolean },
 ): string[] {
   const reasons: string[] = [];
   if (report.findings.length > 0) reasons.push("findings");
   if (report.nextCursor !== null) reasons.push("incomplete");
-  if (report.scanned === 0) reasons.push("no subscriptions scanned");
+  if (report.scanned === 0 && !options.resumed) reasons.push("no subscriptions scanned");
   return reasons;
 }
 

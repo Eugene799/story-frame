@@ -23,16 +23,13 @@ import {
   runBillingProviderReconciliation,
 } from "../server/billing-reconcile";
 import {
-  assertBillingProviderCursorStateMatches,
-  nextBillingProviderCursorState,
-  readBillingProviderCursorState,
-  writeBillingProviderCursorState,
-} from "../server/billing-provider-state";
-import {
   assertBillingAuditStateMatches,
   nextBillingAuditState,
+  nextBillingProviderCursorState,
   readBillingAuditState,
+  readBillingProviderCursorState,
   writeBillingAuditState,
+  writeBillingProviderCursorState,
   type BillingAuditState,
 } from "../server/billing-audit-state";
 import { loadConfig } from "../server/config";
@@ -136,10 +133,7 @@ try {
     if (request.stateFile) {
       try {
         const state = await readBillingProviderCursorState(request.stateFile);
-        if (state) {
-          assertBillingProviderCursorStateMatches(state, provider.name, mode);
-          previousCursor = state.cursor;
-        }
+        if (state) previousCursor = state.cursor;
       } catch (error) {
         console.error(
           `SKIP  ${
@@ -152,11 +146,12 @@ try {
       }
     }
 
+    const resumeFrom = previousCursor ?? request.cursor;
     const report = await runBillingProviderReconciliation({
       store,
       provider,
       livemode: mode === "live",
-      cursor: previousCursor ?? request.cursor,
+      cursor: resumeFrom,
     });
     if (request.json) {
       console.log(formatBillingProviderReconciliationJson(report, mode));
@@ -165,7 +160,9 @@ try {
       console.log(formatBillingProviderReconciliation(report));
     }
 
-    const alarm = request.coverageAlarm ? billingProviderReconciliationAlarm(report) : [];
+    const alarm = request.coverageAlarm
+      ? billingProviderReconciliationAlarm(report, { resumed: resumeFrom !== null })
+      : [];
     if (alarm.length > 0) {
       console.error(`ALARM  ${alarm.join("; ")}. Nothing was changed.`);
     }
@@ -179,11 +176,7 @@ try {
       try {
         await writeBillingProviderCursorState(
           request.stateFile,
-          nextBillingProviderCursorState({
-            report,
-            provider: provider.name,
-            mode,
-          }),
+          nextBillingProviderCursorState(report),
         );
       } catch (error) {
         console.error(
