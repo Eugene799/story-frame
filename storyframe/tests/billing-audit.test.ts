@@ -553,8 +553,7 @@ describe("billing drift audit sweep report", () => {
           ownerId: OWNER_ID,
           report: report({
             drift: true,
-            reason: "mode_mismatch",
-            differences: [{ field: "livemode", local: true, provider: false }],
+            differences: [{ field: "status", local: "active", provider: "past_due" }],
           }),
           error: null,
         },
@@ -569,15 +568,15 @@ describe("billing drift audit sweep report", () => {
       checkedAt: CHECKED_AT,
       finishedAt: "2026-11-30T12:00:02.500Z",
       durationMs: 2500,
-      counts: { checked: 3, clean: 1, drifted: 1, failed: 1 },
+      counts: { checked: 3, clean: 1, drifted: 1, errors: 1 },
       failures: [
         {
           ownerId: OWNER_ID,
           kind: "drift",
           subscriptionId: SUBSCRIPTION_ID,
-          reason: "mode_mismatch",
+          reason: "field_drift",
           checkedAt: CHECKED_AT,
-          differences: [{ field: "livemode", local: true, provider: false }],
+          differences: [{ field: "status", local: "active", provider: "past_due" }],
         },
         { ownerId: SECOND_OWNER_ID, kind: "error", error: "Stripe read failed." },
       ],

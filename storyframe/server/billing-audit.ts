@@ -53,24 +53,17 @@ function wholeNumber(flag: string, value: string | undefined, fallback: number, 
 /** Parses one account or a bounded sweep without touching configuration. */
 export function parseBillingAuditArguments(argv: string[]): BillingAuditArguments {
   const values = new Map<string, string>();
-  let all = false;
-  let json = false;
+  const flags = new Set<string>();
   for (let index = 0; index < argv.length; index += 1) {
     const argument = argv[index]!;
     if (!argument.startsWith("--")) throw new Error(`Unknown argument "${argument}".`);
     const equals = argument.indexOf("=");
     const name = equals < 0 ? argument : argument.slice(0, equals);
     const inline = equals < 0 ? undefined : argument.slice(equals + 1);
-    if (name === "--all") {
-      if (inline !== undefined) throw new Error("--all does not take a value.");
-      if (all) throw new Error("--all may only be given once.");
-      all = true;
-      continue;
-    }
-    if (name === "--json") {
-      if (inline !== undefined) throw new Error("--json does not take a value.");
-      if (json) throw new Error("--json may only be given once.");
-      json = true;
+    if (name === "--all" || name === "--json") {
+      if (inline !== undefined) throw new Error(`${name} does not take a value.`);
+      if (flags.has(name)) throw new Error(`${name} may only be given once.`);
+      flags.add(name);
       continue;
     }
     if (name !== "--owner" && name !== "--after" && name !== "--limit" && name !== "--max-accounts") {
@@ -89,6 +82,8 @@ export function parseBillingAuditArguments(argv: string[]): BillingAuditArgument
     values.set(name, value.trim());
   }
 
+  const all = flags.has("--all");
+  const json = flags.has("--json");
   const owner = values.get("--owner");
   if (all && owner !== undefined) throw new Error("--owner and --all cannot be combined.");
   if (!all) {
@@ -246,7 +241,7 @@ export function formatBillingAuditSweepJson(
         checked: report.checked,
         clean: report.clean,
         drifted: report.drifted,
-        failed: report.failed,
+        errors: report.failed,
       },
       failures: report.entries.map((entry) => {
         if (entry.report === null) {
@@ -256,7 +251,7 @@ export function formatBillingAuditSweepJson(
           ownerId: entry.ownerId,
           kind: "drift",
           subscriptionId: entry.report.subscriptionId,
-          reason: entry.report.reason,
+          reason: entry.report.reason ?? "field_drift",
           checkedAt: entry.report.checkedAt,
           differences: entry.report.differences,
         };
