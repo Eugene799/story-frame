@@ -7,14 +7,16 @@ placeholders and must be finalized before publication. There is no live YouTube 
 configuration for publishing or Analytics: no client secret, authorized channel, or real
 adapter. The callback and encrypted token lifecycle are implemented and tested against local
 test doubles; `npm run verify:youtube-gate` checks the local gate and every recorded submission
-fact. A `YOUTUBE_DATA_API_KEY` and `YOUTUBE_DATA_CLIENT_ID` are present in
-project settings; the only verified fact is that the key returned HTTP 200 for a public
-`videos.list` read. The client type, the key's owning project and API restrictions, and the
-OAuth consent-screen state were not inspected. The read-only key and client ID are separate
-from OAuth verification and do not satisfy it: they authorize no channel and grant no upload
-or Analytics scope. The Gemini project IDs identify a Google Cloud project configured for
-Gemini; its relationship to the YouTube key was not inspected, and a Gemini key or project ID
-cannot authorize YouTube.
+fact. `YOUTUBE_DATA_CLIENT_ID` (the Google OAuth Web client ID) is present in project
+settings. The OAuth client secret is stored under the mislabeled `YOUTUBE_DATA_API_KEY` and
+must be renamed to `YOUTUBE_DATA_CLIENT_SECRET`; no Data API key is configured, so nothing can
+read public `videos.list` evidence. A YouTube channel is connected to Freebuff integrations,
+but that is an account link, not an app authorization: it gives the server no token and no
+channel. The client type, project ownership, API restrictions, and OAuth consent-screen state
+were not inspected. The client ID is separate from OAuth verification and does not satisfy it:
+it authorizes no channel and grants no upload or Analytics scope. The Gemini project IDs
+identify a Google Cloud project configured for Gemini; their relationship to the YouTube
+client was not inspected, and a Gemini key or project ID cannot authorize YouTube.
 
 These are the two public pages Google's OAuth review requires. They are written for the
 launch state, not for the current fake-backed build. Read **Claims to reconcile before
@@ -76,9 +78,9 @@ behalf. Put a client secret in Settings → Project settings → Secrets, never 
 | Field | What to supply | Current state | Recommendation |
 | --- | --- | --- | --- |
 | Client type | Confirm that the existing `YOUTUBE_DATA_CLIENT_ID` is a **Web application** OAuth client, or supply a new Web application client ID. Desktop, Android, iOS, Chrome-extension, and TV/Limited-input clients use a different authorization flow. | Client ID present; its type was not inspected. | Web application. It is the type that fits a hosted server-side HTTPS callback and refresh-token storage. |
-| Credential flow | Choose a confidential Web application client with a client secret, or a public client with PKCE. Supply the secret only through project settings. | No `YOUTUBE_DATA_CLIENT_SECRET` is configured. | Confidential client with `YOUTUBE_DATA_CLIENT_SECRET`. For a Web application client, PKCE does not replace the secret. |
+| Credential flow | Choose a confidential Web application client with a client secret, or a public client with PKCE. Supply the secret only through project settings. | No `YOUTUBE_DATA_CLIENT_SECRET` is configured; the secret sits under the mislabeled `YOUTUBE_DATA_API_KEY` and must be renamed. | Confidential client with `YOUTUBE_DATA_CLIENT_SECRET`. For a Web application client, PKCE does not replace the secret. |
 | Redirect URI | Exact production and local callback URLs, plus `APP_ORIGIN`. No wildcard, query string, fragment, or trailing-slash ambiguity. | `APP_ORIGIN` is unset; the callback route exists but stays disabled without OAuth settings. | `https://PRODUCTION_DOMAIN/api/oauth/google/callback` and `http://localhost:8787/api/oauth/google/callback`. |
-| Project ownership | Project ID and number; whether `YOUTUBE_DATA_CLIENT_ID` and `YOUTUBE_DATA_API_KEY` belong to it; confirmation that it is the intended production project; consent-screen and YouTube API enablement state. | Ownership, consent state, and API enablement were not inspected. | One production project owning both credentials, with YouTube Data API v3 and YouTube Analytics API enabled. |
+| Project ownership | Project ID and number; whether `YOUTUBE_DATA_CLIENT_ID` belongs to it; confirmation that it is the intended production project; consent-screen and YouTube API enablement state. | Ownership, consent state, and API enablement were not inspected. | One production project owning both credentials, with YouTube Data API v3 and YouTube Analytics API enabled. |
 
 ## Executable submission gate
 
@@ -137,7 +139,7 @@ consent state remain unverified.
 | --- | --- | --- |
 | `GEMINI_API_KEY` | Present; `ListModels` returned HTTP 403 `PERMISSION_DENIED` ("blocked"). | Not usable as-is. The key may be restricted, the Generative Language API may be disabled, or the project may be suspended. A Gemini key cannot create YouTube OAuth credentials. |
 | `GEMINI_PROJECT_ID`, `GEMINI_PROJECT_NUMBER` | Present. | Identify a Google Cloud project configured for Gemini. Its YouTube API enablement and relationship to the YouTube key/client ID were not inspected; it is not a service account or OAuth client, and a Gemini key or project ID cannot authorize YouTube. |
-| `YOUTUBE_DATA_API_KEY`, `YOUTUBE_DATA_CLIENT_ID` | Present in project settings (values not printed). The only verified fact is that the key returned HTTP 200 from YouTube Data API v3 `videos.list` for a public video. No client secret or channel authorization exists. The OAuth callback and token lifecycle read `YOUTUBE_DATA_CLIENT_ID` and `YOUTUBE_DATA_CLIENT_SECRET` when configured, but no secret is set here, so the routes stay disabled. The client type, the key's owning project, and the key's API restrictions were not inspected. | The key covers public read-only evidence; it cannot upload or query Analytics. A web OAuth client would need a matching secret and registered callback; a public client would use PKCE. Neither is configured here, so the client ID does not satisfy OAuth verification. Add a YouTube OAuth client only when authorized. |
+| `YOUTUBE_DATA_CLIENT_ID`, `YOUTUBE_DATA_API_KEY` | `YOUTUBE_DATA_CLIENT_ID` is the Google OAuth Web client ID. `YOUTUBE_DATA_API_KEY` does not hold a Data API key: per the project settings it holds the OAuth client secret under the wrong label. `YOUTUBE_DATA_CLIENT_SECRET` is unset, so the OAuth routes stay disabled. Values were not printed. | Rename the secret to `YOUTUBE_DATA_CLIENT_SECRET`; then add `YOUTUBE_TOKEN_ENCRYPTION_KEY`, an exact `APP_ORIGIN`, and the registered callback before a live exchange. Create a separate `AIza` Data API key for discovery evidence. The client type, project ownership, and API restrictions were not inspected. A channel is connected to Freebuff integrations, but that is not an app authorization. |
 | `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, `YOUTUBE_API_KEY` (legacy names) | Unset. No service-account JSON, no `gcloud` ADC file. | The repository does not read these legacy names. The `YOUTUBE_DATA_*` OAuth names are documented in `.env.example` and read by `server/youtube-oauth.ts`. |
 | `APP_ORIGIN` | Unset. | No exact production origin is configured, so the required public policy URL and redirect URI are not defined. |
 | Resend integration | Connected. Domain listing returned HTTP 401: "This API key is restricted to only send emails." `RESEND_API_KEY` is present in project settings. | The sending key is valid for sending but cannot read domains. The adapter and route are implemented and read `RESEND_API_KEY` plus `RESEND_FROM_EMAIL`; no from-address is set, so no live invitation has been sent. |
@@ -150,7 +152,7 @@ consent state remain unverified.
 | Pexels, Pixabay, JSON2Video, Everypixel | Variable names present. | Presence only; calls were skipped to avoid quota or paid usage. |
 | Supabase | `SUPABASE_URL` and the service-role key are present; `/auth/v1/health` and `/rest/v1/` returned HTTP 200 with the service key. The publishable/browser key was not visible under the checked server names. | Server-side connection works; confirm the `VITE_*` browser auth values before a live run. |
 | R2 | `R2_*` names are unset, but the `CLOUDFLARE_*` aliases and bucket name are present. | The server accepts the aliases; a live presign/read was not run. |
-| YouTube OAuth, Google OAuth | No live client secret, channel authorization, or publishing adapter. The OAuth callback/token lifecycle exists and is tested against doubles; a read-only `YOUTUBE_DATA_API_KEY` is present. | Still blocked on live OAuth credentials, verification, and publishing/analytics adapters. The Resend adapter exists but no live sender has been verified; ElevenLabs is deferred. |
+| YouTube OAuth, Google OAuth | No `YOUTUBE_DATA_CLIENT_SECRET`, app channel authorization, or publishing adapter. The OAuth callback/token lifecycle exists and is tested against doubles. The client secret sits under the mislabeled `YOUTUBE_DATA_API_KEY`; a channel is connected to Freebuff integrations, not to the app. | Still blocked on the credential rename, the remaining OAuth settings, verification, and publishing/analytics adapters. Every YouTube API read currently fails with `quotaExceeded`. The Resend adapter exists but no live sender has been verified; ElevenLabs is deferred. |
 
 ## Mapping to the OAuth checklist
 
@@ -170,12 +172,15 @@ consent state remain unverified.
 - Public `/`, `/privacy`, and `/terms` routes exist. The legal pages still contain bracketed
   entity, contact, and retention placeholders, so they display a draft notice.
 - No production domain is configured.
-- No YouTube OAuth client secret or authorized channel is configured. The callback/token
+- No `YOUTUBE_DATA_CLIENT_SECRET` or app-authorized channel is configured. The client secret
+  is stored under the mislabeled `YOUTUBE_DATA_API_KEY` and must be renamed. The callback/token
   lifecycle is implemented and tested against doubles; the publishing and Analytics adapters
-  remain. A read-only `YOUTUBE_DATA_API_KEY` and a `YOUTUBE_DATA_CLIENT_ID` are present but
-  support public reads only; the client type and key ownership/restrictions were not inspected.
-  The Gemini project IDs belong to a project configured for Gemini; their relationship to the
-  YouTube credentials was not inspected. A Gemini key or project ID cannot authorize YouTube.
+  remain. `YOUTUBE_DATA_CLIENT_ID` is present (Google OAuth Web client ID); its type and project
+  ownership were not inspected. A YouTube channel is connected to Freebuff integrations, but
+  that account link gives the app no token. Every YouTube API read currently fails with
+  `quotaExceeded`. The Gemini project IDs belong to a project configured for Gemini; their
+  relationship to the YouTube credentials was not inspected. A Gemini key or project ID cannot
+  authorize YouTube.
 - The OAuth callback and encrypted token store exist, but a live Google exchange and channel
   authorization are still blocked.
 - Account deletion is implemented at `POST /api/account/delete` and account export at

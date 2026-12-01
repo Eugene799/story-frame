@@ -107,7 +107,7 @@ Other commands:
 
 ```bash
 npm run check             # TypeScript type-check (app, server, scripts, tests)
-npm test                  # Vitest (95 files / 887 tests; mocked providers + fake Supabase)
+npm test                  # Vitest (96 files / 892 tests; mocked providers + fake Supabase)
 npm run verify:local-gates # local fake-backed checks for Phase 17/22/D6 gates
 npm run verify:load -- --help # Phase 22 read-only load harness; --approve sends requests
 npm run verify:youtube-gate # YouTube OAuth preflight; add --technical before Google facts exist

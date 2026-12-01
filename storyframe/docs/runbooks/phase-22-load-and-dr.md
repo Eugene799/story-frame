@@ -13,7 +13,14 @@ objects. Password sign-in also makes a Supabase token request; a direct
 `--approve` is present.
 
 It reports p50/p95/p99 latency, status counts, error rate, throughput, and a JSON
-result. The request is authenticated; the token is never printed.
+result. The request is authenticated; the token is never printed. Every run sends
+one preflight, then the warmup requests, then the measured requests.
+
+The approved path is covered locally by `tests/verify-load-cli.test.ts`, which runs
+the CLI against an in-process origin and asserts the request count, the `GET`
+method, the bearer header, the report file, and that the token is not printed. It
+also proves that a run without `--approve` sends nothing and that a failed
+preflight stops the run.
 
 ### Credentials
 
@@ -60,8 +67,9 @@ npm run verify:load -- \
 ```
 
 Use `--json` for machine-readable stdout. `--timeout-ms` defaults to 15,000.
-The defaults are 100 measured requests, 10 in flight, 5 warmup requests, and a
-1,000 ms p95 bound. The harness rejects a non-HTTPS origin unless it is
+The defaults are 100 measured requests, 10 in flight, 5 warmup requests, a
+1,000 ms p95 bound, and an error budget of 0 (any non-2xx response fails). A
+wider `--max-error-rate` is an explicit budget, not a pass without failures. The harness rejects a non-HTTPS origin unless it is
 localhost, and rejects a base URL with a path or query.
 
 This is a single-endpoint smoke profile, not a full production capacity test.

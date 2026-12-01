@@ -107,6 +107,19 @@ describe("YouTube OAuth settings", () => {
     expect(result.settings?.clientSecret).toBeNull();
   });
 
+  it("names a client secret stored under the Data API key name without echoing it", () => {
+    const secret = "GOCSPX-integration-value";
+    const result = loadYouTubeOAuthSettings({
+      APP_ORIGIN: "https://storyframe.test",
+      YOUTUBE_DATA_CLIENT_ID: CLIENT_ID,
+      YOUTUBE_DATA_API_KEY: secret,
+      YOUTUBE_TOKEN_ENCRYPTION_KEY: KEY.toString("base64"),
+    });
+    expect(result.settings).toBeNull();
+    expect(result.missing.join(" ")).toContain("must be renamed");
+    expect(result.missing.join(" ")).not.toContain(secret);
+  });
+
   it("fails closed on missing or unsafe inputs", () => {
     const result = loadYouTubeOAuthSettings({
       APP_ORIGIN: "https://storyframe.test/app",

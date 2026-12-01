@@ -5,6 +5,13 @@ fake studio provider. Every idea and evidence row is labeled `demo: true`; no
 live YouTube Data API adapter reads `YOUTUBE_DATA_API_KEY`. Do **not** remove the
 demo labels to make the surface look finished.
 
+> **Credential label (2026-12-01):** the hosted settings store the Google OAuth
+> client secret under `YOUTUBE_DATA_API_KEY`. Rename that value to
+> `YOUTUBE_DATA_CLIENT_SECRET` before this gate; the Data API key this runbook
+> needs does not exist yet. `YOUTUBE_DATA_CLIENT_ID` is the Google OAuth Web
+> client ID. A YouTube account is connected to Freebuff integrations, but that
+> connection gives the server no credential and no token.
+
 ## 1. Current local evidence
 
 ```bash

@@ -68,7 +68,7 @@ read them yet.
 | --- | --- | --- |
 | Stripe | Billing, checkout, and subscription entitlements | `STRIPE_SECRET_KEY`, `STRIPE_WEBHOOK_SECRET`, `BILLING_PROVIDER=stripe`, `APP_ORIGIN` |
 | Resend | Invitation email delivery | `RESEND_API_KEY` (present), `RESEND_FROM_EMAIL` (needs a verified sender) |
-| YouTube | Discovery evidence, publishing, and analytics | `YOUTUBE_DATA_API_KEY` present (read-only); `YOUTUBE_DATA_CLIENT_ID` present, but no client secret or channel authorization — **new** OAuth client secret |
+| YouTube | Discovery evidence, publishing, and analytics | `YOUTUBE_DATA_CLIENT_ID` present (Google OAuth Web client ID); the OAuth client secret is stored under the mislabeled `YOUTUBE_DATA_API_KEY` and must be renamed to `YOUTUBE_DATA_CLIENT_SECRET`. No Data API key is configured, so discovery stays demo-backed. A YouTube account is connected to Freebuff integrations, which is not an app authorization. |
 
 ### Required order
 
@@ -89,8 +89,9 @@ read them yet.
   `RESEND_API_KEY` is already present. The invitation route now sends a token-carrying link
   when both values are configured, and returns an explicit delivery status. Verify one real
   invitation and the signed-in acceptance path. No dependency on Stripe; can run in parallel.
-- [ ] **3. Google Cloud + YouTube Data API key — D1–D5** — use the configured
-  `YOUTUBE_DATA_API_KEY` (present and verified read-only; no code path reads it yet);
+- [ ] **3. Google Cloud + YouTube Data API key — D1–D5** — create a Data API key and
+  set it as `YOUTUBE_DATA_API_KEY`; the name currently holds the OAuth client secret under a
+  wrong label, so no Data API key exists and no code path reads it yet;
   YouTube Data API v3 enabled, key restricted to that API. Default quota is 100
   `search.list` calls/day plus 10,000 units/day for other endpoints; use `videos.list` /
   `playlistItems.list` for known IDs and reserve search. This supplies live evidence and
@@ -146,16 +147,21 @@ read them yet.
 ### Google Cloud approval and quota gate
 
 Checked against Google's current documentation on 2026-11-29. This is a planning gate only.
-No YouTube OAuth client secret or authorized channel is configured. The callback and encrypted
-token lifecycle are implemented and tested against local Google doubles; publishing and
-Analytics adapters remain. A `YOUTUBE_DATA_API_KEY` and `YOUTUBE_DATA_CLIENT_ID` are present
-in project settings; the only verified fact is that the key returned HTTP 200 for a public
-`videos.list` read. The client type, the key's owning project and API restrictions, and
-the OAuth consent-screen state were not inspected. The read-only key and client ID are
-separate from OAuth verification: they authorize no channel, grant no upload or Analytics
-scope, and do not satisfy any part of this gate. The Gemini project IDs identify a Google
-Cloud project configured for Gemini; its relationship to the YouTube key and client ID was not
-inspected, and a Gemini key or project ID cannot authorize YouTube.
+No `YOUTUBE_DATA_CLIENT_SECRET` is configured, so the OAuth routes stay disabled and no
+channel is authorized to the app. The callback and encrypted token lifecycle are implemented
+and tested against local Google doubles; publishing and Analytics adapters remain.
+`YOUTUBE_DATA_CLIENT_ID` is present in project settings and holds the Google OAuth Web client
+ID. The OAuth client secret is currently stored under the mislabeled `YOUTUBE_DATA_API_KEY`
+and must be renamed to `YOUTUBE_DATA_CLIENT_SECRET`. Because that name holds a client secret,
+no Data API key is configured, so the earlier claim that a key returned HTTP 200 for a public
+`videos.list` read no longer holds; every YouTube API read currently fails with
+`quotaExceeded`. A YouTube account is connected to Freebuff integrations, but that is an
+account link, not an app authorization, and it gives the server no token. The client type,
+project ownership, API restrictions, and the OAuth consent-screen state were not inspected.
+The client ID alone is separate from OAuth verification: it authorizes no channel, grants no
+upload or Analytics scope, and does not satisfy any part of this gate. The Gemini project IDs
+identify a Google Cloud project configured for Gemini; their relationship to the YouTube
+client was not inspected, and a Gemini key or project ID cannot authorize YouTube.
 
 **Quota model (per Google Cloud project):**
 

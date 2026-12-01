@@ -64,6 +64,14 @@ describe("load harness arguments", () => {
     expect(parseLoadArgs(["--json=true"]).error).toContain("does not take a value");
   });
 
+  it("shrinks the warmup default to a short run instead of rejecting it", () => {
+    expect(parseLoadArgs(["--requests", "3"]).options.warmup).toBe(3);
+    expect(parseLoadArgs(["--requests", "3", "--warmup", "0"]).options.warmup).toBe(0);
+    expect(parseLoadArgs(["--requests", "3", "--warmup", "4"]).error).toContain(
+      "cannot exceed",
+    );
+  });
+
   it("supports help without requiring the approved-run flag", () => {
     expect(parseLoadArgs(["--help"])).toMatchObject({ help: true, error: null });
   });
@@ -93,7 +101,6 @@ describe("load harness metrics", () => {
       failed: 2,
       errorRate: 0.5,
       statuses: { "0": 1, "200": 2, "500": 1 },
-      minMs: 10,
       p50Ms: 20,
       p95Ms: 40,
       p99Ms: 40,
@@ -112,13 +119,14 @@ describe("load harness metrics", () => {
       1_000,
     );
     expect(loadFailures(summary, { p95Ms: 500, maxErrorRate: 0 })).toEqual([
-      "1 of 2 requests did not return 2xx",
-      "error rate 50.0% exceeds 0.0%",
+      "error rate 50.0% (1 of 2) exceeds 0.0%",
       "p95 900ms exceeds 500ms",
     ]);
-    expect(loadFailures(summary, { p95Ms: 1_000, maxErrorRate: 0.5 })).toEqual([
-      "1 of 2 requests did not return 2xx",
+    // An error budget that covers the observed rate leaves only the p95 bound.
+    expect(loadFailures(summary, { p95Ms: 500, maxErrorRate: 0.5 })).toEqual([
+      "p95 900ms exceeds 500ms",
     ]);
+    expect(loadFailures(summary, { p95Ms: 1_000, maxErrorRate: 0.6 })).toEqual([]);
   });
 
   it("treats an empty run as a failure", () => {

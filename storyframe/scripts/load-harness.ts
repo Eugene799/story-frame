@@ -36,7 +36,6 @@ export interface LoadSummary {
   /** Fraction in [0, 1]. */
   errorRate: number;
   statuses: Record<string, number>;
-  minMs: number;
   p50Ms: number;
   p95Ms: number;
   p99Ms: number;
@@ -107,6 +106,7 @@ function numberOption(value: string, name: string, minimum: number): { value: nu
 export function parseLoadArgs(argv: string[]): ParsedLoadArgs {
   const options: LoadOptions = { ...DEFAULT_LOAD_OPTIONS };
   let help = false;
+  let warmupSet = false;
 
   for (let index = 0; index < argv.length; index += 1) {
     const argument = argv[index];
@@ -162,6 +162,7 @@ export function parseLoadArgs(argv: string[]): ParsedLoadArgs {
       const parsed = integerOption(read.value, flag, 0, 100);
       if ("error" in parsed) return { options, error: parsed.error, help };
       options.warmup = parsed.value;
+      warmupSet = true;
     } else if (flag === "--p95-ms") {
       const parsed = numberOption(read.value, flag, 1);
       if ("error" in parsed) return { options, error: parsed.error, help };
@@ -178,8 +179,12 @@ export function parseLoadArgs(argv: string[]): ParsedLoadArgs {
     }
   }
 
-  if (options.warmup > 0 && options.warmup > options.requests) {
-    return { options, error: "--warmup cannot exceed --requests.", help };
+  if (options.warmup > options.requests) {
+    if (warmupSet) {
+      return { options, error: "--warmup cannot exceed --requests.", help };
+    }
+    // The warmup default must not make a small --requests run invalid.
+    options.warmup = options.requests;
   }
   return { options, error: null, help };
 }
@@ -216,7 +221,6 @@ export function summarizeLoad(samples: readonly LoadSample[], elapsedMs: number)
     failed,
     errorRate: samples.length === 0 ? 0 : failed / samples.length,
     statuses,
-    minMs: latencies.length === 0 ? 0 : Math.min(...latencies),
     p50Ms: percentile(latencies, 0.5),
     p95Ms: percentile(latencies, 0.95),
     p99Ms: percentile(latencies, 0.99),
@@ -229,12 +233,11 @@ export function summarizeLoad(samples: readonly LoadSample[], elapsedMs: number)
 export function loadFailures(summary: LoadSummary, thresholds: LoadThresholds): string[] {
   const failures: string[] = [];
   if (summary.total === 0) failures.push("no requests completed");
-  if (summary.failed > 0) {
-    failures.push(`${summary.failed} of ${summary.total} requests did not return 2xx`);
-  }
+  // The error budget is the single threshold. With the default of 0 any non-2xx
+  // response fails the run; a wider budget reports how many responses failed.
   if (summary.errorRate > thresholds.maxErrorRate) {
     failures.push(
-      `error rate ${(summary.errorRate * 100).toFixed(1)}% exceeds ${(thresholds.maxErrorRate * 100).toFixed(1)}%`,
+      `error rate ${(summary.errorRate * 100).toFixed(1)}% (${summary.failed} of ${summary.total}) exceeds ${(thresholds.maxErrorRate * 100).toFixed(1)}%`,
     );
   }
   if (summary.p95Ms > thresholds.p95Ms) {

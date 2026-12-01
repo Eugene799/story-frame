@@ -174,7 +174,7 @@ export function loadYouTubeOAuthSettings(env: NodeJS.ProcessEnv): YouTubeOAuthCo
     missing.push("APP_ORIGIN must be an exact HTTPS origin (HTTP is allowed only for localhost).");
   }
 
-  const clientId = (env.YOUTUBE_DATA_CLIENT_ID ?? env.YOUTUBE_OAUTH_CLIENT_ID ?? "").trim();
+  const clientId = (env.YOUTUBE_DATA_CLIENT_ID ?? "").trim();
   if (!clientId) {
     missing.push("YOUTUBE_DATA_CLIENT_ID is required.");
   } else if (!clientId.endsWith(CLIENT_ID_SUFFIX)) {
@@ -187,9 +187,17 @@ export function loadYouTubeOAuthSettings(env: NodeJS.ProcessEnv): YouTubeOAuthCo
     missing.push('YOUTUBE_OAUTH_FLOW must be "secret" or "pkce".');
   }
 
-  const clientSecret = (env.YOUTUBE_DATA_CLIENT_SECRET ?? env.YOUTUBE_OAUTH_CLIENT_SECRET ?? "").trim() || null;
+  const clientSecret = (env.YOUTUBE_DATA_CLIENT_SECRET ?? "").trim() || null;
   if (flow === "secret" && !clientSecret) {
-    missing.push("YOUTUBE_DATA_CLIENT_SECRET is required when YOUTUBE_OAUTH_FLOW=secret.");
+    // A Google OAuth client secret starts with GOCSPX-, while a Data API key
+    // starts with AIza. Naming the mislabeled variable without echoing it turns
+    // a silent "routes disabled" into an actionable fix.
+    const mislabelled = (env.YOUTUBE_DATA_API_KEY ?? "").trim().startsWith("GOCSPX-");
+    missing.push(
+      mislabelled
+        ? "YOUTUBE_DATA_CLIENT_SECRET is required when YOUTUBE_OAUTH_FLOW=secret; the value stored under YOUTUBE_DATA_API_KEY looks like a client secret and must be renamed."
+        : "YOUTUBE_DATA_CLIENT_SECRET is required when YOUTUBE_OAUTH_FLOW=secret.",
+    );
   }
 
   const redirectRaw =

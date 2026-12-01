@@ -53,8 +53,9 @@ Options:
   --approve                      Send the requests (required)
   --help                         Show this help
 
-The only request sent is GET /api/projects/:id. Use a staging deployment and a
-disposable account; never point this at production without an approved window.
+The only request sent is GET /api/projects/:id: one preflight, then the warmup
+requests, then the measured requests. Use a staging deployment and a disposable
+account; never point this at production without an approved window.
 `;
 
 function env(name: string): string | null {
@@ -71,6 +72,9 @@ function normalizeBaseUrl(value: string): string {
   }
   if (url.pathname !== "/" || url.search || url.hash) {
     throw new Error("The load-test base URL must be an origin with no path, query, or fragment.");
+  }
+  if (url.username || url.password) {
+    throw new Error("The load-test base URL must not contain credentials.");
   }
   if (url.protocol !== "https:" && !["localhost", "127.0.0.1"].includes(url.hostname)) {
     throw new Error("The load-test base URL must use HTTPS unless it is localhost.");
