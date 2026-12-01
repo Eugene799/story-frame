@@ -151,7 +151,7 @@ try {
       store,
       provider,
       livemode: mode === "live",
-      maxSubscriptions: request.maxSubscriptions ?? undefined,
+      maxSubscriptions: request.maxSubscriptions,
       cursor: resumeFrom,
     });
     if (request.json) {

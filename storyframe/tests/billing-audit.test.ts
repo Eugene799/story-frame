@@ -215,7 +215,7 @@ describe("billing drift audit arguments", () => {
     expect(parseBillingAuditArguments(["--provider-first"])).toEqual({
       mode: "provider",
       cursor: null,
-      maxSubscriptions: null,
+      maxSubscriptions: 1000,
       stateFile: null,
       coverageAlarm: false,
       json: false,
@@ -223,7 +223,7 @@ describe("billing drift audit arguments", () => {
     expect(parseBillingAuditArguments(["--provider-first", "--json"])).toEqual({
       mode: "provider",
       cursor: null,
-      maxSubscriptions: null,
+      maxSubscriptions: 1000,
       stateFile: null,
       coverageAlarm: false,
       json: true,
@@ -233,7 +233,7 @@ describe("billing drift audit arguments", () => {
     ).toEqual({
       mode: "provider",
       cursor: "sub_123",
-      maxSubscriptions: null,
+      maxSubscriptions: 1000,
       stateFile: null,
       coverageAlarm: false,
       json: true,
@@ -259,7 +259,7 @@ describe("billing drift audit arguments", () => {
     ).toEqual({
       mode: "provider",
       cursor: null,
-      maxSubscriptions: null,
+      maxSubscriptions: 1000,
       stateFile: ".billing-provider-state.json",
       coverageAlarm: true,
       json: true,

@@ -7,7 +7,10 @@ import {
 } from "./billing";
 import type { BillingProvider } from "./billing-provider";
 import { DEFAULT_BILLING_PLANS } from "./billing-plans";
-import { MAX_PROVIDER_SUBSCRIPTIONS } from "./billing-reconcile";
+import {
+  DEFAULT_PROVIDER_SUBSCRIPTIONS,
+  MAX_PROVIDER_SUBSCRIPTIONS,
+} from "./billing-reconcile";
 
 export const BILLING_AUDIT_USAGE =
   "Usage: npm run audit:billing -- --owner <uuid>\n" +
@@ -31,7 +34,7 @@ export type BillingAuditArguments =
   | {
       mode: "provider";
       cursor: string | null;
-      maxSubscriptions: number | null;
+      maxSubscriptions: number;
       stateFile: string | null;
       coverageAlarm: boolean;
       json: boolean;
@@ -142,16 +145,12 @@ export function parseBillingAuditArguments(argv: string[]): BillingAuditArgument
         "--state-file manages the provider cursor and cannot be combined with --cursor.",
       );
     }
-    const maxSubscriptionsValue = values.get("--max-subscriptions");
-    const maxSubscriptions =
-      maxSubscriptionsValue === undefined
-        ? null
-        : wholeNumber(
-            "--max-subscriptions",
-            maxSubscriptionsValue,
-            0,
-            MAX_PROVIDER_SUBSCRIPTIONS,
-          );
+    const maxSubscriptions = wholeNumber(
+      "--max-subscriptions",
+      values.get("--max-subscriptions"),
+      DEFAULT_PROVIDER_SUBSCRIPTIONS,
+      MAX_PROVIDER_SUBSCRIPTIONS,
+    );
     return {
       mode: "provider",
       cursor,

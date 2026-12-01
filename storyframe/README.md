@@ -1390,9 +1390,9 @@ incomplete until its final page. Run the same resumable check locally with
 read-only check: it pages every Stripe test-mode subscription and reports
 active ones that have neither a local row nor a deliberate orphan tombstone. It
 scans at most 1,000 subscriptions per run; `--max-subscriptions` (1-10000,
-default 1000) lowers that bound so the cap and resume can be exercised. A run
-that reaches the end of the list exactly at that cap is complete, otherwise
-`nextCursor` is printed and can resume through `--cursor`. `--state-file` does that automatically between runs; it manages the
+default 1000) sets that bound, which makes the cap and resume easy to exercise.
+A run that reaches the end of the list exactly at that cap is complete,
+otherwise `nextCursor` is printed and can resume through `--cursor`. `--state-file` does that automatically between runs; it manages the
 cursor and cannot be combined with `--cursor`. If a page request made with a
 cursor fails, for example because the cursor's subscription was canceled or
 removed, the run restarts once from the beginning instead of failing every

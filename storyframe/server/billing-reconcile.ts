@@ -3,7 +3,7 @@ import type { BillingProvider, BillingProviderSubscriptionPage } from "./billing
 
 const DEFAULT_PAGE_LIMIT = 100;
 const MAX_PAGE_LIMIT = 100;
-const DEFAULT_MAX_SUBSCRIPTIONS = 1000;
+export const DEFAULT_PROVIDER_SUBSCRIPTIONS = 1000;
 export const MAX_PROVIDER_SUBSCRIPTIONS = 10_000;
 
 export interface BillingProviderOrphan {
@@ -89,7 +89,7 @@ export async function runBillingProviderReconciliation(input: {
   const limit = boundedWholeNumber("limit", input.limit ?? DEFAULT_PAGE_LIMIT, MAX_PAGE_LIMIT);
   const maxSubscriptions = boundedWholeNumber(
     "maxSubscriptions",
-    input.maxSubscriptions ?? DEFAULT_MAX_SUBSCRIPTIONS,
+    input.maxSubscriptions ?? DEFAULT_PROVIDER_SUBSCRIPTIONS,
     MAX_PROVIDER_SUBSCRIPTIONS,
   );
   const clock = input.now ?? (() => Date.now());
