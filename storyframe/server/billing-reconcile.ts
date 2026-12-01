@@ -1,0 +1,207 @@
+import type { BillingStore } from "./billing";
+import type { BillingProvider } from "./billing-provider";
+
+const DEFAULT_PAGE_LIMIT = 100;
+const MAX_PAGE_LIMIT = 100;
+const DEFAULT_MAX_SUBSCRIPTIONS = 1000;
+const MAX_SUBSCRIPTIONS = 10_000;
+
+export interface BillingProviderOrphan {
+  providerSubscriptionId: string;
+  status: "active";
+  livemode: boolean;
+  ownerId: string | null;
+  currentPeriodEnd: string | null;
+}
+
+export interface BillingProviderReconciliationReport {
+  checkedAt: string;
+  finishedAt: string;
+  durationMs: number;
+  /** Provider subscriptions inspected, including ignored ones. */
+  scanned: number;
+  /** Provider subscriptions with a local row. */
+  linked: number;
+  /** Deliberately orphaned subscriptions recorded in the tombstone table. */
+  tombstoned: number;
+  /** Non-active subscriptions and rows from another provider mode. */
+  ignored: number;
+  /** Active subscriptions with neither a local row nor a tombstone. */
+  findings: BillingProviderOrphan[];
+  /** Provider cursor for the next run; null when the enumeration ended. */
+  nextCursor: string | null;
+}
+
+function boundedWholeNumber(name: string, value: number, max: number): number {
+  if (!Number.isInteger(value) || value < 1 || value > max) {
+    throw new Error(`${name} must be a whole number from 1 to ${max}.`);
+  }
+  return value;
+}
+
+/** Exit 0 only when the provider enumeration ended with no active orphans. */
+export function billingProviderReconciliationExitCode(
+  report: BillingProviderReconciliationReport,
+): 0 | 1 {
+  return report.findings.length > 0 || report.nextCursor !== null ? 1 : 0;
+}
+
+/**
+ * Reads the provider's subscriptions and reports active ones that have neither
+ * a local row nor a deliberately orphaned tombstone. It never writes provider
+ * or local billing state.
+ */
+export async function runBillingProviderReconciliation(input: {
+  store: BillingStore;
+  provider: BillingProvider;
+  livemode: boolean;
+  limit?: number;
+  maxSubscriptions?: number;
+  /** Provider cursor from a previous bounded run. */
+  cursor?: string | null;
+  now?: () => number;
+}): Promise<BillingProviderReconciliationReport> {
+  const list = input.provider.listSubscriptions;
+  if (!list) {
+    throw new Error("This billing provider cannot enumerate subscriptions for reconciliation.");
+  }
+  const limit = boundedWholeNumber("limit", input.limit ?? DEFAULT_PAGE_LIMIT, MAX_PAGE_LIMIT);
+  const maxSubscriptions = boundedWholeNumber(
+    "maxSubscriptions",
+    input.maxSubscriptions ?? DEFAULT_MAX_SUBSCRIPTIONS,
+    MAX_SUBSCRIPTIONS,
+  );
+  const clock = input.now ?? (() => Date.now());
+  const startedMs = clock();
+  const startedAt = new Date(startedMs).toISOString();
+  const findings: BillingProviderOrphan[] = [];
+  let scanned = 0;
+  let linked = 0;
+  let tombstoned = 0;
+  let ignored = 0;
+  let cursor: string | null = input.cursor ?? null;
+  let lastProcessedId: string | null = null;
+  let nextCursor: string | null = null;
+
+  for (;;) {
+    const page = await list.call(input.provider, { cursor, limit });
+    if (page.subscriptions.length === 0) break;
+
+    let stopped = false;
+    for (const subscription of page.subscriptions) {
+      if (scanned >= maxSubscriptions) {
+        nextCursor = lastProcessedId;
+        stopped = true;
+        break;
+      }
+      lastProcessedId = subscription.providerSubscriptionId;
+      scanned += 1;
+
+      if (subscription.livemode !== input.livemode) {
+        ignored += 1;
+        continue;
+      }
+      const local = await input.store.findSubscriptionByProviderId(
+        subscription.providerSubscriptionId,
+      );
+      if (local) {
+        linked += 1;
+        continue;
+      }
+      if (
+        await input.store.isOrphanedProviderSubscription(
+          input.provider.name,
+          subscription.providerSubscriptionId,
+        )
+      ) {
+        tombstoned += 1;
+        continue;
+      }
+      if (subscription.status === "active") {
+        findings.push({
+          providerSubscriptionId: subscription.providerSubscriptionId,
+          status: "active",
+          livemode: subscription.livemode,
+          ownerId: subscription.ownerId,
+          currentPeriodEnd: subscription.currentPeriodEnd,
+        });
+      } else {
+        ignored += 1;
+      }
+    }
+    if (stopped) break;
+    if (scanned >= maxSubscriptions) {
+      nextCursor = lastProcessedId;
+      break;
+    }
+    if (page.nextCursor === null) break;
+    cursor = page.nextCursor;
+  }
+
+  const finishedMs = clock();
+  return {
+    checkedAt: startedAt,
+    finishedAt: new Date(finishedMs).toISOString(),
+    durationMs: finishedMs - startedMs,
+    scanned,
+    linked,
+    tombstoned,
+    ignored,
+    findings,
+    nextCursor,
+  };
+}
+
+/** Compact operator-facing output; the reconciliation never changes state. */
+export function formatBillingProviderReconciliation(
+  report: BillingProviderReconciliationReport,
+): string {
+  const lines = [
+    "StoryFrame provider-first billing audit (read-only)",
+    `scanned: ${report.scanned}  linked: ${report.linked}  tombstones: ${report.tombstoned}  ignored: ${report.ignored}  findings: ${report.findings.length}`,
+    `checked at: ${report.checkedAt}`,
+  ];
+  for (const finding of report.findings) {
+    lines.push(
+      `ORPHAN ${finding.providerSubscriptionId} owner=${finding.ownerId ?? "none"} status=active period_end=${finding.currentPeriodEnd ?? "unknown"}`,
+    );
+  }
+  if (report.nextCursor !== null) {
+    lines.push(
+      `INCOMPLETE  stopped at the subscription cap; resume after ${report.nextCursor}. Nothing was changed.`,
+    );
+  } else if (report.findings.length === 0) {
+    lines.push("PASS no active provider subscriptions without a local row or tombstone.");
+  } else {
+    lines.push(
+      "FAIL active provider subscriptions have no local row or tombstone. Nothing was changed.",
+    );
+  }
+  return lines.join("\n");
+}
+
+/** Stable machine-readable result for the reconciliation: one JSON object. */
+export function formatBillingProviderReconciliationJson(
+  report: BillingProviderReconciliationReport,
+  mode: "test" | "live",
+): string {
+  return JSON.stringify(
+    {
+      mode,
+      checkedAt: report.checkedAt,
+      finishedAt: report.finishedAt,
+      durationMs: report.durationMs,
+      counts: {
+        scanned: report.scanned,
+        linked: report.linked,
+        tombstoned: report.tombstoned,
+        ignored: report.ignored,
+        findings: report.findings.length,
+      },
+      findings: report.findings,
+      nextCursor: report.nextCursor,
+    },
+    null,
+    2,
+  );
+}

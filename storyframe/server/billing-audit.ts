@@ -10,7 +10,8 @@ import { DEFAULT_BILLING_PLANS } from "./billing-plans";
 
 export const BILLING_AUDIT_USAGE =
   "Usage: npm run audit:billing -- --owner <uuid>\n" +
-  "       npm run audit:billing -- --all [--limit <n>] [--max-accounts <n>] [--max-runtime <seconds>] [--after <uuid>] [--state-file <path>] [--coverage-alarm] [--json]";
+  "       npm run audit:billing -- --all [--limit <n>] [--max-accounts <n>] [--max-runtime <seconds>] [--after <uuid>] [--state-file <path>] [--coverage-alarm] [--json]\n" +
+  "       npm run audit:billing -- --provider-first [--json]";
 
 const OWNER_ID_PATTERN =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -26,6 +27,7 @@ type StripeKeyMode = "test" | "live";
 
 export type BillingAuditArguments =
   | { mode: "owner"; ownerId: string }
+  | { mode: "provider"; json: boolean }
   | {
       mode: "sweep";
       after: string | null;
@@ -71,7 +73,12 @@ export function parseBillingAuditArguments(argv: string[]): BillingAuditArgument
     const equals = argument.indexOf("=");
     const name = equals < 0 ? argument : argument.slice(0, equals);
     const inline = equals < 0 ? undefined : argument.slice(equals + 1);
-    if (name === "--all" || name === "--json" || name === "--coverage-alarm") {
+    if (
+      name === "--all" ||
+      name === "--json" ||
+      name === "--coverage-alarm" ||
+      name === "--provider-first"
+    ) {
       if (inline !== undefined) throw new Error(`${name} does not take a value.`);
       if (flags.has(name)) throw new Error(`${name} may only be given once.`);
       flags.add(name);
@@ -103,7 +110,14 @@ export function parseBillingAuditArguments(argv: string[]): BillingAuditArgument
   const all = flags.has("--all");
   const json = flags.has("--json");
   const coverageAlarm = flags.has("--coverage-alarm");
+  const providerFirst = flags.has("--provider-first");
   const owner = values.get("--owner");
+  if (providerFirst) {
+    if (all || coverageAlarm || owner !== undefined || values.size > 0) {
+      throw new Error("--provider-first can only be combined with --json.");
+    }
+    return { mode: "provider", json };
+  }
   if (all && owner !== undefined) throw new Error("--owner and --all cannot be combined.");
   if (!all) {
     if (values.has("--after")) throw new Error("--after requires --all.");

@@ -16,6 +16,12 @@ import {
   type BillingAuditArguments,
 } from "../server/billing-audit";
 import {
+  billingProviderReconciliationExitCode,
+  formatBillingProviderReconciliation,
+  formatBillingProviderReconciliationJson,
+  runBillingProviderReconciliation,
+} from "../server/billing-reconcile";
+import {
   assertBillingAuditStateMatches,
   nextBillingAuditState,
   readBillingAuditState,
@@ -96,6 +102,13 @@ if (
   process.exit(2);
 }
 
+if (request.mode === "provider" && mode !== "test") {
+  console.error(
+    "SKIP  The provider-first reconciliation is test-mode only; use a Stripe test key.",
+  );
+  process.exit(2);
+}
+
 // Checkout and webhook settings are intentionally not required: this command
 // only calls Stripe's read-only subscription endpoint.
 const provider = createStripeBillingProvider({
@@ -111,7 +124,20 @@ const store = createSupabaseBillingStore({
 });
 
 try {
-  if (request.mode === "owner") {
+  if (request.mode === "provider") {
+    const report = await runBillingProviderReconciliation({
+      store,
+      provider,
+      livemode: mode === "live",
+    });
+    if (request.json) {
+      console.log(formatBillingProviderReconciliationJson(report, mode));
+    } else {
+      console.log(`stripe mode: ${mode}`);
+      console.log(formatBillingProviderReconciliation(report));
+    }
+    process.exitCode = billingProviderReconciliationExitCode(report);
+  } else if (request.mode === "owner") {
     console.log(`stripe mode: ${mode}`);
     const report = await runBillingDriftAudit({ ownerId: request.ownerId, store, provider });
     console.log(formatBillingAudit(report, request.ownerId));

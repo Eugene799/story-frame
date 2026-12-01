@@ -7,6 +7,8 @@ import type {
   BillingProviderCheckoutRef,
   BillingProviderSession,
   BillingProviderSubscription,
+  BillingProviderSubscriptionPage,
+  BillingProviderSubscriptionSummary,
   BillingSubscriptionCancelResult,
   BillingWebhookEvent,
 } from "./billing-provider";
@@ -158,6 +160,37 @@ function subscriptionStatusFor(value: unknown): "active" | "past_due" | "cancele
   }
   if (value === "canceled" || value === "incomplete_expired") return "canceled";
   return null;
+}
+
+/** Normalizes one item from the provider's paginated subscription list. */
+function subscriptionSummary(
+  payload: Record<string, unknown>,
+): BillingProviderSubscriptionSummary {
+  const status = subscriptionStatusFor(
+    stringField(payload, "status", "The payment provider did not return the subscription status."),
+  );
+  if (!status) {
+    throw new ApiError(
+      502,
+      "BILLING_PROVIDER_FAILED",
+      "The payment provider returned an unknown subscription status.",
+    );
+  }
+  return {
+    providerSubscriptionId: stringField(
+      payload,
+      "id",
+      "The payment provider did not return the subscription id.",
+    ),
+    livemode: booleanField(
+      payload,
+      "livemode",
+      "The payment provider did not return the subscription mode.",
+    ),
+    status,
+    ownerId: metadataOwnerId(payload),
+    currentPeriodEnd: subscriptionPeriods(payload).end,
+  };
 }
 
 function parseSignature(header: string): { timestamp: number; signatures: string[] } {
@@ -478,6 +511,50 @@ export function createStripeBillingProvider(input: {
         planId: metadataPlanId(payload),
         term: metadataTerm(payload),
         seats: metadataSeats(payload),
+      };
+    },
+
+    async listSubscriptions(
+      listInput: { cursor?: string | null; limit?: number } = {},
+    ): Promise<BillingProviderSubscriptionPage> {
+      const limit = listInput.limit ?? 100;
+      if (!Number.isInteger(limit) || limit < 1 || limit > 100) {
+        throw new ApiError(
+          400,
+          "INVALID_BILLING_PAGE",
+          "The provider subscription page limit must be a whole number from 1 to 100.",
+        );
+      }
+      const query = new URLSearchParams({ limit: String(limit), status: "all" });
+      if (listInput.cursor) query.set("starting_after", listInput.cursor);
+      const payload = await stripeRequest(
+        `/subscriptions?${query.toString()}`,
+        {
+          method: "GET",
+          headers: { Authorization: `Bearer ${input.secretKey}` },
+        },
+        { retryRead: true },
+      );
+      if (!payload) {
+        throw new ApiError(
+          502,
+          "BILLING_PROVIDER_FAILED",
+          "The payment provider returned an empty subscription list.",
+        );
+      }
+      const data = payload.data;
+      if (!Array.isArray(data) || typeof payload.has_more !== "boolean" || !data.every(isRecord)) {
+        throw new ApiError(
+          502,
+          "BILLING_PROVIDER_FAILED",
+          "The payment provider returned an unreadable subscription list.",
+        );
+      }
+      const subscriptions = data.map(subscriptionSummary);
+      const last = subscriptions.at(-1);
+      return {
+        subscriptions,
+        nextCursor: payload.has_more && last ? last.providerSubscriptionId : null,
       };
     },
 

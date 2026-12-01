@@ -211,6 +211,35 @@ describe("billing drift audit arguments", () => {
     });
   });
 
+  it("accepts the provider-first mode with only JSON output", () => {
+    expect(parseBillingAuditArguments(["--provider-first"])).toEqual({
+      mode: "provider",
+      json: false,
+    });
+    expect(parseBillingAuditArguments(["--provider-first", "--json"])).toEqual({
+      mode: "provider",
+      json: true,
+    });
+  });
+
+  it("rejects provider-first combinations that imply a sweep", () => {
+    for (const argv of [
+      ["--provider-first", "--all"],
+      ["--provider-first", "--owner", OWNER_ID],
+      ["--provider-first", "--coverage-alarm"],
+      ["--provider-first", "--limit", "10"],
+      ["--provider-first", "--state-file", "state.json"],
+    ]) {
+      expect(() => parseBillingAuditArguments(argv)).toThrow("only be combined with --json");
+    }
+    expect(() => parseBillingAuditArguments(["--provider-first=1"])).toThrow(
+      "does not take a value",
+    );
+    expect(() => parseBillingAuditArguments(["--provider-first", "--provider-first"])).toThrow(
+      "only be given once",
+    );
+  });
+
   it("rejects missing, duplicate, unknown, and malformed arguments", () => {
     expect(() => parseBillingAuditArguments([])).toThrow("--owner or --all is required");
     expect(() => parseBillingAuditArguments(["--owner"])).toThrow("requires a value");

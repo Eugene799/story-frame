@@ -72,6 +72,22 @@ export interface BillingProviderSubscription {
   seats: number | null;
 }
 
+/** Minimal provider state for the provider-first reconciliation sweep. */
+export interface BillingProviderSubscriptionSummary {
+  providerSubscriptionId: string;
+  livemode: boolean;
+  status: BillingStatus;
+  /** Owner id from provider metadata; null when the provider has none. */
+  ownerId: string | null;
+  currentPeriodEnd: string | null;
+}
+
+export interface BillingProviderSubscriptionPage {
+  subscriptions: BillingProviderSubscriptionSummary[];
+  /** Pass back as `cursor` for the next page; null when enumeration ended. */
+  nextCursor: string | null;
+}
+
 export interface BillingProvider {
   readonly name: string;
   readonly webhookSignatureHeader: string;
@@ -84,6 +100,14 @@ export interface BillingProvider {
    * `livemode` so test and live objects are never compared as one namespace.
    */
   retrieveSubscription?(providerSubscriptionId: string): Promise<BillingProviderSubscription | null>;
+  /**
+   * Read-only enumeration for provider-first reconciliation. Implementations
+   * must return each subscription's mode and metadata owner id.
+   */
+  listSubscriptions?(input?: {
+    cursor?: string | null;
+    limit?: number;
+  }): Promise<BillingProviderSubscriptionPage>;
   /**
    * Stops the provider subscription: at the end of the paid period by default,
    * or immediately when `immediate` is set. Resolves only after the provider
