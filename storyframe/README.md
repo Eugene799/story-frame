@@ -1356,6 +1356,14 @@ duplicate is recorded as a deliberately orphaned provider subscription, so its
 later update and deletion events are acknowledged instead of returning 404
 forever while the account is live.
 
+`npm run audit:billing -- --all` reads every subscription row for the selected
+provider and key mode in owner-id order, one page at a time (`--limit`, 1-200,
+default 50), checking at most `--max-accounts` accounts (1-1000, default 100)
+per run. One account's read error is reported without aborting the rest; when
+the account limit stops the sweep it prints an `--after <uuid>` cursor to resume
+from. The sweep exits `1` when it finds drift, an account check fails, or the
+limit leaves rows unchecked. It never writes or repairs state.
+
 The Stripe adapter creates a subscription-mode Checkout Session server-side with
 the exact amount, plan/owner metadata, and the checkout id as Stripe's idempotency
 key. A replayed checkout id resolves the existing hosted URL from Stripe instead of

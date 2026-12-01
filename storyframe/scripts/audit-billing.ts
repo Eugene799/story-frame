@@ -4,21 +4,27 @@ import { createSupabaseBillingStore } from "../server/billing";
 import {
   BILLING_AUDIT_USAGE,
   billingAuditExitCode,
+  billingAuditSweepExitCode,
   formatBillingAudit,
-  parseBillingAuditOwner,
+  formatBillingAuditSweep,
+  parseBillingAuditArguments,
+  runBillingAuditSweep,
   runBillingDriftAudit,
   stripeKeyMode,
+  type BillingAuditArguments,
 } from "../server/billing-audit";
 import { loadConfig } from "../server/config";
 import { createStripeBillingProvider } from "../server/stripe-billing";
 
 /**
- * Read-only Stripe-vs-local subscription audit for one account.
+ * Read-only Stripe-vs-local subscription audit for one account or a bounded
+ * all-account sweep.
  *
- * It reads the local billing row and the authoritative Stripe subscription via
- * the existing comparison core. It never repairs, cancels, or writes anything.
- * Exit codes: 0 clean, 1 drift found (or the check could not complete, so drift
- * is unknown), 2 missing configuration or usage.
+ * It reads the local billing rows and the authoritative Stripe subscriptions
+ * via the existing comparison core. It never repairs, cancels, or writes
+ * anything. Exit codes: 0 clean, 1 drift found, an account check failed, or
+ * the sweep stopped before the end (so coverage is incomplete); 2 missing
+ * configuration or usage.
  */
 
 const envPath = fileURLToPath(new URL("../.env", import.meta.url));
@@ -29,9 +35,9 @@ try {
   if (code !== "ENOENT") console.warn(`[billing-audit] Could not load ${envPath} (${code ?? "unknown error"}).`);
 }
 
-let ownerId: string;
+let request: BillingAuditArguments;
 try {
-  ownerId = parseBillingAuditOwner(process.argv.slice(2));
+  request = parseBillingAuditArguments(process.argv.slice(2));
 } catch (error) {
   console.error(`${BILLING_AUDIT_USAGE}\n${error instanceof Error ? error.message : "Invalid arguments."}`);
   process.exit(2);
@@ -85,10 +91,23 @@ const store = createSupabaseBillingStore({
 });
 
 try {
-  const report = await runBillingDriftAudit({ ownerId, store, provider });
   console.log(`stripe mode: ${mode}`);
-  console.log(formatBillingAudit(report, ownerId));
-  process.exitCode = billingAuditExitCode(report);
+  if (request.mode === "owner") {
+    const report = await runBillingDriftAudit({ ownerId: request.ownerId, store, provider });
+    console.log(formatBillingAudit(report, request.ownerId));
+    process.exitCode = billingAuditExitCode(report);
+  } else {
+    const report = await runBillingAuditSweep({
+      store,
+      provider,
+      livemode: mode === "live",
+      limit: request.limit,
+      maxAccounts: request.maxAccounts,
+      after: request.after,
+    });
+    console.log(formatBillingAuditSweep(report));
+    process.exitCode = billingAuditSweepExitCode(report);
+  }
 } catch (error) {
   // A failed check is not "clean": report it as a failure, never as drift-free.
   const detail = error instanceof Error ? error.message : "unknown error";

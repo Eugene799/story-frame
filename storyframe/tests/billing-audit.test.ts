@@ -1,12 +1,20 @@
-import { describe, expect, it } from "vitest";
-import type { BillingStore, BillingSubscriptionDrift } from "../server/billing";
+import { describe, expect, it, vi } from "vitest";
+import type {
+  BillingStore,
+  BillingSubscriptionDrift,
+  BillingSubscriptionPageRequest,
+} from "../server/billing";
 import type { BillingProvider } from "../server/billing-provider";
 import {
   billingAuditExitCode,
+  billingAuditSweepExitCode,
   formatBillingAudit,
-  parseBillingAuditOwner,
+  formatBillingAuditSweep,
+  parseBillingAuditArguments,
+  runBillingAuditSweep,
   runBillingDriftAudit,
   stripeKeyMode,
+  type BillingAuditSweepReport,
 } from "../server/billing-audit";
 
 const OWNER_ID = "11111111-1111-4111-8111-111111111111";
@@ -14,6 +22,8 @@ const SUBSCRIPTION_ID = "sub_audit_123";
 const CHECKED_AT = "2026-11-30T12:00:00.000Z";
 const LOCAL_START = "2026-11-01T00:00:00.000Z";
 const LOCAL_END = "2026-12-01T00:00:00.000Z";
+
+type SubscriptionRow = Parameters<BillingStore["upsertSubscription"]>[0];
 
 function report(
   overrides: Partial<BillingSubscriptionDrift> = {},
@@ -26,6 +36,92 @@ function report(
     differences: [],
     ...overrides,
   };
+}
+
+function row(ownerId: string, overrides: Partial<SubscriptionRow> = {}): SubscriptionRow {
+  return {
+    ownerId,
+    planId: "creator",
+    term: "month",
+    status: "active",
+    seats: 1,
+    currentPeriodStart: LOCAL_START,
+    currentPeriodEnd: LOCAL_END,
+    cancelAtPeriodEnd: false,
+    provider: "stripe",
+    livemode: false,
+    providerCustomerId: null,
+    providerSubscriptionId: `sub_${ownerId}`,
+    createdAt: LOCAL_START,
+    updatedAt: LOCAL_START,
+    ...overrides,
+  };
+}
+
+const unused = (): never => {
+  throw new Error("not used by the audit");
+};
+
+function providerFor(
+  rows: SubscriptionRow[],
+  options: { drift?: ReadonlySet<string>; fail?: ReadonlySet<string> } = {},
+): BillingProvider {
+  const bySubscription = new Map(
+    rows.map((entry) => [entry.providerSubscriptionId, entry] as const),
+  );
+  return {
+    name: "stripe",
+    webhookSignatureHeader: "stripe-signature",
+    createCheckout: unused,
+    checkoutUrl: unused,
+    async retrieveSubscription(providerSubscriptionId) {
+      const entry = bySubscription.get(providerSubscriptionId);
+      if (!entry) return null;
+      if (options.fail?.has(entry.ownerId)) throw new Error("Stripe read failed.");
+      return {
+        providerSubscriptionId,
+        livemode: entry.livemode,
+        status: options.drift?.has(entry.ownerId) ? "past_due" : entry.status,
+        cancelAtPeriodEnd: entry.cancelAtPeriodEnd,
+        currentPeriodStart: entry.currentPeriodStart,
+        currentPeriodEnd: entry.currentPeriodEnd,
+        planId: entry.planId,
+        term: entry.term,
+        seats: entry.seats,
+      };
+    },
+    cancelSubscription: unused,
+    closeCheckout: unused,
+    verifyWebhook: unused,
+  };
+}
+
+/** In-memory page read mirroring the Supabase store's cursor contract. */
+function sweepStore(rows: SubscriptionRow[]) {
+  const sorted = [...rows].sort((left, right) =>
+    left.ownerId < right.ownerId ? -1 : left.ownerId > right.ownerId ? 1 : 0,
+  );
+  const listSubscriptions = vi.fn(async (input: BillingSubscriptionPageRequest = {}) => {
+    const after = input.after ?? null;
+    const limit = input.limit ?? 50;
+    const matched = sorted.filter(
+      (entry) =>
+        (after === null || entry.ownerId > after) &&
+        (input.provider === undefined || entry.provider === input.provider) &&
+        (input.livemode === undefined || entry.livemode === input.livemode),
+    );
+    const page = matched.slice(0, limit);
+    return {
+      rows: page,
+      nextOwnerId: page.length === limit ? page[page.length - 1]!.ownerId : null,
+    };
+  });
+  const store = {
+    listSubscriptions,
+    getSubscription: async (ownerId: string) =>
+      sorted.find((entry) => entry.ownerId === ownerId) ?? null,
+  } as unknown as BillingStore;
+  return { store, listSubscriptions };
 }
 
 describe("billing drift audit Stripe configuration", () => {
@@ -42,19 +138,61 @@ describe("billing drift audit Stripe configuration", () => {
 
 describe("billing drift audit arguments", () => {
   it("accepts one owner as a separate value or an equals argument", () => {
-    expect(parseBillingAuditOwner(["--owner", OWNER_ID])).toBe(OWNER_ID);
-    expect(parseBillingAuditOwner([`--owner=${OWNER_ID}`])).toBe(OWNER_ID);
-    expect(parseBillingAuditOwner([`--owner=${OWNER_ID.toUpperCase()}`])).toBe(OWNER_ID);
+    expect(parseBillingAuditArguments(["--owner", OWNER_ID])).toEqual({
+      mode: "owner",
+      ownerId: OWNER_ID,
+    });
+    expect(parseBillingAuditArguments([`--owner=${OWNER_ID}`])).toEqual({
+      mode: "owner",
+      ownerId: OWNER_ID,
+    });
+    expect(parseBillingAuditArguments([`--owner=${OWNER_ID.toUpperCase()}`])).toEqual({
+      mode: "owner",
+      ownerId: OWNER_ID,
+    });
   });
 
-  it("rejects missing, duplicate, unknown, and malformed owner arguments", () => {
-    expect(() => parseBillingAuditOwner([])).toThrow("--owner is required");
-    expect(() => parseBillingAuditOwner(["--owner"])).toThrow("requires an account id");
-    expect(() => parseBillingAuditOwner(["--owner", OWNER_ID, "--owner", OWNER_ID])).toThrow(
+  it("defaults a bounded sweep and accepts explicit paging flags", () => {
+    expect(parseBillingAuditArguments(["--all"])).toEqual({
+      mode: "sweep",
+      after: null,
+      limit: 50,
+      maxAccounts: 100,
+    });
+    expect(
+      parseBillingAuditArguments([
+        "--all",
+        "--limit",
+        "10",
+        "--max-accounts=25",
+        "--after",
+        OWNER_ID,
+      ]),
+    ).toEqual({ mode: "sweep", after: OWNER_ID, limit: 10, maxAccounts: 25 });
+  });
+
+  it("rejects missing, duplicate, unknown, and malformed arguments", () => {
+    expect(() => parseBillingAuditArguments([])).toThrow("--owner or --all is required");
+    expect(() => parseBillingAuditArguments(["--owner"])).toThrow("requires a value");
+    expect(() => parseBillingAuditArguments(["--owner", OWNER_ID, "--owner", OWNER_ID])).toThrow(
       "only be given once",
     );
-    expect(() => parseBillingAuditOwner(["--unknown", OWNER_ID])).toThrow("Unknown argument");
-    expect(() => parseBillingAuditOwner(["--owner", "not-a-uuid"])).toThrow("must be a UUID");
+    expect(() => parseBillingAuditArguments(["--unknown", OWNER_ID])).toThrow("Unknown argument");
+    expect(() => parseBillingAuditArguments(["--owner", "not-a-uuid"])).toThrow("must be a UUID");
+    expect(() => parseBillingAuditArguments(["--owner", OWNER_ID, "--all"])).toThrow(
+      "cannot be combined",
+    );
+    expect(() => parseBillingAuditArguments(["--all", "--all"])).toThrow("only be given once");
+    expect(() => parseBillingAuditArguments(["--all=1"])).toThrow("does not take a value");
+    expect(() => parseBillingAuditArguments(["--limit", "10"])).toThrow("requires --all");
+    expect(() => parseBillingAuditArguments(["--all", "--limit", "0"])).toThrow("1 to 200");
+    expect(() => parseBillingAuditArguments(["--all", "--limit", "201"])).toThrow("1 to 200");
+    expect(() => parseBillingAuditArguments(["--all", "--limit", "1.5"])).toThrow("whole number");
+    expect(() => parseBillingAuditArguments(["--all", "--max-accounts", "0"])).toThrow("1 to 1000");
+    expect(() => parseBillingAuditArguments(["--all", "--max-accounts", "1001"])).toThrow(
+      "1 to 1000",
+    );
+    expect(() => parseBillingAuditArguments(["--all", "--after", "nope"])).toThrow("must be a UUID");
   });
 });
 
@@ -109,50 +247,10 @@ describe("billing drift audit report", () => {
 
 describe("billing drift audit runner", () => {
   it("uses the existing comparison core for one owner", async () => {
-    const row = {
-      ownerId: OWNER_ID,
-      planId: "creator",
-      term: "month",
-      status: "active",
-      seats: 1,
-      currentPeriodStart: LOCAL_START,
-      currentPeriodEnd: LOCAL_END,
-      cancelAtPeriodEnd: false,
-      provider: "stripe",
-      livemode: false,
-      providerCustomerId: null,
-      providerSubscriptionId: SUBSCRIPTION_ID,
-      createdAt: LOCAL_START,
-      updatedAt: LOCAL_START,
-    };
-    // The audit only reads getSubscription; omitting write methods makes an
-    // accidental write fail the test.
-    const store = { getSubscription: async () => row } as unknown as BillingStore;
-    const unused = (): never => {
-      throw new Error("not used by the audit");
-    };
-    const provider: BillingProvider = {
-      name: "stripe",
-      webhookSignatureHeader: "stripe-signature",
-      createCheckout: unused,
-      checkoutUrl: unused,
-      async retrieveSubscription() {
-        return {
-          providerSubscriptionId: SUBSCRIPTION_ID,
-          livemode: false,
-          status: "active",
-          cancelAtPeriodEnd: false,
-          currentPeriodStart: LOCAL_START,
-          currentPeriodEnd: LOCAL_END,
-          planId: "creator",
-          term: "month",
-          seats: 1,
-        };
-      },
-      cancelSubscription: unused,
-      closeCheckout: unused,
-      verifyWebhook: unused,
-    };
+    const store = {
+      getSubscription: async () => row(OWNER_ID, { providerSubscriptionId: SUBSCRIPTION_ID }),
+    } as unknown as BillingStore;
+    const provider = providerFor([row(OWNER_ID, { providerSubscriptionId: SUBSCRIPTION_ID })]);
 
     const result = await runBillingDriftAudit({
       ownerId: OWNER_ID,
@@ -168,5 +266,192 @@ describe("billing drift audit runner", () => {
       reason: null,
       differences: [],
     });
+  });
+});
+
+describe("billing drift audit sweep", () => {
+  const OWNERS = [
+    "00000000-0000-4000-8000-000000000001",
+    "00000000-0000-4000-8000-000000000002",
+    "00000000-0000-4000-8000-000000000003",
+    "00000000-0000-4000-8000-000000000004",
+    "00000000-0000-4000-8000-000000000005",
+  ];
+
+  it("checks every cursor page and exits zero when all accounts are clean", async () => {
+    const rows = OWNERS.map((owner) => row(owner));
+    const { store, listSubscriptions } = sweepStore(rows);
+    const sweep = await runBillingAuditSweep({
+      store,
+      provider: providerFor(rows),
+      livemode: false,
+      limit: 2,
+      maxAccounts: 100,
+      now: () => Date.parse(CHECKED_AT),
+    });
+
+    expect(sweep).toMatchObject({
+      checkedAt: CHECKED_AT,
+      checked: 5,
+      clean: 5,
+      drifted: 0,
+      failed: 0,
+      entries: [],
+      nextOwnerId: null,
+    });
+    expect(listSubscriptions).toHaveBeenCalledWith(
+      expect.objectContaining({ limit: 2, provider: "stripe", livemode: false }),
+    );
+    expect(billingAuditSweepExitCode(sweep)).toBe(0);
+  });
+
+  it("reports drift and a failed read without stopping the sweep", async () => {
+    const rows = OWNERS.slice(0, 4).map((owner) => row(owner));
+    const { store } = sweepStore(rows);
+    const sweep = await runBillingAuditSweep({
+      store,
+      provider: providerFor(rows, {
+        drift: new Set([OWNERS[1]!]),
+        fail: new Set([OWNERS[3]!]),
+      }),
+      livemode: false,
+      limit: 10,
+      maxAccounts: 10,
+      now: () => Date.parse(CHECKED_AT),
+    });
+
+    expect(sweep).toMatchObject({
+      checked: 4,
+      clean: 2,
+      drifted: 1,
+      failed: 1,
+      nextOwnerId: null,
+    });
+    expect(sweep.entries).toEqual([
+      expect.objectContaining({
+        ownerId: OWNERS[1],
+        error: null,
+        report: expect.objectContaining({ drift: true }),
+      }),
+      expect.objectContaining({
+        ownerId: OWNERS[3],
+        report: null,
+        error: "Stripe read failed.",
+      }),
+    ]);
+    expect(billingAuditSweepExitCode(sweep)).toBe(1);
+  });
+
+  it("stops at the account limit and resumes from the printed cursor", async () => {
+    const rows = OWNERS.map((owner) => row(owner));
+    const first = await runBillingAuditSweep({
+      store: sweepStore(rows).store,
+      provider: providerFor(rows),
+      livemode: false,
+      limit: 2,
+      maxAccounts: 3,
+      now: () => Date.parse(CHECKED_AT),
+    });
+
+    expect(first).toMatchObject({ checked: 3, clean: 3, nextOwnerId: OWNERS[2] });
+    expect(billingAuditSweepExitCode(first)).toBe(1);
+    expect(formatBillingAuditSweep(first)).toContain(`--all --after ${OWNERS[2]}`);
+
+    const resumed = await runBillingAuditSweep({
+      store: sweepStore(rows).store,
+      provider: providerFor(rows),
+      livemode: false,
+      limit: 2,
+      maxAccounts: 10,
+      after: first.nextOwnerId,
+      now: () => Date.parse(CHECKED_AT),
+    });
+    expect(resumed).toMatchObject({ checked: 2, clean: 2, nextOwnerId: null });
+    expect(billingAuditSweepExitCode(resumed)).toBe(0);
+  });
+
+  it("confirms an exactly full last page instead of reporting a false resume", async () => {
+    const rows = OWNERS.slice(0, 4).map((owner) => row(owner));
+    const { store, listSubscriptions } = sweepStore(rows);
+    const sweep = await runBillingAuditSweep({
+      store,
+      provider: providerFor(rows),
+      livemode: false,
+      limit: 2,
+      maxAccounts: 4,
+      now: () => Date.parse(CHECKED_AT),
+    });
+
+    expect(sweep).toMatchObject({ checked: 4, clean: 4, nextOwnerId: null });
+    expect(listSubscriptions).toHaveBeenLastCalledWith({
+      after: OWNERS[3],
+      limit: 1,
+      provider: "stripe",
+      livemode: false,
+    });
+    expect(billingAuditSweepExitCode(sweep)).toBe(0);
+  });
+});
+
+describe("billing drift audit sweep report", () => {
+  it("prints counts, failures, and a nonzero exit", () => {
+    const sweep: BillingAuditSweepReport = {
+      checkedAt: CHECKED_AT,
+      checked: 2,
+      clean: 1,
+      drifted: 1,
+      failed: 0,
+      entries: [
+        {
+          ownerId: OWNER_ID,
+          report: report({
+            drift: true,
+            reason: "mode_mismatch",
+            differences: [{ field: "livemode", local: true, provider: false }],
+          }),
+          error: null,
+        },
+      ],
+      nextOwnerId: null,
+    };
+
+    const text = formatBillingAuditSweep(sweep);
+    expect(text).toContain("StoryFrame billing audit sweep (read-only)");
+    expect(text).toContain("checked: 2  clean: 1  drift: 1  errors: 0");
+    expect(text).toContain(`FAIL ${OWNER_ID} test/live mode mismatch.`);
+    expect(text).toContain("livemode: local=true provider=false");
+    expect(text).toContain("FAIL the sweep found drift or errors. Nothing was changed.");
+    expect(billingAuditSweepExitCode(sweep)).toBe(1);
+  });
+
+  it("prints the resume cursor for an incomplete sweep", () => {
+    const sweep: BillingAuditSweepReport = {
+      checkedAt: CHECKED_AT,
+      checked: 1,
+      clean: 1,
+      drifted: 0,
+      failed: 0,
+      entries: [],
+      nextOwnerId: OWNER_ID,
+    };
+
+    expect(formatBillingAuditSweep(sweep)).toContain(`--all --after ${OWNER_ID}`);
+    expect(billingAuditSweepExitCode(sweep)).toBe(1);
+    expect(billingAuditSweepExitCode({ ...sweep, nextOwnerId: null })).toBe(0);
+  });
+
+  it("prints a pass when nothing matched", () => {
+    const sweep: BillingAuditSweepReport = {
+      checkedAt: CHECKED_AT,
+      checked: 0,
+      clean: 0,
+      drifted: 0,
+      failed: 0,
+      entries: [],
+      nextOwnerId: null,
+    };
+
+    expect(formatBillingAuditSweep(sweep)).toContain("PASS no subscriptions matched");
+    expect(billingAuditSweepExitCode(sweep)).toBe(0);
   });
 });

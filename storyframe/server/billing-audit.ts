@@ -8,12 +8,23 @@ import {
 import type { BillingProvider } from "./billing-provider";
 import { DEFAULT_BILLING_PLANS } from "./billing-plans";
 
-export const BILLING_AUDIT_USAGE = "Usage: npm run audit:billing -- --owner <uuid>";
+export const BILLING_AUDIT_USAGE =
+  "Usage: npm run audit:billing -- --owner <uuid>\n" +
+  "       npm run audit:billing -- --all [--limit <n>] [--max-accounts <n>] [--after <uuid>]";
 
 const OWNER_ID_PATTERN =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
+const DEFAULT_PAGE_SIZE = 50;
+const MAX_PAGE_SIZE = 200;
+const DEFAULT_MAX_ACCOUNTS = 100;
+const MAX_ACCOUNTS = 1000;
+
 type StripeKeyMode = "test" | "live";
+
+export type BillingAuditArguments =
+  | { mode: "owner"; ownerId: string }
+  | { mode: "sweep"; after: string | null; limit: number; maxAccounts: number };
 
 /** Rejects publishable/invalid keys before the CLI makes a Stripe request. */
 export function stripeKeyMode(secretKey: string): StripeKeyMode | null {
@@ -21,27 +32,74 @@ export function stripeKeyMode(secretKey: string): StripeKeyMode | null {
   return match ? (match[1] as StripeKeyMode) : null;
 }
 
-/** Parses the one required operator argument without touching configuration. */
-export function parseBillingAuditOwner(argv: string[]): string {
-  let ownerId: string | null = null;
+function accountId(flag: string, value: string): string {
+  if (!OWNER_ID_PATTERN.test(value)) throw new Error(`${flag} must be a UUID.`);
+  return value.toLowerCase();
+}
+
+function wholeNumber(flag: string, value: string | undefined, fallback: number, max: number): number {
+  if (value === undefined) return fallback;
+  const parsed = /^\d+$/.test(value) ? Number(value) : 0;
+  if (parsed < 1 || parsed > max) {
+    throw new Error(`${flag} must be a whole number from 1 to ${max}.`);
+  }
+  return parsed;
+}
+
+/** Parses one account or a bounded sweep without touching configuration. */
+export function parseBillingAuditArguments(argv: string[]): BillingAuditArguments {
+  const values = new Map<string, string>();
+  let all = false;
   for (let index = 0; index < argv.length; index += 1) {
-    const argument = argv[index];
-    let value: string | undefined;
-    if (argument === "--owner") {
-      value = argv[index + 1];
-      index += 1;
-    } else if (argument.startsWith("--owner=")) {
-      value = argument.slice("--owner=".length);
-    } else {
+    const argument = argv[index]!;
+    if (!argument.startsWith("--")) throw new Error(`Unknown argument "${argument}".`);
+    const equals = argument.indexOf("=");
+    const name = equals < 0 ? argument : argument.slice(0, equals);
+    const inline = equals < 0 ? undefined : argument.slice(equals + 1);
+    if (name === "--all") {
+      if (inline !== undefined) throw new Error("--all does not take a value.");
+      if (all) throw new Error("--all may only be given once.");
+      all = true;
+      continue;
+    }
+    if (name !== "--owner" && name !== "--after" && name !== "--limit" && name !== "--max-accounts") {
       throw new Error(`Unknown argument "${argument}".`);
     }
-    if (ownerId !== null) throw new Error("--owner may only be given once.");
-    if (!value || !value.trim()) throw new Error("--owner requires an account id.");
-    ownerId = value.trim();
+    if (values.has(name)) throw new Error(`${name} may only be given once.`);
+    const value = inline ?? argv[index + 1];
+    if (
+      value === undefined ||
+      value.trim() === "" ||
+      (inline === undefined && value.startsWith("--"))
+    ) {
+      throw new Error(`${name} requires a value.`);
+    }
+    if (inline === undefined) index += 1;
+    values.set(name, value.trim());
   }
-  if (!ownerId) throw new Error("--owner is required.");
-  if (!OWNER_ID_PATTERN.test(ownerId)) throw new Error("--owner must be a UUID.");
-  return ownerId.toLowerCase();
+
+  const owner = values.get("--owner");
+  if (all && owner !== undefined) throw new Error("--owner and --all cannot be combined.");
+  if (!all) {
+    if (values.has("--after")) throw new Error("--after requires --all.");
+    if (values.has("--limit")) throw new Error("--limit requires --all.");
+    if (values.has("--max-accounts")) throw new Error("--max-accounts requires --all.");
+    if (owner === undefined) throw new Error("--owner or --all is required.");
+    return { mode: "owner", ownerId: accountId("--owner", owner) };
+  }
+
+  const after = values.get("--after");
+  return {
+    mode: "sweep",
+    after: after === undefined ? null : accountId("--after", after),
+    limit: wholeNumber("--limit", values.get("--limit"), DEFAULT_PAGE_SIZE, MAX_PAGE_SIZE),
+    maxAccounts: wholeNumber(
+      "--max-accounts",
+      values.get("--max-accounts"),
+      DEFAULT_MAX_ACCOUNTS,
+      MAX_ACCOUNTS,
+    ),
+  };
 }
 
 /** Exit 0 for a clean (or empty) comparison, 1 for any detected drift. */
@@ -96,6 +154,151 @@ export function formatBillingAudit(
     lines.push("PASS no drift.");
   }
   return lines.join("\n");
+}
+
+export interface BillingAuditSweepEntry {
+  ownerId: string;
+  report: BillingSubscriptionDrift | null;
+  error: string | null;
+}
+
+export interface BillingAuditSweepReport {
+  checkedAt: string;
+  checked: number;
+  clean: number;
+  drifted: number;
+  failed: number;
+  /** Drifted and failed accounts only; clean accounts are counted, not listed. */
+  entries: BillingAuditSweepEntry[];
+  /** Resume cursor for the next run; null when every row was checked. */
+  nextOwnerId: string | null;
+}
+
+/** Exit 0 only when every subscription in the sweep was checked clean. */
+export function billingAuditSweepExitCode(report: BillingAuditSweepReport): 0 | 1 {
+  return report.drifted > 0 || report.failed > 0 || report.nextOwnerId !== null ? 1 : 0;
+}
+
+/** Compact sweep output: counts, failures only, and the resume cursor. */
+export function formatBillingAuditSweep(report: BillingAuditSweepReport): string {
+  const lines = [
+    "StoryFrame billing audit sweep (read-only)",
+    `checked: ${report.checked}  clean: ${report.clean}  drift: ${report.drifted}  errors: ${report.failed}`,
+    `checked at: ${report.checkedAt}`,
+  ];
+  for (const entry of report.entries) {
+    if (entry.report === null) {
+      lines.push(`ERROR ${entry.ownerId} ${entry.error ?? "unknown error"}`);
+      continue;
+    }
+    lines.push(`FAIL ${entry.ownerId} ${reasonLabel(entry.report.reason)}.`);
+    for (const difference of entry.report.differences) {
+      lines.push(
+        `  ${difference.field}: local=${formatValue(difference.local)} provider=${formatValue(difference.provider)}`,
+      );
+    }
+  }
+  if (report.nextOwnerId !== null) {
+    lines.push(
+      `INCOMPLETE  stopped at the account limit; resume with --all --after ${report.nextOwnerId}. Nothing was changed.`,
+    );
+  } else if (report.drifted === 0 && report.failed === 0) {
+    lines.push(
+      report.checked === 0
+        ? "PASS no subscriptions matched; nothing to check."
+        : "PASS no drift in any checked account.",
+    );
+  } else {
+    lines.push("FAIL the sweep found drift or errors. Nothing was changed.");
+  }
+  return lines.join("\n");
+}
+
+/**
+ * Reads one provider/mode page at a time and audits each account in isolation:
+ * a failed read is recorded and the sweep continues with the next account.
+ * Nothing is written, and the run stops at `maxAccounts`.
+ */
+export async function runBillingAuditSweep(input: {
+  store: BillingStore;
+  provider: BillingProvider;
+  /** Provider mode being checked; rows in the other mode are skipped. */
+  livemode: boolean;
+  limit: number;
+  maxAccounts: number;
+  after?: string | null;
+  now?: () => number;
+}): Promise<BillingAuditSweepReport> {
+  const startedAt = new Date(input.now?.() ?? Date.now()).toISOString();
+  const service = createBillingService({
+    store: input.store,
+    plans: DEFAULT_BILLING_PLANS.map((plan) => ({ ...plan })),
+    provider: input.provider,
+    // This command only calls checkSubscriptionDrift; webhook configuration is unused.
+    webhookSecret: "",
+    now: input.now,
+  });
+  const entries: BillingAuditSweepEntry[] = [];
+  let checked = 0;
+  let clean = 0;
+  let drifted = 0;
+  let failed = 0;
+  let after = input.after ?? null;
+  let nextOwnerId: string | null = null;
+
+  for (;;) {
+    const page = await input.store.listSubscriptions({
+      after: after ?? undefined,
+      limit: input.limit,
+      provider: input.provider.name,
+      livemode: input.livemode,
+    });
+    if (page.rows.length === 0) break;
+
+    const rows = page.rows.slice(0, input.maxAccounts - checked);
+    for (const row of rows) {
+      checked += 1;
+      try {
+        const report = await service.checkSubscriptionDrift(row.ownerId);
+        if (report.drift) {
+          drifted += 1;
+          entries.push({ ownerId: row.ownerId, report, error: null });
+        } else {
+          clean += 1;
+        }
+      } catch (error) {
+        failed += 1;
+        entries.push({
+          ownerId: row.ownerId,
+          report: null,
+          error: error instanceof Error ? error.message : "unknown error",
+        });
+      }
+    }
+
+    if (rows.length < page.rows.length) {
+      // The account limit stopped this page partway through, so the row after
+      // the last one checked is the resume cursor.
+      nextOwnerId = rows[rows.length - 1]!.ownerId;
+      break;
+    }
+    if (page.nextOwnerId === null) break;
+    after = page.nextOwnerId;
+    if (checked >= input.maxAccounts) {
+      // A full page always yields a cursor, so one more read is needed to tell
+      // "more rows exist" from "the table ended exactly at the limit".
+      const probe = await input.store.listSubscriptions({
+        after,
+        limit: 1,
+        provider: input.provider.name,
+        livemode: input.livemode,
+      });
+      nextOwnerId = probe.rows.length > 0 ? after : null;
+      break;
+    }
+  }
+
+  return { checkedAt: startedAt, checked, clean, drifted, failed, entries, nextOwnerId };
 }
 
 /** Runs the existing read-only comparison for one owner. */
