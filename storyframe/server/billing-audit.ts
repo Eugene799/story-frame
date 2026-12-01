@@ -7,11 +7,12 @@ import {
 } from "./billing";
 import type { BillingProvider } from "./billing-provider";
 import { DEFAULT_BILLING_PLANS } from "./billing-plans";
+import { MAX_PROVIDER_SUBSCRIPTIONS } from "./billing-reconcile";
 
 export const BILLING_AUDIT_USAGE =
   "Usage: npm run audit:billing -- --owner <uuid>\n" +
   "       npm run audit:billing -- --all [--limit <n>] [--max-accounts <n>] [--max-runtime <seconds>] [--after <uuid>] [--state-file <path>] [--coverage-alarm] [--json]\n" +
-  "       npm run audit:billing -- --provider-first [--cursor <id>] [--state-file <path>] [--coverage-alarm] [--json]";
+  "       npm run audit:billing -- --provider-first [--max-subscriptions <n>] [--cursor <id>] [--state-file <path>] [--coverage-alarm] [--json]";
 
 const OWNER_ID_PATTERN =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -30,6 +31,7 @@ export type BillingAuditArguments =
   | {
       mode: "provider";
       cursor: string | null;
+      maxSubscriptions: number | null;
       stateFile: string | null;
       coverageAlarm: boolean;
       json: boolean;
@@ -94,6 +96,7 @@ export function parseBillingAuditArguments(argv: string[]): BillingAuditArgument
       name !== "--owner" &&
       name !== "--after" &&
       name !== "--cursor" &&
+      name !== "--max-subscriptions" &&
       name !== "--limit" &&
       name !== "--max-accounts" &&
       name !== "--max-runtime" &&
@@ -126,6 +129,7 @@ export function parseBillingAuditArguments(argv: string[]): BillingAuditArgument
         name !== "--json" &&
         name !== "--coverage-alarm" &&
         name !== "--cursor" &&
+        name !== "--max-subscriptions" &&
         name !== "--state-file"
       ) {
         throw new Error(`${name} cannot be combined with --provider-first.`);
@@ -138,9 +142,29 @@ export function parseBillingAuditArguments(argv: string[]): BillingAuditArgument
         "--state-file manages the provider cursor and cannot be combined with --cursor.",
       );
     }
-    return { mode: "provider", cursor, stateFile, coverageAlarm, json };
+    const maxSubscriptionsValue = values.get("--max-subscriptions");
+    const maxSubscriptions =
+      maxSubscriptionsValue === undefined
+        ? null
+        : wholeNumber(
+            "--max-subscriptions",
+            maxSubscriptionsValue,
+            0,
+            MAX_PROVIDER_SUBSCRIPTIONS,
+          );
+    return {
+      mode: "provider",
+      cursor,
+      maxSubscriptions,
+      stateFile,
+      coverageAlarm,
+      json,
+    };
   }
   if (values.has("--cursor")) throw new Error("--cursor requires --provider-first.");
+  if (values.has("--max-subscriptions")) {
+    throw new Error("--max-subscriptions requires --provider-first.");
+  }
   if (all && owner !== undefined) throw new Error("--owner and --all cannot be combined.");
   if (!all) {
     if (values.has("--after")) throw new Error("--after requires --all.");

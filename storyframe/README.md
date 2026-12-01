@@ -123,7 +123,7 @@ npm run verify:clip-edit-live -- --approve # opt-in: one real JSON2Video clip pl
 npm run verify:sql        # apply every migration to in-memory PostgreSQL and assert RLS, triggers, cascades
 npm run audit:media       # read-only bucket-vs-database orphan audit (needs hosted Supabase + R2 values)
 npm run audit:billing -- --owner <uuid> # read-only Stripe-vs-local subscription check
-npm run audit:billing -- --provider-first [--cursor <id>] [--state-file <path>] [--coverage-alarm] [--json] # read-only provider-first check (test mode)
+npm run audit:billing -- --provider-first [--max-subscriptions <n>] [--cursor <id>] [--state-file <path>] [--coverage-alarm] [--json] # read-only provider-first check (test mode)
 npm run start:server      # server without watch
 npm start                 # production start, after npm run build
 ```
@@ -1385,13 +1385,14 @@ incomplete until its final page. Run the same resumable check locally with
 `npm run audit:billing -- --all --state-file .billing-audit-state.json
 --coverage-alarm`.
 
-`npm run audit:billing -- --provider-first [--cursor <id>] [--state-file
-<path>] [--coverage-alarm] [--json]` is the reverse, read-only check: it pages
-every Stripe test-mode subscription and reports active ones that have neither a
-local row nor a deliberate orphan tombstone. It scans at most 1,000
-subscriptions per run; a run that reaches the end of the list exactly at that
-cap is complete, otherwise `nextCursor` is printed and can resume through
-`--cursor`. `--state-file` does that automatically between runs; it manages the
+`npm run audit:billing -- --provider-first [--max-subscriptions <n>] [--cursor
+<id>] [--state-file <path>] [--coverage-alarm] [--json]` is the reverse,
+read-only check: it pages every Stripe test-mode subscription and reports
+active ones that have neither a local row nor a deliberate orphan tombstone. It
+scans at most 1,000 subscriptions per run; `--max-subscriptions` (1-10000,
+default 1000) lowers that bound so the cap and resume can be exercised. A run
+that reaches the end of the list exactly at that cap is complete, otherwise
+`nextCursor` is printed and can resume through `--cursor`. `--state-file` does that automatically between runs; it manages the
 cursor and cannot be combined with `--cursor`. If a page request made with a
 cursor fails, for example because the cursor's subscription was canceled or
 removed, the run restarts once from the beginning instead of failing every

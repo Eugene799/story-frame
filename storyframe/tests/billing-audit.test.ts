@@ -211,10 +211,11 @@ describe("billing drift audit arguments", () => {
     });
   });
 
-  it("accepts provider-first with JSON, a resume cursor, state, or an alarm", () => {
+  it("accepts provider-first with JSON, a cursor, cap, state, or an alarm", () => {
     expect(parseBillingAuditArguments(["--provider-first"])).toEqual({
       mode: "provider",
       cursor: null,
+      maxSubscriptions: null,
       stateFile: null,
       coverageAlarm: false,
       json: false,
@@ -222,6 +223,7 @@ describe("billing drift audit arguments", () => {
     expect(parseBillingAuditArguments(["--provider-first", "--json"])).toEqual({
       mode: "provider",
       cursor: null,
+      maxSubscriptions: null,
       stateFile: null,
       coverageAlarm: false,
       json: true,
@@ -231,9 +233,20 @@ describe("billing drift audit arguments", () => {
     ).toEqual({
       mode: "provider",
       cursor: "sub_123",
+      maxSubscriptions: null,
       stateFile: null,
       coverageAlarm: false,
       json: true,
+    });
+    expect(
+      parseBillingAuditArguments(["--provider-first", "--max-subscriptions", "2"]),
+    ).toEqual({
+      mode: "provider",
+      cursor: null,
+      maxSubscriptions: 2,
+      stateFile: null,
+      coverageAlarm: false,
+      json: false,
     });
     expect(
       parseBillingAuditArguments([
@@ -246,6 +259,7 @@ describe("billing drift audit arguments", () => {
     ).toEqual({
       mode: "provider",
       cursor: null,
+      maxSubscriptions: null,
       stateFile: ".billing-provider-state.json",
       coverageAlarm: true,
       json: true,
@@ -271,6 +285,18 @@ describe("billing drift audit arguments", () => {
         ".billing-provider-state.json",
       ]),
     ).toThrow("cannot be combined");
+    expect(() =>
+      parseBillingAuditArguments(["--provider-first", "--max-subscriptions", "0"]),
+    ).toThrow("1 to 10000");
+    expect(() =>
+      parseBillingAuditArguments(["--provider-first", "--max-subscriptions", "10001"]),
+    ).toThrow("1 to 10000");
+    expect(() =>
+      parseBillingAuditArguments(["--provider-first", "--max-subscriptions", "1.5"]),
+    ).toThrow("whole number");
+    expect(() =>
+      parseBillingAuditArguments(["--provider-first", "--max-subscriptions"]),
+    ).toThrow("requires a value");
     expect(() => parseBillingAuditArguments(["--provider-first=1"])).toThrow(
       "does not take a value",
     );
@@ -294,6 +320,9 @@ describe("billing drift audit arguments", () => {
     expect(() => parseBillingAuditArguments(["--all=1"])).toThrow("does not take a value");
     expect(() => parseBillingAuditArguments(["--limit", "10"])).toThrow("requires --all");
     expect(() => parseBillingAuditArguments(["--all", "--cursor", "sub_123"])).toThrow(
+      "requires --provider-first",
+    );
+    expect(() => parseBillingAuditArguments(["--all", "--max-subscriptions", "2"])).toThrow(
       "requires --provider-first",
     );
     expect(() => parseBillingAuditArguments(["--provider-first", "--cursor"])).toThrow(
