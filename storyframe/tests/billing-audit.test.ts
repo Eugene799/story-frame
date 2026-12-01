@@ -11,6 +11,7 @@ import {
   billingAuditSweepExitCode,
   formatBillingAudit,
   formatBillingAuditSweep,
+  formatBillingAuditSweepJson,
   parseBillingAuditArguments,
   runBillingAuditSweep,
   runBillingDriftAudit,
@@ -19,6 +20,7 @@ import {
 } from "../server/billing-audit";
 
 const OWNER_ID = "11111111-1111-4111-8111-111111111111";
+const SECOND_OWNER_ID = "22222222-2222-4222-8222-222222222222";
 const SUBSCRIPTION_ID = "sub_audit_123";
 const CHECKED_AT = "2026-11-30T12:00:00.000Z";
 const LOCAL_START = "2026-11-01T00:00:00.000Z";
@@ -159,6 +161,7 @@ describe("billing drift audit arguments", () => {
       after: null,
       limit: 50,
       maxAccounts: 100,
+      json: false,
     });
     expect(
       parseBillingAuditArguments([
@@ -168,8 +171,9 @@ describe("billing drift audit arguments", () => {
         "--max-accounts=25",
         "--after",
         OWNER_ID,
+        "--json",
       ]),
-    ).toEqual({ mode: "sweep", after: OWNER_ID, limit: 10, maxAccounts: 25 });
+    ).toEqual({ mode: "sweep", after: OWNER_ID, limit: 10, maxAccounts: 25, json: true });
   });
 
   it("rejects missing, duplicate, unknown, and malformed arguments", () => {
@@ -194,6 +198,15 @@ describe("billing drift audit arguments", () => {
       "1 to 1000",
     );
     expect(() => parseBillingAuditArguments(["--all", "--after", "nope"])).toThrow("must be a UUID");
+    expect(() => parseBillingAuditArguments(["--owner", OWNER_ID, "--json"])).toThrow(
+      "requires --all",
+    );
+    expect(() => parseBillingAuditArguments(["--all", "--json", "--json"])).toThrow(
+      "only be given once",
+    );
+    expect(() => parseBillingAuditArguments(["--all", "--json=1"])).toThrow(
+      "does not take a value",
+    );
   });
 });
 
@@ -304,6 +317,26 @@ describe("billing drift audit sweep", () => {
       expect.objectContaining({ limit: 2, provider: "stripe", livemode: false }),
     );
     expect(billingAuditSweepExitCode(sweep)).toBe(0);
+  });
+
+  it("records when the sweep started, finished, and how long it ran", async () => {
+    const rows = [row(OWNERS[0]!)];
+    const startedMs = Date.parse(CHECKED_AT);
+    let calls = 0;
+    const sweep = await runBillingAuditSweep({
+      store: sweepStore(rows).store,
+      provider: providerFor(rows),
+      livemode: false,
+      limit: 10,
+      maxAccounts: 10,
+      now: () => (calls++ === 0 ? startedMs : startedMs + 1500),
+    });
+
+    expect(sweep).toMatchObject({
+      checkedAt: CHECKED_AT,
+      finishedAt: new Date(startedMs + 1500).toISOString(),
+      durationMs: 1500,
+    });
   });
 
   it("survives a transient Stripe 429 while sweeping", async () => {
@@ -477,6 +510,8 @@ describe("billing drift audit sweep report", () => {
   it("prints counts, failures, and a nonzero exit", () => {
     const sweep: BillingAuditSweepReport = {
       checkedAt: CHECKED_AT,
+      finishedAt: "2026-11-30T12:00:02.500Z",
+      durationMs: 2500,
       checked: 2,
       clean: 1,
       drifted: 1,
@@ -504,9 +539,57 @@ describe("billing drift audit sweep report", () => {
     expect(billingAuditSweepExitCode(sweep)).toBe(1);
   });
 
+  it("prints one machine-readable object with counts, failures, cursor, and timing", () => {
+    const sweep: BillingAuditSweepReport = {
+      checkedAt: CHECKED_AT,
+      finishedAt: "2026-11-30T12:00:02.500Z",
+      durationMs: 2500,
+      checked: 3,
+      clean: 1,
+      drifted: 1,
+      failed: 1,
+      entries: [
+        {
+          ownerId: OWNER_ID,
+          report: report({
+            drift: true,
+            reason: "mode_mismatch",
+            differences: [{ field: "livemode", local: true, provider: false }],
+          }),
+          error: null,
+        },
+        { ownerId: SECOND_OWNER_ID, report: null, error: "Stripe read failed." },
+      ],
+      nextOwnerId: SECOND_OWNER_ID,
+    };
+
+    const parsed = JSON.parse(formatBillingAuditSweepJson(sweep, "test"));
+    expect(parsed).toEqual({
+      mode: "test",
+      checkedAt: CHECKED_AT,
+      finishedAt: "2026-11-30T12:00:02.500Z",
+      durationMs: 2500,
+      counts: { checked: 3, clean: 1, drifted: 1, failed: 1 },
+      failures: [
+        {
+          ownerId: OWNER_ID,
+          kind: "drift",
+          subscriptionId: SUBSCRIPTION_ID,
+          reason: "mode_mismatch",
+          checkedAt: CHECKED_AT,
+          differences: [{ field: "livemode", local: true, provider: false }],
+        },
+        { ownerId: SECOND_OWNER_ID, kind: "error", error: "Stripe read failed." },
+      ],
+      nextOwnerId: SECOND_OWNER_ID,
+    });
+  });
+
   it("prints the resume cursor for an incomplete sweep", () => {
     const sweep: BillingAuditSweepReport = {
       checkedAt: CHECKED_AT,
+      finishedAt: CHECKED_AT,
+      durationMs: 0,
       checked: 1,
       clean: 1,
       drifted: 0,
@@ -523,6 +606,8 @@ describe("billing drift audit sweep report", () => {
   it("prints a pass when nothing matched", () => {
     const sweep: BillingAuditSweepReport = {
       checkedAt: CHECKED_AT,
+      finishedAt: CHECKED_AT,
+      durationMs: 0,
       checked: 0,
       clean: 0,
       drifted: 0,

@@ -7,6 +7,7 @@ import {
   billingAuditSweepExitCode,
   formatBillingAudit,
   formatBillingAuditSweep,
+  formatBillingAuditSweepJson,
   parseBillingAuditArguments,
   runBillingAuditSweep,
   runBillingDriftAudit,
@@ -91,8 +92,8 @@ const store = createSupabaseBillingStore({
 });
 
 try {
-  console.log(`stripe mode: ${mode}`);
   if (request.mode === "owner") {
+    console.log(`stripe mode: ${mode}`);
     const report = await runBillingDriftAudit({ ownerId: request.ownerId, store, provider });
     console.log(formatBillingAudit(report, request.ownerId));
     process.exitCode = billingAuditExitCode(report);
@@ -105,7 +106,13 @@ try {
       maxAccounts: request.maxAccounts,
       after: request.after,
     });
-    console.log(formatBillingAuditSweep(report));
+    if (request.json) {
+      // stdout stays one JSON object; the mode travels inside it.
+      console.log(formatBillingAuditSweepJson(report, mode));
+    } else {
+      console.log(`stripe mode: ${mode}`);
+      console.log(formatBillingAuditSweep(report));
+    }
     process.exitCode = billingAuditSweepExitCode(report);
   }
 } catch (error) {

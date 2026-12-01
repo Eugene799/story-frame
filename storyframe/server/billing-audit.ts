@@ -10,7 +10,7 @@ import { DEFAULT_BILLING_PLANS } from "./billing-plans";
 
 export const BILLING_AUDIT_USAGE =
   "Usage: npm run audit:billing -- --owner <uuid>\n" +
-  "       npm run audit:billing -- --all [--limit <n>] [--max-accounts <n>] [--after <uuid>]";
+  "       npm run audit:billing -- --all [--limit <n>] [--max-accounts <n>] [--after <uuid>] [--json]";
 
 const OWNER_ID_PATTERN =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -24,7 +24,7 @@ type StripeKeyMode = "test" | "live";
 
 export type BillingAuditArguments =
   | { mode: "owner"; ownerId: string }
-  | { mode: "sweep"; after: string | null; limit: number; maxAccounts: number };
+  | { mode: "sweep"; after: string | null; limit: number; maxAccounts: number; json: boolean };
 
 /** Rejects publishable/invalid keys before the CLI makes a Stripe request. */
 export function stripeKeyMode(secretKey: string): StripeKeyMode | null {
@@ -54,6 +54,7 @@ function wholeNumber(flag: string, value: string | undefined, fallback: number, 
 export function parseBillingAuditArguments(argv: string[]): BillingAuditArguments {
   const values = new Map<string, string>();
   let all = false;
+  let json = false;
   for (let index = 0; index < argv.length; index += 1) {
     const argument = argv[index]!;
     if (!argument.startsWith("--")) throw new Error(`Unknown argument "${argument}".`);
@@ -64,6 +65,12 @@ export function parseBillingAuditArguments(argv: string[]): BillingAuditArgument
       if (inline !== undefined) throw new Error("--all does not take a value.");
       if (all) throw new Error("--all may only be given once.");
       all = true;
+      continue;
+    }
+    if (name === "--json") {
+      if (inline !== undefined) throw new Error("--json does not take a value.");
+      if (json) throw new Error("--json may only be given once.");
+      json = true;
       continue;
     }
     if (name !== "--owner" && name !== "--after" && name !== "--limit" && name !== "--max-accounts") {
@@ -88,6 +95,7 @@ export function parseBillingAuditArguments(argv: string[]): BillingAuditArgument
     if (values.has("--after")) throw new Error("--after requires --all.");
     if (values.has("--limit")) throw new Error("--limit requires --all.");
     if (values.has("--max-accounts")) throw new Error("--max-accounts requires --all.");
+    if (json) throw new Error("--json requires --all.");
     if (owner === undefined) throw new Error("--owner or --all is required.");
     return { mode: "owner", ownerId: accountId("--owner", owner) };
   }
@@ -103,6 +111,7 @@ export function parseBillingAuditArguments(argv: string[]): BillingAuditArgument
       DEFAULT_MAX_ACCOUNTS,
       MAX_ACCOUNTS,
     ),
+    json,
   };
 }
 
@@ -167,7 +176,11 @@ export interface BillingAuditSweepEntry {
 }
 
 export interface BillingAuditSweepReport {
+  /** When the sweep started. */
   checkedAt: string;
+  finishedAt: string;
+  /** Wall-clock duration of the run in milliseconds. */
+  durationMs: number;
   checked: number;
   clean: number;
   drifted: number;
@@ -218,6 +231,43 @@ export function formatBillingAuditSweep(report: BillingAuditSweepReport): string
   return lines.join("\n");
 }
 
+/** Stable machine-readable result for the sweep: one JSON object, no prose. */
+export function formatBillingAuditSweepJson(
+  report: BillingAuditSweepReport,
+  mode: "test" | "live",
+): string {
+  return JSON.stringify(
+    {
+      mode,
+      checkedAt: report.checkedAt,
+      finishedAt: report.finishedAt,
+      durationMs: report.durationMs,
+      counts: {
+        checked: report.checked,
+        clean: report.clean,
+        drifted: report.drifted,
+        failed: report.failed,
+      },
+      failures: report.entries.map((entry) => {
+        if (entry.report === null) {
+          return { ownerId: entry.ownerId, kind: "error", error: entry.error ?? "unknown error" };
+        }
+        return {
+          ownerId: entry.ownerId,
+          kind: "drift",
+          subscriptionId: entry.report.subscriptionId,
+          reason: entry.report.reason,
+          checkedAt: entry.report.checkedAt,
+          differences: entry.report.differences,
+        };
+      }),
+      nextOwnerId: report.nextOwnerId,
+    },
+    null,
+    2,
+  );
+}
+
 /** The audit only reads subscriptions, so webhook configuration is unused. */
 function auditService(input: {
   store: BillingStore;
@@ -250,7 +300,8 @@ export async function runBillingAuditSweep(input: {
 }): Promise<BillingAuditSweepReport> {
   const limit = boundedWholeNumber("limit", input.limit, MAX_PAGE_SIZE);
   const maxAccounts = boundedWholeNumber("maxAccounts", input.maxAccounts, MAX_ACCOUNTS);
-  const startedAt = new Date(input.now?.() ?? Date.now()).toISOString();
+  const startedMs = input.now?.() ?? Date.now();
+  const startedAt = new Date(startedMs).toISOString();
   const service = auditService({ store: input.store, provider: input.provider, now: input.now });
   const entries: BillingAuditSweepEntry[] = [];
   let checked = 0;
@@ -312,7 +363,18 @@ export async function runBillingAuditSweep(input: {
     }
   }
 
-  return { checkedAt: startedAt, checked, clean, drifted, failed, entries, nextOwnerId };
+  const finishedMs = input.now?.() ?? Date.now();
+  return {
+    checkedAt: startedAt,
+    finishedAt: new Date(finishedMs).toISOString(),
+    durationMs: finishedMs - startedMs,
+    checked,
+    clean,
+    drifted,
+    failed,
+    entries,
+    nextOwnerId,
+  };
 }
 
 /** Runs the existing read-only comparison for one owner. */

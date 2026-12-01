@@ -1362,7 +1362,10 @@ default 50), checking at most `--max-accounts` accounts (1-1000, default 100)
 per run. One account's read error is reported without aborting the rest; when
 the account limit stops the sweep it prints an `--after <uuid>` cursor to resume
 from. The sweep exits `1` when it finds drift, an account check fails, or the
-limit leaves rows unchecked. It never writes or repairs state.
+limit leaves rows unchecked. `--json` prints one object instead of the text
+report: the Stripe key mode, `counts`, `failures` (drift differences or
+per-account errors), `nextOwnerId`, and `checkedAt`/`finishedAt`/`durationMs`.
+It never writes or repairs state.
 
 The Stripe adapter creates a subscription-mode Checkout Session server-side with
 the exact amount, plan/owner metadata, and the checkout id as Stripe's idempotency
