@@ -35,10 +35,13 @@ export function createMemoryDiscoveryQuotaLedger(
       async reserve(input) {
         reservations.push({ ...input });
         const used = usage.get(key(input.day, input.bucket)) ?? 0;
-        if (used + input.units > input.limit) return { ok: false, used };
+        if (used + input.units > input.limit) return { ok: false };
         const next = used + input.units;
         usage.set(key(input.day, input.bucket), next);
         return { ok: true, used: next };
+      },
+      async used(input) {
+        return usage.get(key(input.day, input.bucket)) ?? 0;
       },
     },
   };

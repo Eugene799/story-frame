@@ -107,7 +107,7 @@ Other commands:
 
 ```bash
 npm run check             # TypeScript type-check (app, server, scripts, tests)
-npm test                  # Vitest (98 files / 914 tests; mocked providers + fake Supabase)
+npm test                  # Vitest (100 files / 933 tests; mocked providers + fake Supabase)
 npm run verify:local-gates # local fake-backed checks for Phase 17/22/D6 gates
 npm run verify:load -- --help # Phase 22 read-only load harness; --approve sends requests
 npm run verify:youtube-gate # YouTube OAuth preflight; add --technical before Google facts exist
@@ -1564,8 +1564,11 @@ for comments and exact-fingerprint approval.
   labeled demo; no live trend source, metric, or claim is fabricated. A read-only
   YouTube evidence adapter with an injected Data API client and a durable
   Pacific-Time quota ledger exists in `server/discovery-youtube.ts` and is tested
-  against fakes, but it is not wired to the routes: no `AIza` key exists, so the
-  demo labels stay.
+  against fakes. `server/studio-providers.ts` is the wiring seam: it defaults to
+  the fake bundle and swaps in live evidence only when
+  `YOUTUBE_DISCOVERY_MODE=live`, an `AIza` Data API key, and the Supabase ledger
+  configuration all exist. A `live` request that falls back logs one reason-only
+  startup warning. No `AIza` key exists, so every card stays demo-labeled.
 
 Migrations 24–34 and 41 (the YouTube quota ledger) remain **local/unapplied**;
 migrations 35–40 are applied. Phase 17

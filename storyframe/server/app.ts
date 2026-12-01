@@ -89,7 +89,7 @@ import {
   type YouTubeOAuthService,
   type YouTubeOAuthSettings,
 } from "./youtube-oauth";
-import { createFakeStudioProviders } from "./fake-studio";
+import { discoveryStartupWarning, selectStudioProviders } from "./studio-providers";
 import { sendInvitationEmail } from "./resend";
 import {
   createHttpWebhookTransport,
@@ -143,6 +143,7 @@ import { manifestMediaIds, mergeAdConceptScenes } from "./ad-concept-project";
 import { AD_CONCEPT_LIMITS, type ProductAdVariantExport } from "../shared/ad-concept-contract";
 import { VIDEO_CREDITS_PER_SECOND, type VideoUsageSummary } from "../shared/video-contract";
 import { ApiError } from "./api-error";
+import { DiscoveryQuotaError } from "./discovery-quota";
 import type { MediaKind, MediaRecord } from "../shared/media-contract";
 import type { ProjectDocumentV2, ProjectRecord } from "../shared/project-contract";
 import type { ProductRecord } from "../shared/product-contract";
@@ -393,7 +394,7 @@ export interface ServerOptions {
   /** Keep the fake provider out of R2's fetch path in route tests. */
   sttFetchImpl?: typeof fetch;
   now?: () => number;
-  logger?: { error(message: string): void };
+  logger?: { error(message: string): void; warn?(message: string): void };
   /** Test seam for the backup envelope; defaults to the shared limit. */
   backupBundleMaxBytes?: number;
   /** DNS resolver for stock import checks; tests inject a deterministic one. */
@@ -534,6 +535,12 @@ function toErrorResponse(error: unknown): { status: number; body: AiErrorRespons
   }
   if (error instanceof ApiError) {
     return { status: error.status, body: failure(error.code, error.message) };
+  }
+  if (error instanceof DiscoveryQuotaError) {
+    return {
+      status: error.code === "DISCOVERY_QUOTA_EXCEEDED" ? 429 : 503,
+      body: failure(error.code, error.message),
+    };
   }
   return { status: 500, body: failure("INTERNAL_ERROR", "Unexpected server error.") };
 }
@@ -1582,13 +1589,27 @@ export function createStoryframeServer(options: ServerOptions = {}): Server {
     },
   };
 
+  // Discovery evidence is the only swap this seam can make: it stays on the
+  // fake bundle unless YOUTUBE_DISCOVERY_MODE=live and every prerequisite is
+  // present. Ideas, translation, publishing, and analytics stay demo.
+  const studioEnv = options.env ?? process.env;
+  const studioProviders = selectStudioProviders({
+    env: studioEnv,
+    supabaseUrl: config.supabaseUrl,
+    supabaseServiceRoleKey: config.supabaseServiceRoleKey,
+    timeoutMs: config.authTimeoutMs,
+    fetchImpl,
+  });
+  const discoveryWarning = discoveryStartupWarning(studioEnv, studioProviders.discovery);
+  if (discoveryWarning) log.warn?.(discoveryWarning);
+
   const studio: StudioService | null =
     studioStore && projectStore && projectAccess
       ? createStudioService({
           store: studioStore,
           projects: projectAccess,
           ownerProjects: projectStore,
-          providers: createFakeStudioProviders(),
+          providers: studioProviders.providers,
           longFormProduction: longFormProductionWithAllowance,
           assertLongFormAllowed: async (ownerId) => {
             await billing?.assertLongFormAllowed(ownerId);

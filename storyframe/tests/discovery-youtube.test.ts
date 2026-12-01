@@ -6,6 +6,7 @@ import {
 } from "../server/discovery-youtube";
 import {
   createYouTubeDataClient,
+  isYouTubeDataApiKey,
   YouTubeDataError,
   type YouTubeDataClient,
   type YouTubeSearchInput,
@@ -14,7 +15,7 @@ import {
 } from "../server/youtube-data";
 import { createMemoryDiscoveryQuotaLedger } from "./fake-discovery-quota";
 
-const KEY = "AIzaFakeKeyForTestsOnly";
+const KEY = "AIzaFakeKeyForTestsOnly1234567890abcdef";
 const NOW = Date.parse("2026-12-01T12:00:00.000Z");
 const DAY = "2026-12-01";
 
@@ -212,6 +213,67 @@ describe("YouTube discovery evidence", () => {
     expect(calls.search).toHaveLength(0);
     expect(memory.reservations).toEqual([]);
   });
+
+  it("reports usage and a refusal before the next batch would fail", async () => {
+    const memory = createMemoryDiscoveryQuotaLedger({
+      [`${DAY}:search`]: 99,
+      [`${DAY}:units`]: 9_900,
+    });
+    const provider = createYouTubeDiscoveryEvidence({
+      client: fakeClient().client,
+      ledger: memory.ledger,
+    });
+
+    const quota = await provider.quota(NOW);
+    expect(quota).toMatchObject({
+      status: "ok",
+      day: DAY,
+      canRefresh: false,
+      reason: "insufficient-units",
+      batchCost: { search: 1, units: 101 },
+    });
+    expect(quota.buckets).toEqual([
+      { bucket: "search", used: 99, limit: 100, remaining: 1, exhausted: false },
+      { bucket: "units", used: 9_900, limit: 10_000, remaining: 100, exhausted: false },
+    ]);
+  });
+
+  it("marks an exhausted search bucket and allows a fully available day", async () => {
+    const exhausted = createMemoryDiscoveryQuotaLedger({ [`${DAY}:search`]: 100 });
+    const blocked = createYouTubeDiscoveryEvidence({
+      client: fakeClient().client,
+      ledger: exhausted.ledger,
+    });
+    expect(await blocked.quota(NOW)).toMatchObject({
+      canRefresh: false,
+      reason: "search-exhausted",
+    });
+
+    const exact = createMemoryDiscoveryQuotaLedger({
+      [`${DAY}:search`]: 99,
+      [`${DAY}:units`]: 9_899,
+    });
+    const enough = createYouTubeDiscoveryEvidence({
+      client: fakeClient().client,
+      ledger: exact.ledger,
+    });
+    expect(await enough.quota(NOW)).toMatchObject({
+      status: "ok",
+      canRefresh: true,
+      reason: null,
+    });
+
+    const fresh = createMemoryDiscoveryQuotaLedger();
+    const ready = createYouTubeDiscoveryEvidence({
+      client: fakeClient().client,
+      ledger: fresh.ledger,
+    });
+    expect(await ready.quota(NOW)).toMatchObject({
+      status: "ok",
+      canRefresh: true,
+      reason: null,
+    });
+  });
 });
 
 function json(payload: unknown, status = 200): Response {
@@ -222,7 +284,12 @@ function json(payload: unknown, status = 200): Response {
 }
 
 describe("YouTube Data API client", () => {
-  it("refuses an OAuth client secret as a key", () => {
+  it("rejects placeholders and an OAuth client secret as a key", () => {
+    expect(isYouTubeDataApiKey(` ${KEY} `)).toBe(true);
+    expect(isYouTubeDataApiKey("AIza")).toBe(false);
+    expect(isYouTubeDataApiKey("AIzaFakeKey")).toBe(false);
+    expect(isYouTubeDataApiKey("GOCSPX-fake-secret")).toBe(false);
+    expect(isYouTubeDataApiKey(`${KEY}x`)).toBe(false);
     expect(() => createYouTubeDataClient({ apiKey: "GOCSPX-fake-secret" })).toThrow(
       YouTubeDataError,
     );

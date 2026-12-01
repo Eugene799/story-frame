@@ -7,8 +7,10 @@
  * single SQL statement so two server instances cannot both take the last unit.
  */
 
-export const PACIFIC_TIME_ZONE = "America/Los_Angeles";
+const PACIFIC_TIME_ZONE = "America/Los_Angeles";
 const YOUTUBE_QUOTA_RPC = "reserve_youtube_quota";
+const YOUTUBE_QUOTA_TABLE = "youtube_quota_ledger";
+const DAY_PATTERN = /^\d{4}-\d{2}-\d{2}$/;
 
 export type DiscoveryQuotaBucket = "search" | "units";
 
@@ -34,12 +36,13 @@ export interface DiscoveryQuotaReservation {
 
 export type DiscoveryQuotaReservationResult =
   | { ok: true; used: number }
-  /** `used` is null when the request could not fit at all. */
-  | { ok: false; used: number | null };
+  | { ok: false };
 
 export interface DiscoveryQuotaLedger {
   /** Atomically adds `units` if the day's bucket stays within `limit`. */
   reserve(input: DiscoveryQuotaReservation): Promise<DiscoveryQuotaReservationResult>;
+  /** Current usage for one Pacific-Time day and bucket; no row means zero. */
+  used(input: { day: string; bucket: DiscoveryQuotaBucket }): Promise<number>;
 }
 
 export type DiscoveryQuotaErrorCode =
@@ -87,6 +90,7 @@ export function createSupabaseDiscoveryQuotaLedger(
 ): DiscoveryQuotaLedger {
   const base = options.url.replace(/\/+$/, "");
   const rpcEndpoint = `${base}/rest/v1/rpc/${YOUTUBE_QUOTA_RPC}`;
+  const tableEndpoint = `${base}/rest/v1/${YOUTUBE_QUOTA_TABLE}`;
   const authHeaders = {
     apikey: options.serviceRoleKey,
     Authorization: `Bearer ${options.serviceRoleKey}`,
@@ -118,6 +122,12 @@ export function createSupabaseDiscoveryQuotaLedger(
 
   return {
     async reserve(input) {
+      if (!DAY_PATTERN.test(input.day)) {
+        throw new DiscoveryQuotaError(
+          "DISCOVERY_LEDGER_UNAVAILABLE",
+          "The discovery quota day must be YYYY-MM-DD.",
+        );
+      }
       if (!Number.isInteger(input.units) || input.units < 1) {
         throw new DiscoveryQuotaError(
           "DISCOVERY_LEDGER_UNAVAILABLE",
@@ -132,7 +142,7 @@ export function createSupabaseDiscoveryQuotaLedger(
       }
       // Asking for more than the whole day's bucket can never succeed; skip the
       // round trip and report it as a refusal rather than a provider error.
-      if (input.units > input.limit) return { ok: false, used: null };
+      if (input.units > input.limit) return { ok: false };
 
       const payload = await request(rpcEndpoint, {
         method: "POST",
@@ -145,7 +155,7 @@ export function createSupabaseDiscoveryQuotaLedger(
         }),
       });
       // The SQL function returns the new total, or null when it refused.
-      if (payload === null) return { ok: false, used: null };
+      if (payload === null) return { ok: false };
       if (typeof payload !== "number" || !Number.isSafeInteger(payload) || payload < 0) {
         throw new DiscoveryQuotaError(
           "DISCOVERY_LEDGER_UNAVAILABLE",
@@ -153,6 +163,41 @@ export function createSupabaseDiscoveryQuotaLedger(
         );
       }
       return { ok: true, used: payload };
+    },
+
+    async used(input) {
+      if (!DAY_PATTERN.test(input.day)) {
+        throw new DiscoveryQuotaError(
+          "DISCOVERY_LEDGER_UNAVAILABLE",
+          "The discovery quota day must be YYYY-MM-DD.",
+        );
+      }
+      const query = new URLSearchParams({
+        select: "used",
+        day: `eq.${input.day}`,
+        bucket: `eq.${input.bucket}`,
+        limit: "1",
+      });
+      const payload = await request(`${tableEndpoint}?${query}`, { method: "GET" });
+      if (!Array.isArray(payload)) {
+        throw new DiscoveryQuotaError(
+          "DISCOVERY_LEDGER_UNAVAILABLE",
+          "The discovery quota ledger returned unreadable usage.",
+        );
+      }
+      const row = payload[0];
+      if (row === undefined) return 0;
+      const used =
+        typeof row === "object" && row !== null
+          ? (row as Record<string, unknown>).used
+          : undefined;
+      if (typeof used !== "number" || !Number.isSafeInteger(used) || used < 0) {
+        throw new DiscoveryQuotaError(
+          "DISCOVERY_LEDGER_UNAVAILABLE",
+          "The discovery quota ledger returned malformed usage.",
+        );
+      }
+      return used;
     },
   };
 }

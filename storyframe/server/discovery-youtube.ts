@@ -12,6 +12,8 @@
 import type {
   DiscoveryEvidence,
   DiscoveryPreferences,
+  DiscoveryQuotaBucketView,
+  DiscoveryQuotaView,
 } from "../shared/studio-contract";
 import {
   DEFAULT_DISCOVERY_QUOTA_LIMITS,
@@ -31,8 +33,16 @@ const DISCOVERY_VIDEOS_UNITS = 1;
 /** One idea batch holds six cards, so one search page is enough. */
 const DISCOVERY_MAX_EVIDENCE = 6;
 
+/** What one evidence batch reserves: one search and one videos.list call. */
+const DISCOVERY_BATCH_COST = {
+  search: 1,
+  units: DISCOVERY_SEARCH_UNITS + DISCOVERY_VIDEOS_UNITS,
+} as const;
+
 export interface DiscoveryEvidenceProvider {
   evidence(preferences: DiscoveryPreferences, now: number): Promise<DiscoveryEvidence[]>;
+  /** Read-only usage for the current Pacific day; never creates a ledger row. */
+  quota(now: number): Promise<DiscoveryQuotaView>;
 }
 
 export interface YouTubeDiscoveryEvidenceOptions {
@@ -91,6 +101,15 @@ async function reserve(
   );
 }
 
+function bucketView(
+  bucket: DiscoveryQuotaBucket,
+  used: number,
+  limit: number,
+): DiscoveryQuotaBucketView {
+  const remaining = Math.max(0, limit - used);
+  return { bucket, used, limit, remaining, exhausted: remaining === 0 };
+}
+
 export function createYouTubeDiscoveryEvidence(
   options: YouTubeDiscoveryEvidenceOptions,
 ): DiscoveryEvidenceProvider {
@@ -133,6 +152,32 @@ export function createYouTubeDiscoveryEvidence(
           return video ? [toEvidence(video, preferences, now)] : [];
         })
         .slice(0, DISCOVERY_MAX_EVIDENCE);
+    },
+
+    async quota(now) {
+      const day = pacificDay(now);
+      const limits = DEFAULT_DISCOVERY_QUOTA_LIMITS;
+      const [searchUsed, unitsUsed] = await Promise.all([
+        options.ledger.used({ day, bucket: "search" }),
+        options.ledger.used({ day, bucket: "units" }),
+      ]);
+      const search = bucketView("search", searchUsed, limits.search);
+      const units = bucketView("units", unitsUsed, limits.units);
+      const canRefresh =
+        search.remaining >= DISCOVERY_BATCH_COST.search &&
+        units.remaining >= DISCOVERY_BATCH_COST.units;
+      return {
+        status: "ok",
+        day,
+        buckets: [search, units],
+        batchCost: { ...DISCOVERY_BATCH_COST },
+        canRefresh,
+        reason: canRefresh
+          ? null
+          : search.remaining < DISCOVERY_BATCH_COST.search
+            ? "search-exhausted"
+            : "insufficient-units",
+      };
     },
   };
 }

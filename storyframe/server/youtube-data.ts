@@ -8,8 +8,8 @@
  */
 
 const YOUTUBE_DATA_API_ORIGIN = "https://www.googleapis.com/youtube/v3";
-/** Data API keys start with AIza; OAuth client secrets start with GOCSPX-. */
-const YOUTUBE_DATA_KEY_PREFIX = "AIza";
+/** Data API keys are 39 characters; OAuth client secrets start with GOCSPX-. */
+const YOUTUBE_DATA_KEY_PATTERN = /^AIza[0-9A-Za-z_-]{35}$/;
 
 export interface YouTubeVideo {
   id: string;
@@ -55,8 +55,8 @@ export class YouTubeDataError extends Error {
   }
 }
 
-function isYouTubeDataApiKey(value: string): boolean {
-  return value.trim().startsWith(YOUTUBE_DATA_KEY_PREFIX);
+export function isYouTubeDataApiKey(value: string): boolean {
+  return YOUTUBE_DATA_KEY_PATTERN.test(value.trim());
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -127,7 +127,7 @@ export function createYouTubeDataClient(
   if (!isYouTubeDataApiKey(apiKey)) {
     throw new YouTubeDataError(
       "INVALID_KEY",
-      "YOUTUBE_DATA_API_KEY must be a YouTube Data API key (it starts with AIza), not an OAuth client secret.",
+      "YOUTUBE_DATA_API_KEY must be a 39-character YouTube Data API key (it starts with AIza), not an OAuth client secret.",
     );
   }
   const fetchImpl = options.fetchImpl ?? fetch;

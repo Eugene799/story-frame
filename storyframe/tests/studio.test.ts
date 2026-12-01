@@ -187,6 +187,7 @@ describe("studio fake expansion", () => {
     expect(discovered.status).toBe(200);
     const state = (await discovered.json()) as DiscoveryStateResponse;
     expect(state.demo).toBe(true);
+    expect(state.quota).toMatchObject({ status: "demo", canRefresh: true, reason: "demo" });
     expect(state.needsPreferences).toBe(false);
     expect(state.ideas).toHaveLength(6);
     expect(state.evidence.length).toBeGreaterThan(0);

@@ -40,7 +40,7 @@ evidence of a live provider, hosted migration, or production capacity check.
 | 20 | Fake-backed | Account connection, exact draft preview, confirmation, stale refusal, demo analytics with definitions/windows. **Publishing** tab lists drafts, loads demo analytics, and has real YouTube connect/status/disconnect controls. OAuth callback, signed state, PKCE, encrypted token storage, refresh, and revoke are implemented and tested against local doubles; `npm run verify:youtube-gate` checks the gate. | Live OAuth client/channel verification, real publishing/analytics adapters, and the Cloud quota/audit gate. Manual/export is the default unless every gate input is green and Data Access is approved. |
 | 21 | Fake-backed | Hashed API keys, scoped public project/job routes, quotas, sanitized templates, and durable signed webhook delivery with HTTPS/SSRF destination checks pinned to the validated address, idempotency, exponential retries, keyset-paginated lease-backed sweeps, and persisted failure records. **Developer** Studio tab added. | Live endpoint acceptance, key rotation policy, and external-client acceptance tests. The public job result itself remains explicitly fake. |
 | 22 | **Open gate** | Local concurrent-read smoke, backup restore into a fresh fake instance, and a read-only `npm run verify:load` harness with p50/p95/p99, status counts, and thresholds. | Measured hosted load, multi-instance behavior, isolated disaster-recovery restore, and documented RPO/RTO. |
-| D1–D5 | Fake-backed | Preferences, demo evidence cards, save/dismiss/replace/feedback, refresh, conversion with provenance. A read-only YouTube adapter with an injected Data API client and a Pacific-Time quota ledger is implemented and fake-backed tested, but it is not wired and every card stays demo-labeled. | Wire the adapter with a real `AIza` Data API key and apply migration 41; then verify real evidence, metrics, and the D1–D5 quota budget. SerpApi Google Trends is deferred unless search-interest is in launch scope. Production discovery policy remains. |
+| D1–D5 | Fake-backed | Preferences, demo evidence cards, save/dismiss/replace/feedback, refresh, conversion with provenance. A read-only YouTube adapter with an injected Data API client and a Pacific-Time quota ledger is implemented and fake-backed tested, with a disabled-by-default `selectStudioProviders` seam; every card stays demo-labeled. | Set `YOUTUBE_DISCOVERY_MODE=live` with a real `AIza` Data API key and apply migration 41; then verify real evidence, metrics, and the D1–D5 quota budget. SerpApi Google Trends is deferred unless search-interest is in launch scope. Production discovery policy remains. |
 | D6 | **Open gate** | Local discovery audit checks every idea/evidence item is demo-labeled and conversion provenance is retained. | Production provider audit, metric definitions, source licensing, and claim review. |
 
 ## Minimum-launch scope and checklist
@@ -94,8 +94,9 @@ read them yet.
   wrong label, so no Data API key exists and the adapter stays unwired;
   YouTube Data API v3 enabled, key restricted to that API. A read-only adapter with an
   injected client and a Pacific-Time quota ledger exists (`server/youtube-data.ts`,
-  `server/discovery-youtube.ts`, `server/discovery-quota.ts`, migration 41) but is not
-  connected to the routes, so discovery stays demo-labeled. Default quota is 100
+  `server/discovery-youtube.ts`, `server/discovery-quota.ts`, migration 41) and selected
+  by `server/studio-providers.ts` only when `YOUTUBE_DISCOVERY_MODE=live` plus the key
+  and ledger exist; the default is demo, so discovery stays demo-labeled. Default quota is 100
   `search.list` calls/day plus 10,000 units/day for other endpoints; use `videos.list` /
   `playlistItems.list` for known IDs and reserve search. This supplies live evidence and
   current public video statistics. No OAuth required for public data. Quota budget:

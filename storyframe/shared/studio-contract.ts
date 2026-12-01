@@ -60,15 +60,40 @@ export interface DiscoveryIdea {
   demo: boolean;
 }
 
+export interface DiscoveryQuotaBucketView {
+  bucket: "search" | "units";
+  used: number;
+  limit: number;
+  remaining: number;
+  exhausted: boolean;
+}
+
+export type DiscoveryQuotaReason =
+  | "demo"
+  | "search-exhausted"
+  | "insufficient-units"
+  | "ledger-unavailable";
+
+export interface DiscoveryQuotaView {
+  status: "demo" | "ok" | "unavailable";
+  day: string | null;
+  buckets: DiscoveryQuotaBucketView[];
+  /** Cost of one new evidence batch: one search and one videos.list call. */
+  batchCost: { search: number; units: number };
+  canRefresh: boolean;
+  reason: DiscoveryQuotaReason | null;
+}
+
 export interface DiscoveryStateResponse {
   ok: true;
-  demo: true;
+  demo: boolean;
   preferences: DiscoveryPreferences | null;
   format: DiscoveryFormat;
   ideas: DiscoveryIdea[];
   evidence: DiscoveryEvidence[];
   needsPreferences: boolean;
   staleBatch: boolean;
+  quota: DiscoveryQuotaView;
 }
 
 export interface IdeaFeedbackInput {

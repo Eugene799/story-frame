@@ -12,24 +12,34 @@ demo labels to make the surface look finished.
 > client ID. A YouTube account is connected to Freebuff integrations, but that
 > connection gives the server no credential and no token.
 
-## 0. Implemented locally, not wired
+## 0. Implemented locally, disabled by default
 
-The read-only slice exists and is fake-backed tested; none of it is connected to
-`/api/studio/discover`, so every route still uses the fake provider and every card
-stays demo-labeled.
+The read-only slice exists and is fake-backed tested. `server/studio-providers.ts`
+is the selection seam: it keeps the fake provider unless
+`YOUTUBE_DISCOVERY_MODE=live`, an `AIza` Data API key, and the Supabase ledger
+configuration all exist. The default is demo, so every route still uses the fake
+provider and every card stays demo-labeled.
 
+- `server/studio-providers.ts` — the disabled-by-default seam. A `live` request
+  without a usable key or ledger stays on the fake bundle, records a reason, and
+  logs one reason-only startup warning; a missing migration 41 fails closed at the
+  first reservation.
 - `server/youtube-data.ts` — injected `search.list`/`videos.list` client. It refuses
-  any value that does not start with `AIza`, so the OAuth secret currently stored
+  any value that is not a 39-character `AIza` Data API key, so the OAuth secret currently stored
   under `YOUTUBE_DATA_API_KEY` cannot be sent to Google.
 - `server/discovery-youtube.ts` — maps public videos to evidence with observed
   metrics, `demo: false`, and a 30-day expiry. It reserves quota before every call
   and never downloads media, transcripts, or comments.
 - `server/discovery-quota.ts` plus migration 41 — Pacific-Time daily `search` and
   `units` buckets, reserved atomically by one SQL statement so two instances cannot
-  both take the last unit.
+  both take the last unit. Discovery responses include read-only usage for both
+  buckets, the next batch cost, and a `canRefresh` reason; the Discover panel shows
+  the remaining budget and disables refresh before an exhausted bucket would refuse
+  the request.
 
-Wiring requires all of: an `AIza` Data API key, migration 41 applied to the target
-schema, and a recorded product decision. Until then the adapter is inert.
+Wiring requires all of: `YOUTUBE_DISCOVERY_MODE=live`, an `AIza` Data API key,
+migration 41 applied to the target schema, and a recorded product decision. Until
+then the adapter is inert and the seam reports a demo reason.
 
 ## 1. Current local evidence
 

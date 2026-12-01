@@ -37,7 +37,6 @@ describe("in-memory quota ledger", () => {
     });
     expect(await memory.ledger.reserve({ day: "2026-12-01", bucket: "search", units: 1, limit: 100 })).toEqual({
       ok: false,
-      used: 100,
     });
     expect(memory.used("2026-12-01", "search")).toBe(100);
     // The units bucket and the next day both start fresh.
@@ -102,14 +101,14 @@ describe("Supabase quota ledger", () => {
     const { ledger } = ledgerWith(() => new Response("null", { status: 200 }));
     expect(
       await ledger.reserve({ day: "2026-12-01", bucket: "search", units: 1, limit: 100 }),
-    ).toEqual({ ok: false, used: null });
+    ).toEqual({ ok: false });
   });
 
   it("refuses an impossible reservation without a round trip", async () => {
     const { calls, ledger } = ledgerWith(() => new Response("1", { status: 200 }));
     expect(
       await ledger.reserve({ day: "2026-12-01", bucket: "units", units: 20_000, limit: 10_000 }),
-    ).toEqual({ ok: false, used: null });
+    ).toEqual({ ok: false });
     expect(calls).toHaveLength(0);
   });
 
@@ -121,6 +120,9 @@ describe("Supabase quota ledger", () => {
     await expect(
       ledger.reserve({ day: "2026-12-01", bucket: "search", units: 1, limit: 100 }),
     ).rejects.toBeInstanceOf(DiscoveryQuotaError);
+    await expect(
+      ledger.reserve({ day: "12/01/2026", bucket: "search", units: 1, limit: 100 }),
+    ).rejects.toMatchObject({ code: "DISCOVERY_LEDGER_UNAVAILABLE" });
   });
 
   it("reports an unavailable ledger without leaking its response", async () => {
@@ -133,4 +135,29 @@ describe("Supabase quota ledger", () => {
     });
   });
 
+  it("reads one bucket's usage without creating a row", async () => {
+    const withUsage = ledgerWith(() => new Response('[{"used":7}]', { status: 200 }));
+    expect(await withUsage.ledger.used({ day: "2026-12-01", bucket: "search" })).toBe(7);
+    expect(withUsage.calls).toHaveLength(1);
+    expect(withUsage.calls[0]?.init.method).toBe("GET");
+    expect(withUsage.calls[0]?.url).toContain("/rest/v1/youtube_quota_ledger?");
+    expect(withUsage.calls[0]?.url).toContain("day=eq.2026-12-01");
+    expect(withUsage.calls[0]?.url).toContain("bucket=eq.search");
+
+    const empty = ledgerWith(() => new Response("[]", { status: 200 }));
+    expect(await empty.ledger.used({ day: "2026-12-01", bucket: "units" })).toBe(0);
+  });
+
+  it("rejects malformed usage and a non-Pacific day", async () => {
+    const malformed = ledgerWith(() => new Response('[{"used":"many"}]', { status: 200 }));
+    await expect(
+      malformed.ledger.used({ day: "2026-12-01", bucket: "search" }),
+    ).rejects.toMatchObject({ code: "DISCOVERY_LEDGER_UNAVAILABLE" });
+
+    const { calls, ledger } = ledgerWith(() => new Response("[]", { status: 200 }));
+    await expect(
+      ledger.used({ day: "12/01/2026", bucket: "search" }),
+    ).rejects.toMatchObject({ code: "DISCOVERY_LEDGER_UNAVAILABLE" });
+    expect(calls).toHaveLength(0);
+  });
 });

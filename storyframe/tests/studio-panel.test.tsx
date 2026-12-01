@@ -165,6 +165,14 @@ const DISCOVERY: DiscoveryStateResponse = {
   format: "short",
   needsPreferences: false,
   staleBatch: false,
+  quota: {
+    status: "demo",
+    day: null,
+    buckets: [],
+    batchCost: { search: 1, units: 101 },
+    canRefresh: true,
+    reason: "demo",
+  },
   evidence: [],
   preferences: {
     niche: "home coffee",
@@ -245,6 +253,7 @@ describe("StudioPanel fake expansion", () => {
     expect(await screen.findByText("The three-minute coffee ritual")).toBeTruthy();
     expect(screen.getByText("Demo idea")).toBeTruthy();
     expect(screen.getByText("Fake integrations · demo content")).toBeTruthy();
+    expect(screen.getByText("Demo discovery: live YouTube quota is not used.")).toBeTruthy();
     expect(apiMocks.listProjects).toHaveBeenCalledWith("token");
     expect(apiMocks.getDiscovery).toHaveBeenCalledWith("token", "short");
   });

@@ -3,6 +3,7 @@ import type {
   DiscoveryEvidence,
   DiscoveryFormat,
   DiscoveryPreferences,
+  DiscoveryQuotaView,
   AnalyticsObservation,
 } from "../shared/studio-contract";
 
@@ -17,6 +18,8 @@ export interface IdeaDraft {
   outline: string[];
   evidenceIds: string[];
   evidenceClass: "demo" | "none";
+  /** True for this deterministic fake provider; a live model provider sets false. */
+  demo: boolean;
   limitations: string[];
 }
 
@@ -24,6 +27,7 @@ export interface StudioProviders {
   readonly name: "fake";
   readonly translator: "fake";
   evidence(preferences: DiscoveryPreferences, now: number): Promise<DiscoveryEvidence[]>;
+  discoveryQuota(now: number): Promise<DiscoveryQuotaView>;
   ideas(input: {
     preferences: DiscoveryPreferences;
     evidence: DiscoveryEvidence[];
@@ -108,6 +112,17 @@ export function createFakeStudioProviders(): StudioProviders {
       }));
     },
 
+    async discoveryQuota() {
+      return {
+        status: "demo",
+        day: null,
+        buckets: [],
+        batchCost: { search: 1, units: 101 },
+        canRefresh: true,
+        reason: "demo",
+      };
+    },
+
     async ideas({ preferences, evidence, format, count, avoid }) {
       const duration =
         format === "short"
@@ -146,6 +161,7 @@ export function createFakeStudioProviders(): StudioProviders {
                   ],
             evidenceIds: evidence.slice(0, 2).map((item) => item.id),
             evidenceClass: "demo" as const,
+            demo: true,
             limitations: [
               "Demo content: no live trend provider was queried.",
               "Popularity is not a factual claim about the video script.",
@@ -179,6 +195,7 @@ export function createFakeStudioProviders(): StudioProviders {
                 ],
           evidenceIds,
           evidenceClass: "demo" as const,
+          demo: true,
           limitations: [
             "Demo content: no live trends, metrics, or provider quota were used.",
             "A source about topic popularity is not evidence that script claims are true.",

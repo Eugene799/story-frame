@@ -9,6 +9,7 @@ import type {
   DiscoveryFormat,
   DiscoveryIdea,
   DiscoveryPreferences,
+  DiscoveryQuotaView,
   DiscoveryStateResponse,
   FormatPlan,
   LanguageVariant,
@@ -88,6 +89,19 @@ function toError(cause: unknown): AiRequestError {
     cause instanceof Error ? cause.message : "The studio request could not be completed.",
     0,
   );
+}
+
+function quotaText(quota: DiscoveryQuotaView): string {
+  if (quota.status === "demo") return "Demo discovery: live YouTube quota is not used.";
+  if (quota.status === "unavailable") {
+    return "YouTube quota status is unavailable; refresh is disabled until it can be read.";
+  }
+  const usage = quota.buckets
+    .map((bucket) => `${bucket.bucket === "search" ? "searches" : "units"} ${bucket.used}/${bucket.limit}`)
+    .join(", ");
+  const base = `YouTube quota today (Pacific): ${usage}.`;
+  if (quota.canRefresh) return base;
+  return `${base} The next batch needs ${quota.batchCost.search} search and ${quota.batchCost.units} units, so refresh will be refused until the Pacific-Time reset.`;
 }
 
 function seconds(idea: DiscoveryIdea): string {
@@ -705,7 +719,12 @@ export function StudioPanel({ getAccessToken, onBusyChange, onProjectCreated }: 
               {editingPreferences ? "Hide preferences" : "Edit preferences"}
             </button>
             {discovery?.preferences && !editingPreferences && (
-              <button type="button" className="button-secondary button-small" onClick={() => void refreshCards()} disabled={busy}>
+              <button
+                type="button"
+                className="button-secondary button-small"
+                onClick={() => void refreshCards()}
+                disabled={busy || discovery?.quota?.canRefresh === false}
+              >
                 Generate new ideas
               </button>
             )}
@@ -713,6 +732,19 @@ export function StudioPanel({ getAccessToken, onBusyChange, onProjectCreated }: 
               Saved ideas
             </button>
           </div>
+
+          {discovery?.quota && (
+            <p
+              className={
+                discovery.quota.status === "unavailable" ||
+                (discovery.quota.status === "ok" && !discovery.quota.canRefresh)
+                  ? "status status-warn"
+                  : "hint"
+              }
+            >
+              {quotaText(discovery.quota)}
+            </p>
+          )}
 
           {editingPreferences && (
             <form

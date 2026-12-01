@@ -15,6 +15,7 @@ import type {
   DiscoveryFormat,
   DiscoveryIdea,
   DiscoveryPreferences,
+  DiscoveryQuotaView,
   DiscoveryStateResponse,
   FormatPlan,
   LanguageVariant,
@@ -180,7 +181,7 @@ function ideaFrom(row: StudioRow): DiscoveryIdea {
     state,
     projectId: typeof data.projectId === "string" ? data.projectId : null,
     createdAt: row.createdAt,
-    demo: true,
+    demo: data.demo !== false,
   };
 }
 
@@ -199,8 +200,23 @@ function evidenceFrom(row: StudioRow): DiscoveryEvidence {
     metrics: isRecord(data.metrics) ? (data.metrics as Record<string, number>) : {},
     metricObservedAt: typeof data.metricObservedAt === "string" ? data.metricObservedAt : null,
     expiresAt: text(data.expiresAt, "evidence.expiresAt", 80),
-    demo: data.demo === true,
+    demo: data.demo !== false,
   };
+}
+
+function evidenceIsFresh(row: StudioRow, at: number): boolean {
+  if (typeof row.data.expiresAt !== "string") return false;
+  const expiresAt = Date.parse(row.data.expiresAt);
+  return Number.isFinite(expiresAt) && expiresAt > at;
+}
+
+/**
+ * A response is demo when any displayed layer is demo, or when there is no
+ * batch to describe. An empty response is not evidence that a live provider ran.
+ */
+function isDemoBatch(ideas: DiscoveryIdea[], evidence: DiscoveryEvidence[]): boolean {
+  if (ideas.length === 0 || evidence.length === 0) return true;
+  return ideas.some((idea) => idea.demo) || evidence.some((item) => item.demo);
 }
 
 export interface BackupMediaAdapter {
@@ -353,6 +369,23 @@ export function createStudioService(input: {
   const backupMaxBytes = input.backupMaxBytes ?? BACKUP_BUNDLE_MAX_BYTES;
   const stamp = (): string => new Date(now()).toISOString();
 
+  // Quota visibility must never make discovery unreadable. A ledger read
+  // failure is reported as unknown while the page still renders.
+  async function quotaView(): Promise<DiscoveryQuotaView> {
+    try {
+      return await input.providers.discoveryQuota(now());
+    } catch {
+      return {
+        status: "unavailable",
+        day: null,
+        buckets: [],
+        batchCost: { search: 1, units: 101 },
+        canRefresh: false,
+        reason: "ledger-unavailable",
+      };
+    }
+  }
+
   async function list(ownerId: string, kind: StudioKind): Promise<StudioRow[]> {
     return input.store.list(ownerId, kind);
   }
@@ -398,10 +431,18 @@ export function createStudioService(input: {
       .map(ideaFrom);
   }
 
-  async function evidenceFor(ownerId: string, ids: string[]): Promise<DiscoveryEvidence[]> {
+  async function evidenceFor(
+    ownerId: string,
+    ids: string[],
+    at = now(),
+  ): Promise<DiscoveryEvidence[]> {
     const wanted = new Set(ids);
     return (await list(ownerId, "evidence"))
-      .filter((row) => wanted.has(typeof row.data.id === "string" ? row.data.id : row.id))
+      .filter(
+        (row) =>
+          wanted.has(typeof row.data.id === "string" ? row.data.id : row.id) &&
+          evidenceIsFresh(row, at),
+      )
       .map(evidenceFrom);
   }
 
@@ -421,7 +462,7 @@ export function createStudioService(input: {
         index,
         state: "new",
         projectId: null,
-        demo: true,
+        demo: draft.demo,
         createdAt: stamp(),
       });
       created.push(ideaFrom(row));
@@ -433,12 +474,25 @@ export function createStudioService(input: {
     ideas: DiscoveryIdea[];
     evidence: DiscoveryEvidence[];
   }> {
-    const evidenceDrafts = await input.providers.evidence(preferences, now());
+    const at = now();
+    const evidenceDrafts = await input.providers.evidence(preferences, at);
     const evidence: DiscoveryEvidence[] = [];
     for (const draft of evidenceDrafts) {
       const existing = await input.store.findByKey(ownerId, "evidence", draft.id);
-      if (existing) {
+      if (existing && evidenceIsFresh(existing, at)) {
         evidence.push(evidenceFrom(existing));
+        continue;
+      }
+      if (existing) {
+        // An expired row is refreshed in place so the citation id stays stable.
+        const updated = await input.store.update(
+          ownerId,
+          "evidence",
+          existing.id,
+          { ...draft, id: draft.id },
+          existing.version,
+        );
+        evidence.push(evidenceFrom(updated));
         continue;
       }
       const row = await input.store.create(ownerId, "evidence", draft.id, { ...draft, id: draft.id });
@@ -470,13 +524,14 @@ export function createStudioService(input: {
     if (!preferences) {
       return {
         ok: true,
-        demo: true,
+        demo: isDemoBatch([], []),
         preferences: null,
         format,
         ideas: [],
         evidence: [],
         needsPreferences: true,
         staleBatch: false,
+        quota: await quotaView(),
       };
     }
     const preferencesFingerprint = fingerprint(preferences);
@@ -488,32 +543,49 @@ export function createStudioService(input: {
         row.data.preferencesFingerprint === preferencesFingerprint,
     );
     if (current) {
-      const ideas = await ideasFor(ownerId, current.id);
-      const evidence = await evidenceFor(
-        ownerId,
-        [...new Set(ideas.flatMap((idea) => idea.evidenceIds))],
-      );
-      return {
-        ok: true,
-        demo: true,
-        preferences,
-        format,
-        ideas,
-        evidence,
-        needsPreferences: false,
-        staleBatch: false,
-      };
+      // Ideas store the batch data id, which is not the studio record row id.
+      const batchId = typeof current.data.id === "string" ? current.data.id : current.id;
+      const ideas = await ideasFor(ownerId, batchId);
+      const citedIds = [...new Set(ideas.flatMap((idea) => idea.evidenceIds))];
+      const evidence = await evidenceFor(ownerId, citedIds);
+      // Expired evidence cannot back a current batch. Retire the batch before
+      // generating again so the next read cannot pick it up.
+      if (ideas.length > 0 && evidence.length === citedIds.length) {
+        return {
+          ok: true,
+          demo: isDemoBatch(ideas, evidence),
+          preferences,
+          format,
+          ideas,
+          evidence,
+          needsPreferences: false,
+          staleBatch: false,
+          quota: await quotaView(),
+        };
+      }
+      try {
+        await input.store.update(
+          ownerId,
+          "idea_batch",
+          current.id,
+          { ...current.data, stale: true },
+          current.version,
+        );
+      } catch {
+        // A concurrent refresh already retired this batch.
+      }
     }
     const generated = await generateBatch(ownerId, preferences, format);
     return {
       ok: true,
-      demo: true,
+      demo: isDemoBatch(generated.ideas, generated.evidence),
       preferences,
       format,
       ideas: generated.ideas,
       evidence: generated.evidence,
       needsPreferences: false,
-      staleBatch: batches.some((row) => row.data.stale === true),
+      staleBatch: Boolean(current) || batches.some((row) => row.data.stale === true),
+      quota: await quotaView(),
     };
   }
 
@@ -523,13 +595,14 @@ export function createStudioService(input: {
     const generated = await generateBatch(ownerId, preferences, format);
     return {
       ok: true,
-      demo: true,
+      demo: isDemoBatch(generated.ideas, generated.evidence),
       preferences,
       format,
       ideas: generated.ideas,
       evidence: generated.evidence,
       needsPreferences: false,
       staleBatch: true,
+      quota: await quotaView(),
     };
   }
 
@@ -580,7 +653,17 @@ export function createStudioService(input: {
     const preferences = await currentPreferences(ownerId);
     if (!preferences) throw new ApiError(400, "DISCOVERY_PREFERENCES_REQUIRED", "Set preferences before replacing ideas.");
     const format: DiscoveryFormat = row.data.format === "long" ? "long" : "short";
-    const evidence = await evidenceFor(ownerId, stringList(row.data.evidenceIds, "evidenceIds", 20, 200));
+    const evidenceIds = [
+      ...new Set(stringList(row.data.evidenceIds, "evidenceIds", 20, 200)),
+    ];
+    const evidence = await evidenceFor(ownerId, evidenceIds);
+    if (evidence.length !== evidenceIds.length) {
+      throw new ApiError(
+        409,
+        "EVIDENCE_EXPIRED",
+        "The evidence for this idea has expired. Refresh the batch before replacing it.",
+      );
+    }
     const drafts = await input.providers.ideas({
       preferences,
       evidence,
