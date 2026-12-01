@@ -107,8 +107,9 @@ Other commands:
 
 ```bash
 npm run check             # TypeScript type-check (app, server, scripts, tests)
-npm test                  # Vitest (85 files / 766 tests; mocked providers + fake Supabase)
+npm test                  # Vitest (95 files / 887 tests; mocked providers + fake Supabase)
 npm run verify:local-gates # local fake-backed checks for Phase 17/22/D6 gates
+npm run verify:load -- --help # Phase 22 read-only load harness; --approve sends requests
 npm run verify:youtube-gate # YouTube OAuth preflight; add --technical before Google facts exist
 npm run build             # type-check + production frontend build
 npm run smoke:live        # opt-in: five real requests + ledger check (see Tests)
@@ -1567,8 +1568,10 @@ Migrations 24–34 remain **local/unapplied**; migrations 35–40 are applied. P
 discovery audit) remain real gates: they need hosted journeys, real providers,
 measured load, and an isolated restore environment. A local, fake-backed version of
 each gate is implemented in `tests/local-gates.test.ts` and runs with
-`npm run verify:local-gates`. Those checks are labeled local and do **not** close the
-hosted gates or claim production readiness.
+`npm run verify:local-gates`. The read-only `npm run verify:load` harness measures
+authenticated project reads against a staging origin, and the three gate runbooks
+are indexed in [docs/runbooks](docs/runbooks/README.md). Those checks are labeled
+local and do **not** close the hosted gates or claim production readiness.
 
 ### Deletion, references, and retention
 

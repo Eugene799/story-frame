@@ -39,7 +39,7 @@ evidence of a live provider, hosted migration, or production capacity check.
 | 19 | Fake-backed | Translation variants preserve the original, glossary, timing warnings with the deterministic fake translator only; no live translation adapter ships. | Live translation is outside the launch scope; keep variants demo-labeled. Localized narration also needs non-English Aura-2 models; `server/narration.ts` is currently English-only. |
 | 20 | Fake-backed | Account connection, exact draft preview, confirmation, stale refusal, demo analytics with definitions/windows. **Publishing** tab lists drafts, loads demo analytics, and has real YouTube connect/status/disconnect controls. OAuth callback, signed state, PKCE, encrypted token storage, refresh, and revoke are implemented and tested against local doubles; `npm run verify:youtube-gate` checks the gate. | Live OAuth client/channel verification, real publishing/analytics adapters, and the Cloud quota/audit gate. Manual/export is the default unless every gate input is green and Data Access is approved. |
 | 21 | Fake-backed | Hashed API keys, scoped public project/job routes, quotas, sanitized templates, and durable signed webhook delivery with HTTPS/SSRF destination checks pinned to the validated address, idempotency, exponential retries, keyset-paginated lease-backed sweeps, and persisted failure records. **Developer** Studio tab added. | Live endpoint acceptance, key rotation policy, and external-client acceptance tests. The public job result itself remains explicitly fake. |
-| 22 | **Open gate** | Local concurrent-read smoke and backup restore into a fresh fake instance. | Measured hosted load, multi-instance behavior, isolated disaster-recovery restore, and documented RPO/RTO. |
+| 22 | **Open gate** | Local concurrent-read smoke, backup restore into a fresh fake instance, and a read-only `npm run verify:load` harness with p50/p95/p99, status counts, and thresholds. | Measured hosted load, multi-instance behavior, isolated disaster-recovery restore, and documented RPO/RTO. |
 | D1–D5 | Fake-backed | Preferences, demo evidence cards, save/dismiss/replace/feedback, refresh, conversion with provenance. | Real evidence via YouTube Data API under the D1–D5 quota budget. SerpApi Google Trends is deferred unless search-interest is in launch scope. Production discovery policy remains. |
 | D6 | **Open gate** | Local discovery audit checks every idea/evidence item is demo-labeled and conversion provenance is retained. | Production provider audit, metric definitions, source licensing, and claim review. |
 
@@ -72,10 +72,10 @@ read them yet.
 
 ### Required order
 
-- [ ] **0. Hosted foundation** — apply every pending migration in filename order; the new
-  ones are `20261128180000_create_billing.sql`, `20261128190000_create_studio_records.sql`,
-  `20261128200000_add_long_form_studio_kind.sql`, and
-  `20261129210000_add_youtube_oauth_kind.sql`. Required existing values:
+- [ ] **0. Hosted foundation** — apply migrations 24–34 in filename order; they remain
+  local/unapplied, and the spend, footage, edit-plan, credit, and related routes fail
+  until they exist. Migrations 35–40 (billing, studio records, YouTube OAuth kind,
+  orphan tombstones, and billing livemode) are applied. Required existing values:
   `APP_ORIGIN` (exact deployed HTTPS origin, no path or trailing slash), `SUPABASE_URL`,
   `SUPABASE_PUBLISHABLE_KEY` (or `SUPABASE_ANON_KEY`), `SUPABASE_SERVICE_ROLE_KEY`,
   `R2_ENDPOINT`, `R2_BUCKET_NAME`, `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY`, and the
@@ -128,14 +128,17 @@ read them yet.
   long-form plan through narration and render.
 - [ ] **8. D6 production discovery audit** — after the YouTube evidence path; verify real
   source URLs, metrics, observation windows, provider terms, and that demo labels are gone
-  only where the evidence is genuinely live.
+  only where the evidence is genuinely live. Use
+  [docs/runbooks/d6-discovery-audit.md](docs/runbooks/d6-discovery-audit.md).
 - [ ] **9. Phase 17 launch audit** — after steps 1–8. Hosted security review, secret rotation,
   provider terms, backup policy, real journeys, and operational runbooks. No new vendor
-  account required; use the host logs and `/api/health`.
+  account required; use the host logs, `/api/health`, and
+  [docs/runbooks/phase-17-launch-audit.md](docs/runbooks/phase-17-launch-audit.md).
 - [ ] **10. Phase 22 measured load and disaster recovery** — separate staging Supabase
   project and R2 bucket, staging Stripe test credentials, an isolated restore target, and an
-  external load tool. There is no `k6` script or dependency in this repo; add one or use an
-  equivalent. Document measured load and RPO/RTO.
+  approved load window. `npm run verify:load` is the built-in read-only harness (no `k6`
+  dependency); run it against staging, then document the measured load and RPO/RTO using
+  [docs/runbooks/phase-22-load-and-dr.md](docs/runbooks/phase-22-load-and-dr.md).
 - [ ] **11. Remove launch-path demo labels and record the deferred decisions** — no fake
   translation, publishing, API-key webhook, or discovery labels may be presented as live;
   confirm the deferred list below is still the intended launch scope.
@@ -266,10 +269,11 @@ separate test project while building and submit only the production project.
 
 **OAuth verification submission checklist:**
 
-Status: prepared 2026-11-29, not submitted. No Cloud project, consent screen, OAuth client, or
-channel authorization exists, and the callback route and the policy pages it requires are not
-implemented. Treat this as the submission packet to fill in later, not as evidence that any
-step has run.
+Status: prepared 2026-11-29, not submitted. No production Cloud project, consent screen,
+OAuth client, or channel authorization exists. The callback/token lifecycle is implemented and
+tested against local doubles, and `/`, `/privacy`, and `/terms` render the draft copy; replace
+the bracketed placeholders and complete legal review before submitting. Treat this as the
+submission packet to fill in later, not as evidence that any hosted step has run.
 
 *1. Project, branding, and domains:*
 
@@ -673,7 +677,9 @@ The command runs `tests/local-gates.test.ts`:
 
 These are **local fake-backed gates**. They do not prove hosted load, network isolation,
 provider behavior, or disaster recovery. The open-gate column above is the remaining real
-work.
+work. The read-only `npm run verify:load` harness and the runbooks under
+[docs/runbooks](docs/runbooks/README.md) are the execution path for the Phase 17/22/D6
+evidence; they do not close a gate by themselves.
 
 ## Cross-cutting alignment completed
 

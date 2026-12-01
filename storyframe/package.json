@@ -37,6 +37,7 @@
     "verify:sql": "tsx scripts/verify-sql.ts",
     "verify:youtube-gate": "tsx scripts/verify-youtube-gate.ts",
     "verify:local-gates": "vitest run tests/local-gates.test.ts",
+    "verify:load": "tsx scripts/verify-load.ts",
     "audit:media": "tsx scripts/audit-media.ts",
     "audit:billing": "tsx scripts/audit-billing.ts",
     "measure:memory": "tsx scripts/measure-memory.ts",

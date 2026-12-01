@@ -1,0 +1,69 @@
+# D6 — production discovery audit
+
+**Gate status: open.** Discovery currently uses only the deterministic
+fake studio provider. Every idea and evidence row is labeled `demo: true`; no
+live YouTube Data API adapter reads `YOUTUBE_DATA_API_KEY`. Do **not** remove the
+demo labels to make the surface look finished.
+
+## 1. Current local evidence
+
+```bash
+cd storyframe
+npm run verify:local-gates
+```
+
+The D6 section checks that every idea and evidence item is demo-labeled,
+evidence ids resolve, limitations are present, and converting an idea retains
+the project provenance. That is a local fake-backed check, not production
+provider evidence.
+
+## 2. What must exist before the audit
+
+- [ ] A server-side YouTube Data API adapter reads `YOUTUBE_DATA_API_KEY` with a
+      restricted key, calls `search.list` and `videos.list` under the documented
+      quota budget, and fails closed on quota exhaustion.
+- [ ] The adapter stores only ids, snippets, statistics, and URLs. It does not
+      download media, transcripts, or comments.
+- [ ] Each evidence row records `sourceUrl`, `sourceId`, `retrievedAt`,
+      `metricObservedAt`, and `expiresAt` no more than 30 days out.
+- [ ] A durable daily quota ledger covers searches, data units, uploads, and
+      analytics queries, keyed to the Pacific-Time day.
+- [ ] The idea generator distinguishes live evidence from demo evidence and
+      never presents a model-generated claim as a provider observation.
+- [ ] A product decision records whether the launch is evidence-only or includes
+      the optional SerpApi trend path. Do not add a second provider silently.
+
+## 3. Audit checks
+
+- [ ] Open every evidence card and confirm the source URL resolves to the cited
+      public video and the stored id matches.
+- [ ] Confirm the metric, observation window, and retrieval time are present and
+      consistent; do not infer missing metrics.
+- [ ] Confirm `expiresAt` is within the 30-day storage limit and expired rows are
+      re-fetched or removed.
+- [ ] Confirm provider and quota terms permit the launch use case, caching, and
+      attribution. Record the policy version/date reviewed.
+- [ ] Confirm a conversion retains `sourceUrl`, `sourceId`, `retrievedAt`, and
+      `expiresAt` in the project provenance.
+- [ ] Confirm demo labels appear only on genuinely demo data. Any card without
+      live provider evidence remains labeled.
+- [ ] Confirm every limitation/claim is accurate for the source; do not let
+      popularity stand in for factual support.
+- [ ] Confirm a quota-exhausted response is a clean refusal, not a silent demo
+      fallback.
+
+## Evidence
+
+| Check | Source/provider | Artifact | Result | Owner/date |
+| --- | --- | --- | --- | --- |
+| Local provenance gate | local fake | `npm run verify:local-gates` |  |  |
+| Live source resolution | YouTube |  |  |  |
+| Metrics/windows | YouTube |  |  |  |
+| 30-day expiry | database |  |  |  |
+| Quota ledger/fail-closed | YouTube |  |  |  |
+| Policy/terms review | YouTube |  |  |  |
+| Demo-label review | UI |  |  |  |
+
+**Exit criteria:** every row has an owner/date and artifact; no demo row is
+presented as production evidence; the launch-scope decision is recorded. Until
+then, D6 stays open and discovery stays demo-labeled.
