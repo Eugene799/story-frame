@@ -1,5 +1,5 @@
 import { createHmac } from "node:crypto";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import type { BillingCheckoutResponse, BillingStateResponse } from "../shared/billing-contract";
 import { createStripeBillingProvider } from "../server/stripe-billing";
 import { ACCOUNT_DELETE_CONFIRMATION } from "../shared/account-contract";
@@ -1033,5 +1033,117 @@ describe("Stripe billing provider", () => {
     const old = stripeSignature(raw, WEBHOOK_SECRET, 1_799_999_000);
     expect(() => provider.verifyWebhook(raw, old)).toThrow(/timestamp is outside/);
   });
+});
 
+describe("Stripe read retries", () => {
+  function providerFor(
+    fetchImpl: typeof fetch,
+    options: { retryDelaysMs?: number[]; sleep?: (ms: number) => Promise<void> } = {},
+  ) {
+    return createStripeBillingProvider({
+      secretKey: "sk_test_stub",
+      webhookSecret: WEBHOOK_SECRET,
+      appOrigin: "https://storyframe.test",
+      timeoutMs: 1000,
+      fetchImpl,
+      ...options,
+    });
+  }
+
+  function subscriptionResponse(): Response {
+    return new Response(
+      JSON.stringify({
+        id: "sub_test_retry",
+        object: "subscription",
+        status: "active",
+        livemode: false,
+        cancel_at_period_end: false,
+        metadata: { plan_id: "creator", term: "month", seats: "1" },
+        items: {
+          object: "list",
+          data: [{ current_period_start: 1_799_000_000, current_period_end: 1_800_000_000 }],
+        },
+      }),
+      { status: 200, headers: { "Content-Type": "application/json" } },
+    );
+  }
+
+  it("retries a read-only 429 with backoff and normalizes the result", async () => {
+    let calls = 0;
+    const fetchImpl = vi.fn(async () => {
+      calls += 1;
+      return calls === 1
+        ? new Response(JSON.stringify({ error: { message: "rate limited" } }), { status: 429 })
+        : subscriptionResponse();
+    }) as unknown as typeof fetch;
+    const sleep = vi.fn(async () => {});
+
+    const normalized = await providerFor(fetchImpl, {
+      retryDelaysMs: [25, 50],
+      sleep,
+    }).retrieveSubscription!("sub_test_retry");
+
+    expect(fetchImpl).toHaveBeenCalledTimes(2);
+    expect(sleep).toHaveBeenCalledWith(25);
+    expect(normalized).toEqual({
+      providerSubscriptionId: "sub_test_retry",
+      livemode: false,
+      status: "active",
+      cancelAtPeriodEnd: false,
+      currentPeriodStart: new Date(1_799_000_000 * 1000).toISOString(),
+      currentPeriodEnd: new Date(1_800_000_000 * 1000).toISOString(),
+      planId: "creator",
+      term: "month",
+      seats: 1,
+    });
+  });
+
+  it("retries 5xx up to the default backoff and then reports the refusal", async () => {
+    const fetchImpl = vi.fn(async () =>
+      new Response(JSON.stringify({ error: { message: "unavailable" } }), { status: 503 }),
+    ) as unknown as typeof fetch;
+    const sleep = vi.fn(async () => {});
+
+    await expect(
+      providerFor(fetchImpl, { sleep }).retrieveSubscription!("sub_test_retry"),
+    ).rejects.toMatchObject({
+      status: 502,
+      code: "BILLING_PROVIDER_FAILED",
+      message: expect.stringContaining("HTTP 503"),
+    });
+    expect(fetchImpl).toHaveBeenCalledTimes(3);
+    expect(sleep.mock.calls).toEqual([[500], [1500]]);
+  });
+
+  it("does not retry a non-retryable read refusal", async () => {
+    const fetchImpl = vi.fn(async () =>
+      new Response(JSON.stringify({ error: { message: "forbidden" } }), { status: 403 }),
+    ) as unknown as typeof fetch;
+    const sleep = vi.fn(async () => {});
+
+    await expect(
+      providerFor(fetchImpl, { sleep }).retrieveSubscription!("sub_test_retry"),
+    ).rejects.toMatchObject({ code: "BILLING_PROVIDER_FAILED" });
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+    expect(sleep).not.toHaveBeenCalled();
+  });
+
+  it("never retries a write refusal", async () => {
+    const { calls, fetchImpl } = stubStripe(503);
+
+    await expect(
+      providerFor(fetchImpl).createCheckout({
+        checkoutId: "11111111-1111-4111-8111-111111111111",
+        ownerId: USER_A.id,
+        planId: "creator",
+        planName: "Creator",
+        term: "month",
+        seats: 1,
+        amountUsd: 29,
+        expiresAt: new Date(Date.now() + 30 * 60 * 1000).toISOString(),
+        idempotencyKey: "billing-stripe-no-retry-1",
+      }),
+    ).rejects.toMatchObject({ code: "BILLING_PROVIDER_FAILED" });
+    expect(calls).toHaveLength(1);
+  });
 });

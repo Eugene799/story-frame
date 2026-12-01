@@ -24,6 +24,8 @@ import type { BillingPlanId, BillingTerm } from "../shared/billing-contract";
 
 const STRIPE_API = "https://api.stripe.com/v1";
 const SIGNATURE_TOLERANCE_SECONDS = 300;
+/** Backoff before retrying a read-only 429/5xx response; writes are never retried. */
+const READ_RETRY_DELAYS_MS = [500, 1500];
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -251,10 +253,17 @@ export function createStripeBillingProvider(input: {
   webhookSecret: string;
   appOrigin: string;
   timeoutMs: number;
+  /** Overrides the read-only 429/5xx backoff; an empty list disables retries. */
+  retryDelaysMs?: number[];
+  /** Test seam for backoff; defaults to a real timer. */
+  sleep?: (ms: number) => Promise<void>;
   fetchImpl?: typeof fetch;
   now?: () => number;
 }): BillingProvider {
   const fetchImpl = input.fetchImpl ?? fetch;
+  const retryDelays = input.retryDelaysMs ?? READ_RETRY_DELAYS_MS;
+  const sleep =
+    input.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
   const now = input.now ?? (() => Date.now());
   const appOrigin = input.appOrigin.replace(/\/+$/, "");
 
@@ -267,30 +276,53 @@ export function createStripeBillingProvider(input: {
   async function stripeRequest(
     path: string,
     init: RequestInit,
+    allowNotFound: boolean,
+    retryRead: boolean,
+  ): Promise<Record<string, unknown> | null>;
+  async function stripeRequest(
+    path: string,
+    init: RequestInit,
     allowNotFound = false,
+    retryRead = false,
   ): Promise<Record<string, unknown> | null> {
-    let response: Response;
-    try {
-      response = await fetchImpl(`${STRIPE_API}${path}`, {
-        ...init,
-        signal: AbortSignal.timeout(input.timeoutMs),
-      });
-    } catch {
-      throw new ApiError(502, "BILLING_PROVIDER_UNAVAILABLE", "The payment provider is unreachable.");
+    for (let attempt = 0; ; attempt += 1) {
+      let response: Response;
+      try {
+        response = await fetchImpl(`${STRIPE_API}${path}`, {
+          ...init,
+          signal: AbortSignal.timeout(input.timeoutMs),
+        });
+      } catch {
+        throw new ApiError(
+          502,
+          "BILLING_PROVIDER_UNAVAILABLE",
+          "The payment provider is unreachable.",
+        );
+      }
+      if (!response.ok) {
+        // Only the read-only retrieval opts in: a write must never be replayed.
+        const retryable = retryRead && (response.status === 429 || response.status >= 500);
+        if (retryable && attempt < retryDelays.length) {
+          await sleep(retryDelays[attempt]!);
+          continue;
+        }
+        if (allowNotFound && response.status === 404) return null;
+        throw new ApiError(
+          502,
+          "BILLING_PROVIDER_FAILED",
+          `The payment provider rejected the request (HTTP ${response.status}).`,
+        );
+      }
+      const payload: unknown = await response.json().catch(() => null);
+      if (!isRecord(payload)) {
+        throw new ApiError(
+          502,
+          "BILLING_PROVIDER_FAILED",
+          "The payment provider returned an unreadable response.",
+        );
+      }
+      return payload;
     }
-    const payload: unknown = await response.json().catch(() => null);
-    if (!response.ok) {
-      if (allowNotFound && response.status === 404) return null;
-      throw new ApiError(
-        502,
-        "BILLING_PROVIDER_FAILED",
-        `The payment provider rejected the request (HTTP ${response.status}).`,
-      );
-    }
-    if (!isRecord(payload)) {
-      throw new ApiError(502, "BILLING_PROVIDER_FAILED", "The payment provider returned an unreadable response.");
-    }
-    return payload;
   }
 
   return {
@@ -395,6 +427,8 @@ export function createStripeBillingProvider(input: {
           method: "GET",
           headers: { Authorization: `Bearer ${input.secretKey}` },
         },
+        true,
+        // Read-only retrieval retries 429/5xx with backoff; writes never do.
         true,
       );
       if (!payload) return null;

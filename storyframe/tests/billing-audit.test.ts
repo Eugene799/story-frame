@@ -5,6 +5,7 @@ import type {
   BillingSubscriptionPageRequest,
 } from "../server/billing";
 import type { BillingProvider } from "../server/billing-provider";
+import { createStripeBillingProvider } from "../server/stripe-billing";
 import {
   billingAuditExitCode,
   billingAuditSweepExitCode,
@@ -302,6 +303,62 @@ describe("billing drift audit sweep", () => {
     expect(listSubscriptions).toHaveBeenCalledWith(
       expect.objectContaining({ limit: 2, provider: "stripe", livemode: false }),
     );
+    expect(billingAuditSweepExitCode(sweep)).toBe(0);
+  });
+
+  it("survives a transient Stripe 429 while sweeping", async () => {
+    const rows = [row(OWNERS[0]!)];
+    const { store } = sweepStore(rows);
+    let calls = 0;
+    const fetchImpl = (async () => {
+      calls += 1;
+      if (calls === 1) {
+        return new Response(JSON.stringify({ error: { message: "rate limited" } }), {
+          status: 429,
+        });
+      }
+      return new Response(
+        JSON.stringify({
+          id: rows[0]!.providerSubscriptionId,
+          object: "subscription",
+          status: "active",
+          livemode: false,
+          cancel_at_period_end: false,
+          metadata: { plan_id: "creator", term: "month", seats: "1" },
+          items: {
+            object: "list",
+            data: [
+              {
+                current_period_start: Date.parse(LOCAL_START) / 1000,
+                current_period_end: Date.parse(LOCAL_END) / 1000,
+              },
+            ],
+          },
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }) as typeof fetch;
+    const provider = createStripeBillingProvider({
+      secretKey: "sk_test_stub",
+      webhookSecret: "",
+      appOrigin: "http://localhost:8787",
+      timeoutMs: 1_000,
+      fetchImpl,
+      retryDelaysMs: [0],
+      sleep: async () => {},
+    });
+
+    const sweep = await runBillingAuditSweep({
+      store,
+      provider,
+      livemode: false,
+      limit: 10,
+      maxAccounts: 10,
+      now: () => Date.parse(CHECKED_AT),
+    });
+
+    expect(calls).toBe(2);
+    expect(sweep).toMatchObject({ checked: 1, clean: 1, drifted: 0, failed: 0 });
     expect(billingAuditSweepExitCode(sweep)).toBe(0);
   });
 
