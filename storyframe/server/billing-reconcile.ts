@@ -46,6 +46,17 @@ export function billingProviderReconciliationExitCode(
   return report.findings.length > 0 || report.nextCursor !== null ? 1 : 0;
 }
 
+/** Reasons a scheduled coverage alarm should fire for this reconciliation. */
+export function billingProviderReconciliationAlarm(
+  report: BillingProviderReconciliationReport,
+): string[] {
+  const reasons: string[] = [];
+  if (report.findings.length > 0) reasons.push("findings");
+  if (report.nextCursor !== null) reasons.push("incomplete");
+  if (report.scanned === 0) reasons.push("no subscriptions scanned");
+  return reasons;
+}
+
 /**
  * Reads the provider's subscriptions and reports active ones that have neither
  * a local row nor a deliberately orphaned tombstone. It never writes provider

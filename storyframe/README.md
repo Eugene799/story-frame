@@ -123,7 +123,7 @@ npm run verify:clip-edit-live -- --approve # opt-in: one real JSON2Video clip pl
 npm run verify:sql        # apply every migration to in-memory PostgreSQL and assert RLS, triggers, cascades
 npm run audit:media       # read-only bucket-vs-database orphan audit (needs hosted Supabase + R2 values)
 npm run audit:billing -- --owner <uuid> # read-only Stripe-vs-local subscription check
-npm run audit:billing -- --provider-first [--cursor <id>] [--json] # read-only provider-first check (test mode)
+npm run audit:billing -- --provider-first [--cursor <id>] [--state-file <path>] [--coverage-alarm] [--json] # read-only provider-first check (test mode)
 npm run start:server      # server without watch
 npm start                 # production start, after npm run build
 ```
@@ -1385,14 +1385,26 @@ incomplete until its final page. Run the same resumable check locally with
 `npm run audit:billing -- --all --state-file .billing-audit-state.json
 --coverage-alarm`.
 
-`npm run audit:billing -- --provider-first [--cursor <id>] [--json]` is the
-reverse, read-only check: it pages every Stripe test-mode subscription and
-reports active ones that have neither a local row nor a deliberate orphan
-tombstone. It scans at most 1,000 subscriptions per run; a run that reaches the
-end of the list exactly at that cap is complete, otherwise the reported
-`nextCursor` resumes the next run through `--cursor`. It exits `1` for a finding
-or a remaining cursor. A live key is refused; it never writes provider or local
+`npm run audit:billing -- --provider-first [--cursor <id>] [--state-file
+<path>] [--coverage-alarm] [--json]` is the reverse, read-only check: it pages
+every Stripe test-mode subscription and reports active ones that have neither a
+local row nor a deliberate orphan tombstone. It scans at most 1,000
+subscriptions per run; a run that reaches the end of the list exactly at that
+cap is complete, otherwise `nextCursor` is printed and can resume through
+`--cursor`. `--state-file` does that automatically between runs; it manages the
+cursor and cannot be combined with `--cursor`. `--coverage-alarm` prints an
+`ALARM` line to stderr and exits `1` for a finding, a remaining cursor, or zero
+scanned subscriptions. A live key is refused; it never writes provider or local
 billing state.
+
+A scheduled provider-first check lives in
+`.github/workflows/billing-provider-audit.yml`. It runs daily at 07:47 UTC (and
+on demand), restores `.billing-provider-state.json` from the Actions cache,
+runs `--provider-first --state-file .billing-provider-state.json
+--coverage-alarm --json`, and saves the cursor even when the job fails. It uses
+the same `STRIPE_TEST_SECRET_KEY`, `SUPABASE_URL`, and
+`SUPABASE_SERVICE_ROLE_KEY` secrets as the sweep. A pass that ends the list
+clears the cursor, and a failed workflow is the alert.
 
 The Stripe adapter creates a subscription-mode Checkout Session server-side with
 the exact amount, plan/owner metadata, and the checkout id as Stripe's idempotency

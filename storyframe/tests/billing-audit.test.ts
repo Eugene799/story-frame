@@ -211,32 +211,66 @@ describe("billing drift audit arguments", () => {
     });
   });
 
-  it("accepts the provider-first mode with optional JSON output and resume cursor", () => {
+  it("accepts provider-first with JSON, a resume cursor, state, or an alarm", () => {
     expect(parseBillingAuditArguments(["--provider-first"])).toEqual({
       mode: "provider",
       cursor: null,
+      stateFile: null,
+      coverageAlarm: false,
       json: false,
     });
     expect(parseBillingAuditArguments(["--provider-first", "--json"])).toEqual({
       mode: "provider",
       cursor: null,
+      stateFile: null,
+      coverageAlarm: false,
       json: true,
     });
     expect(
       parseBillingAuditArguments(["--provider-first", "--cursor", "sub_123", "--json"]),
-    ).toEqual({ mode: "provider", cursor: "sub_123", json: true });
+    ).toEqual({
+      mode: "provider",
+      cursor: "sub_123",
+      stateFile: null,
+      coverageAlarm: false,
+      json: true,
+    });
+    expect(
+      parseBillingAuditArguments([
+        "--provider-first",
+        "--state-file",
+        ".billing-provider-state.json",
+        "--coverage-alarm",
+        "--json",
+      ]),
+    ).toEqual({
+      mode: "provider",
+      cursor: null,
+      stateFile: ".billing-provider-state.json",
+      coverageAlarm: true,
+      json: true,
+    });
   });
 
-  it("rejects provider-first combinations that imply a sweep", () => {
+  it("rejects provider-first combinations that imply another mode or two cursors", () => {
     for (const argv of [
       ["--provider-first", "--all"],
       ["--provider-first", "--owner", OWNER_ID],
-      ["--provider-first", "--coverage-alarm"],
       ["--provider-first", "--limit", "10"],
-      ["--provider-first", "--state-file", "state.json"],
+      ["--provider-first", "--max-accounts", "10"],
+      ["--provider-first", "--after", OWNER_ID],
     ]) {
       expect(() => parseBillingAuditArguments(argv)).toThrow("cannot be combined");
     }
+    expect(() =>
+      parseBillingAuditArguments([
+        "--provider-first",
+        "--cursor",
+        "sub_123",
+        "--state-file",
+        ".billing-provider-state.json",
+      ]),
+    ).toThrow("cannot be combined");
     expect(() => parseBillingAuditArguments(["--provider-first=1"])).toThrow(
       "does not take a value",
     );

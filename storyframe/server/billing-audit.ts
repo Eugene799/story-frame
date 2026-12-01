@@ -11,7 +11,7 @@ import { DEFAULT_BILLING_PLANS } from "./billing-plans";
 export const BILLING_AUDIT_USAGE =
   "Usage: npm run audit:billing -- --owner <uuid>\n" +
   "       npm run audit:billing -- --all [--limit <n>] [--max-accounts <n>] [--max-runtime <seconds>] [--after <uuid>] [--state-file <path>] [--coverage-alarm] [--json]\n" +
-  "       npm run audit:billing -- --provider-first [--cursor <id>] [--json]";
+  "       npm run audit:billing -- --provider-first [--cursor <id>] [--state-file <path>] [--coverage-alarm] [--json]";
 
 const OWNER_ID_PATTERN =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -27,7 +27,13 @@ type StripeKeyMode = "test" | "live";
 
 export type BillingAuditArguments =
   | { mode: "owner"; ownerId: string }
-  | { mode: "provider"; cursor: string | null; json: boolean }
+  | {
+      mode: "provider";
+      cursor: string | null;
+      stateFile: string | null;
+      coverageAlarm: boolean;
+      json: boolean;
+    }
   | {
       mode: "sweep";
       after: string | null;
@@ -115,11 +121,24 @@ export function parseBillingAuditArguments(argv: string[]): BillingAuditArgument
   const owner = values.get("--owner");
   if (providerFirst) {
     for (const name of [...flags, ...values.keys()]) {
-      if (name !== "--provider-first" && name !== "--json" && name !== "--cursor") {
+      if (
+        name !== "--provider-first" &&
+        name !== "--json" &&
+        name !== "--coverage-alarm" &&
+        name !== "--cursor" &&
+        name !== "--state-file"
+      ) {
         throw new Error(`${name} cannot be combined with --provider-first.`);
       }
     }
-    return { mode: "provider", cursor: values.get("--cursor") ?? null, json };
+    const stateFile = values.get("--state-file") ?? null;
+    const cursor = values.get("--cursor") ?? null;
+    if (stateFile !== null && cursor !== null) {
+      throw new Error(
+        "--state-file manages the provider cursor and cannot be combined with --cursor.",
+      );
+    }
+    return { mode: "provider", cursor, stateFile, coverageAlarm, json };
   }
   if (values.has("--cursor")) throw new Error("--cursor requires --provider-first.");
   if (all && owner !== undefined) throw new Error("--owner and --all cannot be combined.");

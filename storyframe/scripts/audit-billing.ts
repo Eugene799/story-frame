@@ -16,11 +16,18 @@ import {
   type BillingAuditArguments,
 } from "../server/billing-audit";
 import {
+  billingProviderReconciliationAlarm,
   billingProviderReconciliationExitCode,
   formatBillingProviderReconciliation,
   formatBillingProviderReconciliationJson,
   runBillingProviderReconciliation,
 } from "../server/billing-reconcile";
+import {
+  assertBillingProviderCursorStateMatches,
+  nextBillingProviderCursorState,
+  readBillingProviderCursorState,
+  writeBillingProviderCursorState,
+} from "../server/billing-provider-state";
 import {
   assertBillingAuditStateMatches,
   nextBillingAuditState,
@@ -125,11 +132,31 @@ const store = createSupabaseBillingStore({
 
 try {
   if (request.mode === "provider") {
+    let previousCursor: string | null = null;
+    if (request.stateFile) {
+      try {
+        const state = await readBillingProviderCursorState(request.stateFile);
+        if (state) {
+          assertBillingProviderCursorStateMatches(state, provider.name, mode);
+          previousCursor = state.cursor;
+        }
+      } catch (error) {
+        console.error(
+          `SKIP  ${
+            error instanceof Error
+              ? error.message
+              : "The provider audit state could not be read."
+          }`,
+        );
+        process.exit(2);
+      }
+    }
+
     const report = await runBillingProviderReconciliation({
       store,
       provider,
       livemode: mode === "live",
-      cursor: request.cursor,
+      cursor: previousCursor ?? request.cursor,
     });
     if (request.json) {
       console.log(formatBillingProviderReconciliationJson(report, mode));
@@ -137,7 +164,37 @@ try {
       console.log(`stripe mode: ${mode}`);
       console.log(formatBillingProviderReconciliation(report));
     }
-    process.exitCode = billingProviderReconciliationExitCode(report);
+
+    const alarm = request.coverageAlarm ? billingProviderReconciliationAlarm(report) : [];
+    if (alarm.length > 0) {
+      console.error(`ALARM  ${alarm.join("; ")}. Nothing was changed.`);
+    }
+    let exitCode: number = request.coverageAlarm
+      ? alarm.length > 0
+        ? 1
+        : 0
+      : billingProviderReconciliationExitCode(report);
+
+    if (request.stateFile) {
+      try {
+        await writeBillingProviderCursorState(
+          request.stateFile,
+          nextBillingProviderCursorState({
+            report,
+            provider: provider.name,
+            mode,
+          }),
+        );
+      } catch (error) {
+        console.error(
+          `FAIL  The audit completed but its resume state could not be saved: ${
+            error instanceof Error ? error.message : "unknown error"
+          }`,
+        );
+        exitCode = 2;
+      }
+    }
+    process.exitCode = exitCode;
   } else if (request.mode === "owner") {
     console.log(`stripe mode: ${mode}`);
     const report = await runBillingDriftAudit({ ownerId: request.ownerId, store, provider });
