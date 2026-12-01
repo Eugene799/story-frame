@@ -306,7 +306,9 @@ function auditService(input: {
  * a failed read is recorded and the sweep continues with the next account.
  * Nothing is written, and the run stops at `maxAccounts` or at the
  * `maxRuntimeMs` wall-clock budget, checked between accounts so a provider
- * call is never cut off and the last checked owner is a resume cursor.
+ * call is never cut off and the last checked owner is a resume cursor. At
+ * least one account is checked when rows exist, so an incomplete run always
+ * has a real cursor.
  */
 export async function runBillingAuditSweep(input: {
   store: BillingStore;
@@ -331,7 +333,7 @@ export async function runBillingAuditSweep(input: {
   const startedMs = clock();
   const deadlineMs = startedMs + maxRuntimeMs;
   const startedAt = new Date(startedMs).toISOString();
-  const service = auditService({ store: input.store, provider: input.provider, now: input.now });
+  const service = auditService({ store: input.store, provider: input.provider, now: clock });
   const entries: BillingAuditSweepEntry[] = [];
   let checked = 0;
   let clean = 0;

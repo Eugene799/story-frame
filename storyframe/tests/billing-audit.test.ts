@@ -407,6 +407,43 @@ describe("billing drift audit sweep", () => {
     expect(billingAuditSweepExitCode(resumed)).toBe(0);
   });
 
+  it("only keeps a cursor when rows remain after the budget ends", async () => {
+    const startedMs = Date.parse(CHECKED_AT);
+    const run = async (rows: SubscriptionRow[], limit: number) => {
+      let now = startedMs;
+      const base = providerFor(rows);
+      const slowProvider: BillingProvider = {
+        ...base,
+        async retrieveSubscription(id) {
+          const result = await base.retrieveSubscription!(id);
+          now += 2_000;
+          return result;
+        },
+      };
+      return runBillingAuditSweep({
+        store: sweepStore(rows).store,
+        provider: slowProvider,
+        livemode: false,
+        limit,
+        maxAccounts: 10,
+        maxRuntimeMs: 1_000,
+        now: () => now,
+      });
+    };
+
+    // The budget ends at a page boundary: the next page has a row, so it is
+    // the proof that coverage is incomplete and the cursor is the last check.
+    const more = await run([row(OWNERS[0]!), row(OWNERS[1]!)], 1);
+    expect(more).toMatchObject({ checked: 1, nextOwnerId: OWNERS[0] });
+    expect(billingAuditSweepExitCode(more)).toBe(1);
+
+    // The same budget over a table that ended exactly on the checked row is
+    // complete: checking an extra page is what avoids a false resume cursor.
+    const done = await run([row(OWNERS[0]!)], 1);
+    expect(done).toMatchObject({ checked: 1, nextOwnerId: null });
+    expect(billingAuditSweepExitCode(done)).toBe(0);
+  });
+
   it("survives a transient Stripe 429 while sweeping", async () => {
     const rows = [row(OWNERS[0]!)];
     const { store } = sweepStore(rows);
