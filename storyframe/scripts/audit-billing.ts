@@ -7,6 +7,7 @@ import {
   formatBillingAudit,
   parseBillingAuditOwner,
   runBillingDriftAudit,
+  stripeKeyMode,
 } from "../server/billing-audit";
 import { loadConfig } from "../server/config";
 import { createStripeBillingProvider } from "../server/stripe-billing";
@@ -61,6 +62,13 @@ if (!secretKey) {
   console.error("SKIP  Set STRIPE_SECRET_KEY for the Stripe drift audit.");
   process.exit(2);
 }
+const mode = stripeKeyMode(secretKey);
+if (!mode) {
+  console.error(
+    "SKIP  STRIPE_SECRET_KEY must be a Stripe secret or restricted key (sk_test_, sk_live_, rk_test_, or rk_live_).",
+  );
+  process.exit(2);
+}
 
 // Checkout and webhook settings are intentionally not required: this command
 // only calls Stripe's read-only subscription endpoint.
@@ -78,6 +86,7 @@ const store = createSupabaseBillingStore({
 
 try {
   const report = await runBillingDriftAudit({ ownerId, store, provider });
+  console.log(`stripe mode: ${mode}`);
   console.log(formatBillingAudit(report, ownerId));
   process.exitCode = billingAuditExitCode(report);
 } catch (error) {

@@ -6,6 +6,7 @@ import {
   formatBillingAudit,
   parseBillingAuditOwner,
   runBillingDriftAudit,
+  stripeKeyMode,
 } from "../server/billing-audit";
 
 const OWNER_ID = "11111111-1111-4111-8111-111111111111";
@@ -26,6 +27,18 @@ function report(
     ...overrides,
   };
 }
+
+describe("billing drift audit Stripe configuration", () => {
+  it("classifies secret and restricted keys and rejects other key types", () => {
+    expect(stripeKeyMode("sk_test_123")).toBe("test");
+    expect(stripeKeyMode("sk_live_123")).toBe("live");
+    expect(stripeKeyMode("rk_test_123")).toBe("test");
+    expect(stripeKeyMode("rk_live_123")).toBe("live");
+    expect(stripeKeyMode("pk_test_123")).toBeNull();
+    expect(stripeKeyMode("sk_test_")).toBeNull();
+    expect(stripeKeyMode("not-a-key")).toBeNull();
+  });
+});
 
 describe("billing drift audit arguments", () => {
   it("accepts one owner as a separate value or an equals argument", () => {
@@ -115,15 +128,14 @@ describe("billing drift audit runner", () => {
     // The audit only reads getSubscription; omitting write methods makes an
     // accidental write fail the test.
     const store = { getSubscription: async () => row } as unknown as BillingStore;
+    const unused = (): never => {
+      throw new Error("not used by the audit");
+    };
     const provider: BillingProvider = {
       name: "stripe",
       webhookSignatureHeader: "stripe-signature",
-      async createCheckout() {
-        throw new Error("createCheckout is not used by the audit");
-      },
-      async checkoutUrl() {
-        throw new Error("checkoutUrl is not used by the audit");
-      },
+      createCheckout: unused,
+      checkoutUrl: unused,
       async retrieveSubscription() {
         return {
           providerSubscriptionId: SUBSCRIPTION_ID,
@@ -137,15 +149,9 @@ describe("billing drift audit runner", () => {
           seats: 1,
         };
       },
-      async cancelSubscription() {
-        throw new Error("cancelSubscription is not used by the audit");
-      },
-      async closeCheckout() {
-        throw new Error("closeCheckout is not used by the audit");
-      },
-      verifyWebhook() {
-        throw new Error("verifyWebhook is not used by the audit");
-      },
+      cancelSubscription: unused,
+      closeCheckout: unused,
+      verifyWebhook: unused,
     };
 
     const result = await runBillingDriftAudit({

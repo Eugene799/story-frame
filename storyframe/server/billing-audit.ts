@@ -13,6 +13,14 @@ export const BILLING_AUDIT_USAGE = "Usage: npm run audit:billing -- --owner <uui
 const OWNER_ID_PATTERN =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
+type StripeKeyMode = "test" | "live";
+
+/** Rejects publishable/invalid keys before the CLI makes a Stripe request. */
+export function stripeKeyMode(secretKey: string): StripeKeyMode | null {
+  const match = /^(?:sk|rk)_(test|live)_.+$/.exec(secretKey.trim());
+  return match ? (match[1] as StripeKeyMode) : null;
+}
+
 /** Parses the one required operator argument without touching configuration. */
 export function parseBillingAuditOwner(argv: string[]): string {
   let ownerId: string | null = null;

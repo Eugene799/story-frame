@@ -1346,15 +1346,15 @@ fallback from `stripe` to the fake adapter. `GET /api/billing/plans` and
 amount before work starts. `npm run audit:billing -- --owner <uuid>` is a
 read-only operator check: it requires `BILLING_PROVIDER=stripe`,
 `STRIPE_SECRET_KEY`, `SUPABASE_URL`, and `SUPABASE_SERVICE_ROLE_KEY`, compares
-one account's stored subscription with Stripe, and prints drift without repairing
-or writing anything. Exit codes: `0` clean, `1` drift or an incomplete check,
-`2` missing configuration or usage. A second checkout is refused with
-`409 BILLING_SUBSCRIPTION_ACTIVE` while a subscription is still in effect. If one
-completes anyway, the stored provider subscription id is kept and the duplicate is
-canceled at the provider instead of replacing it. The canceled duplicate is
-recorded as a deliberately orphaned provider subscription, so its later update and
-deletion events are acknowledged instead of returning 404 forever while the account
-is live.
+one account's stored subscription with Stripe, prints the Stripe key mode and
+drift without repairing or writing anything. Exit codes: `0` clean, `1` drift
+or an incomplete check, `2` missing configuration or usage. A second checkout is
+refused with `409 BILLING_SUBSCRIPTION_ACTIVE` while a subscription is still in
+effect. If one completes anyway, the stored provider subscription id is kept and
+the duplicate is canceled at the provider instead of replacing it. The canceled
+duplicate is recorded as a deliberately orphaned provider subscription, so its
+later update and deletion events are acknowledged instead of returning 404
+forever while the account is live.
 
 The Stripe adapter creates a subscription-mode Checkout Session server-side with
 the exact amount, plan/owner metadata, and the checkout id as Stripe's idempotency
