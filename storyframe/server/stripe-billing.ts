@@ -27,6 +27,13 @@ const SIGNATURE_TOLERANCE_SECONDS = 300;
 /** Backoff before retrying a read-only 429/5xx response; writes are never retried. */
 const READ_RETRY_DELAYS_MS = [500, 1500];
 
+type StripeRequestOptions = {
+  /** Return null for a 404 instead of throwing. */
+  allowNotFound?: boolean;
+  /** Retry 429/5xx with backoff. Only read-only GETs may set this. */
+  retryRead?: boolean;
+};
+
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
@@ -271,19 +278,12 @@ export function createStripeBillingProvider(input: {
   async function stripeRequest(
     path: string,
     init: RequestInit,
-    allowNotFound: true,
+    options: StripeRequestOptions,
   ): Promise<Record<string, unknown> | null>;
   async function stripeRequest(
     path: string,
     init: RequestInit,
-    allowNotFound: boolean,
-    retryRead: boolean,
-  ): Promise<Record<string, unknown> | null>;
-  async function stripeRequest(
-    path: string,
-    init: RequestInit,
-    allowNotFound = false,
-    retryRead = false,
+    { allowNotFound = false, retryRead = false }: StripeRequestOptions = {},
   ): Promise<Record<string, unknown> | null> {
     for (let attempt = 0; ; attempt += 1) {
       let response: Response;
@@ -427,9 +427,7 @@ export function createStripeBillingProvider(input: {
           method: "GET",
           headers: { Authorization: `Bearer ${input.secretKey}` },
         },
-        true,
-        // Read-only retrieval retries 429/5xx with backoff; writes never do.
-        true,
+        { allowNotFound: true, retryRead: true },
       );
       if (!payload) return null;
       const id = stringField(
