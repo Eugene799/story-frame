@@ -1,7 +1,10 @@
 import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { dirname } from "node:path";
 import type { BillingAuditSweepReport } from "./billing-audit";
-import type { BillingProviderReconciliationReport } from "./billing-reconcile";
+import type {
+  BillingProviderOrphan,
+  BillingProviderReconciliationReport,
+} from "./billing-reconcile";
 
 const OWNER_ID_PATTERN =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -29,6 +32,8 @@ export interface BillingProviderCursorState {
   version: 1;
   /** Provider subscription id of the last scanned row; null when complete. */
   cursor: string | null;
+  /** Orphans still visible; a full pass clears those it no longer sees. */
+  findings: BillingProviderOrphan[];
   updatedAt: string;
 }
 
@@ -142,6 +147,65 @@ export function assertBillingAuditStateMatches(
   }
 }
 
+function providerFinding(value: unknown): BillingProviderOrphan {
+  if (!isRecord(value)) {
+    throw new Error("Billing provider state finding must be a JSON object.");
+  }
+  const providerSubscriptionId =
+    typeof value.providerSubscriptionId === "string" ? value.providerSubscriptionId.trim() : "";
+  if (providerSubscriptionId.length === 0 || providerSubscriptionId.length > 255) {
+    throw new Error("Billing provider state finding must have a provider subscription id.");
+  }
+  if (value.status !== "active") {
+    throw new Error("Billing provider state finding status must be active.");
+  }
+  const livemode = value.livemode;
+  if (typeof livemode !== "boolean") {
+    throw new Error("Billing provider state finding livemode must be a boolean.");
+  }
+  let ownerId: string | null;
+  if (value.ownerId === null) {
+    ownerId = null;
+  } else if (typeof value.ownerId === "string" && value.ownerId.length > 0) {
+    ownerId = value.ownerId;
+  } else {
+    throw new Error("Billing provider state finding ownerId must be a string or null.");
+  }
+  let currentPeriodEnd: string | null;
+  if (value.currentPeriodEnd === null) {
+    currentPeriodEnd = null;
+  } else if (typeof value.currentPeriodEnd === "string" && value.currentPeriodEnd.length > 0) {
+    currentPeriodEnd = value.currentPeriodEnd;
+  } else {
+    throw new Error(
+      "Billing provider state finding currentPeriodEnd must be a string or null.",
+    );
+  }
+  return {
+    providerSubscriptionId,
+    status: "active",
+    livemode,
+    ownerId,
+    currentPeriodEnd,
+  };
+}
+
+function providerFindings(value: unknown): BillingProviderOrphan[] {
+  if (value === undefined) return [];
+  if (!Array.isArray(value)) {
+    throw new Error("Billing provider state findings must be an array.");
+  }
+  const findings = value.map(providerFinding);
+  const ids = new Set<string>();
+  for (const finding of findings) {
+    if (ids.has(finding.providerSubscriptionId)) {
+      throw new Error("Billing provider state findings must have unique subscription ids.");
+    }
+    ids.add(finding.providerSubscriptionId);
+  }
+  return findings;
+}
+
 /** Parses persisted provider metadata and fails closed on an incompatible file. */
 export function parseBillingProviderCursorState(value: unknown): BillingProviderCursorState {
   if (!isRecord(value)) throw new Error("Billing provider state must be a JSON object.");
@@ -164,6 +228,7 @@ export function parseBillingProviderCursorState(value: unknown): BillingProvider
   return {
     version: 1,
     cursor,
+    findings: providerFindings(value.findings),
     updatedAt: timestamp(value.updatedAt, "updatedAt"),
   };
 }
@@ -191,6 +256,7 @@ export function nextBillingProviderCursorState(
   return {
     version: 1,
     cursor: report.nextCursor,
+    findings: report.findings,
     updatedAt: report.finishedAt,
   };
 }

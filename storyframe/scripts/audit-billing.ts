@@ -21,6 +21,7 @@ import {
   formatBillingProviderReconciliation,
   formatBillingProviderReconciliationJson,
   runBillingProviderReconciliation,
+  type BillingProviderOrphan,
 } from "../server/billing-reconcile";
 import {
   assertBillingAuditStateMatches,
@@ -130,10 +131,14 @@ const store = createSupabaseBillingStore({
 try {
   if (request.mode === "provider") {
     let previousCursor: string | null = null;
+    let previousFindings: BillingProviderOrphan[] = [];
     if (request.stateFile) {
       try {
         const state = await readBillingProviderCursorState(request.stateFile);
-        if (state) previousCursor = state.cursor;
+        if (state) {
+          previousCursor = state.cursor;
+          previousFindings = state.findings;
+        }
       } catch (error) {
         console.error(
           `SKIP  ${
@@ -153,6 +158,7 @@ try {
       livemode: mode === "live",
       maxSubscriptions: request.maxSubscriptions,
       cursor: resumeFrom,
+      previousFindings,
     });
     if (request.json) {
       console.log(formatBillingProviderReconciliationJson(report, mode));

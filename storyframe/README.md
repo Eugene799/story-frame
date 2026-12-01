@@ -1395,9 +1395,10 @@ A run that reaches the end of the list exactly at that cap is complete,
 otherwise `nextCursor` is printed and can resume through `--cursor`. `--state-file` does that automatically between runs; it manages the
 cursor and cannot be combined with `--cursor`. If a page request made with a
 cursor fails, for example because the cursor's subscription was canceled or
-removed, the run restarts once from the beginning instead of failing every
-scheduled pass; the report marks that run with `restarted`. `--coverage-alarm`
-prints an
+removed, the run restarts once from the beginning instead of failing every scheduled pass; the
+report marks that run with `restarted`. The state file also carries the current
+orphan findings, so a resumed run keeps reporting them; only a full pass from
+the beginning clears findings it no longer sees. `--coverage-alarm` prints an
 `ALARM` line to stderr and exits `1` for a finding, a remaining cursor, or zero
 scanned subscriptions. A live key is refused; it never writes provider or local
 billing state.
@@ -1406,10 +1407,11 @@ A scheduled provider-first check lives in
 `.github/workflows/billing-provider-audit.yml`. It runs daily at 07:47 UTC (and
 on demand), restores `.billing-provider-state.json` from the Actions cache,
 runs `--provider-first --state-file .billing-provider-state.json
---coverage-alarm --json`, and saves the cursor even when the job fails. It uses
-the same `STRIPE_TEST_SECRET_KEY`, `SUPABASE_URL`, and
+--coverage-alarm --json`, and saves the cursor and findings even when the job
+fails. It uses the same `STRIPE_TEST_SECRET_KEY`, `SUPABASE_URL`, and
 `SUPABASE_SERVICE_ROLE_KEY` secrets as the sweep. A pass that ends the list
-clears the cursor, and a failed workflow is the alert.
+clears the cursor, the job summary lists every finding with its owner and period
+end, and a failed workflow is the alert.
 
 The Stripe adapter creates a subscription-mode Checkout Session server-side with
 the exact amount, plan/owner metadata, and the checkout id as Stripe's idempotency

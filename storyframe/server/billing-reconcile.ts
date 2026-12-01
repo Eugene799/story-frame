@@ -80,6 +80,8 @@ export async function runBillingProviderReconciliation(input: {
   maxSubscriptions?: number;
   /** Provider cursor from a previous bounded run. */
   cursor?: string | null;
+  /** Findings carried from a previous partial pass. */
+  previousFindings?: BillingProviderOrphan[];
   now?: () => number;
 }): Promise<BillingProviderReconciliationReport> {
   const list = input.provider.listSubscriptions;
@@ -95,7 +97,12 @@ export async function runBillingProviderReconciliation(input: {
   const clock = input.now ?? (() => Date.now());
   const startedMs = clock();
   const startedAt = new Date(startedMs).toISOString();
-  const findings: BillingProviderOrphan[] = [];
+  const startedFromBeginning = (input.cursor ?? null) === null;
+  const knownFindings = new Map<string, BillingProviderOrphan>();
+  for (const finding of input.previousFindings ?? []) {
+    knownFindings.set(finding.providerSubscriptionId, { ...finding });
+  }
+  let seenFindingIds = new Set<string>();
   let scanned = 0;
   let linked = 0;
   let tombstoned = 0;
@@ -121,7 +128,8 @@ export async function runBillingProviderReconciliation(input: {
       linked = 0;
       tombstoned = 0;
       ignored = 0;
-      findings.length = 0;
+      // The abandoned attempt's sightings do not count for the restarted pass.
+      seenFindingIds = new Set<string>();
       continue;
     }
     if (page.subscriptions.length === 0) break;
@@ -157,13 +165,15 @@ export async function runBillingProviderReconciliation(input: {
         continue;
       }
       if (subscription.status === "active") {
-        findings.push({
+        const finding: BillingProviderOrphan = {
           providerSubscriptionId: subscription.providerSubscriptionId,
           status: "active",
           livemode: subscription.livemode,
           ownerId: subscription.ownerId,
           currentPeriodEnd: subscription.currentPeriodEnd,
-        });
+        };
+        knownFindings.set(finding.providerSubscriptionId, finding);
+        seenFindingIds.add(finding.providerSubscriptionId);
       } else {
         ignored += 1;
       }
@@ -178,6 +188,11 @@ export async function runBillingProviderReconciliation(input: {
     cursor = page.nextCursor;
   }
 
+  const findings = [...knownFindings.values()];
+  const finalFindings =
+    (startedFromBeginning || restarted) && nextCursor === null
+      ? findings.filter((finding) => seenFindingIds.has(finding.providerSubscriptionId))
+      : findings;
   const finishedMs = clock();
   return {
     checkedAt: startedAt,
@@ -187,7 +202,7 @@ export async function runBillingProviderReconciliation(input: {
     linked,
     tombstoned,
     ignored,
-    findings,
+    findings: finalFindings,
     nextCursor,
     restarted,
   };

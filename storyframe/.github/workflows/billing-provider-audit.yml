@@ -40,12 +40,25 @@ jobs:
           STRIPE_SECRET_KEY: ${{ secrets.STRIPE_TEST_SECRET_KEY }}
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
-        run: >-
-          npm run --silent audit:billing --
-          --provider-first
-          --json
-          --state-file .billing-provider-state.json
-          --coverage-alarm
+        run: |
+          set -o pipefail
+          npm run --silent audit:billing -- \
+            --provider-first \
+            --json \
+            --state-file .billing-provider-state.json \
+            --coverage-alarm | tee .billing-provider-report.json
+      - name: Summarize provider-first audit
+        if: always()
+        run: |
+          if [ -s .billing-provider-report.json ] && jq -e . .billing-provider-report.json >/dev/null 2>&1; then
+            {
+              echo "### Provider-first billing audit"
+              jq -r '"Scanned \(.counts.scanned), findings \(.counts.findings), cursor \(.nextCursor // "none"), restarted \(.restarted)"' .billing-provider-report.json
+              jq -r '.findings[]? | "- `\(.providerSubscriptionId)` owner=\(.ownerId // "none") period_end=\(.currentPeriodEnd // "unknown")"' .billing-provider-report.json
+            } >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "No provider-first report was produced." >> "$GITHUB_STEP_SUMMARY"
+          fi
       - name: Save provider cursor
         if: always() && hashFiles('.billing-provider-state.json') != ''
         uses: actions/cache/save@v4

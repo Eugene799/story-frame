@@ -11,6 +11,7 @@ import {
   formatBillingProviderReconciliation,
   formatBillingProviderReconciliationJson,
   runBillingProviderReconciliation,
+  type BillingProviderOrphan,
   type BillingProviderReconciliationReport,
 } from "../server/billing-reconcile";
 import { createStripeBillingProvider } from "../server/stripe-billing";
@@ -54,6 +55,20 @@ function reconcileReport(
     findings: [],
     nextCursor: null,
     restarted: false,
+    ...overrides,
+  };
+}
+
+function orphan(
+  providerSubscriptionId: string,
+  overrides: Partial<BillingProviderOrphan> = {},
+): BillingProviderOrphan {
+  return {
+    providerSubscriptionId,
+    status: "active",
+    livemode: false,
+    ownerId: OWNER_ID,
+    currentPeriodEnd: PERIOD_END,
     ...overrides,
   };
 }
@@ -211,6 +226,115 @@ describe("provider-first billing reconciliation", () => {
     expect(report).toMatchObject({ scanned: 2, nextCursor: null, findings: [], restarted: false });
     expect(formatBillingProviderReconciliation(report)).toContain("PASS no active provider");
     expect(billingProviderReconciliationExitCode(report)).toBe(0);
+  });
+
+  it("keeps carried findings on a resumed tail until a full pass clears them", async () => {
+    const pages = new Map<string, BillingProviderSubscriptionPage>([
+      ["sub_tail", page([summary("sub_tail")])],
+      ["START", page([summary("sub_tail")])],
+    ]);
+    const { provider, calls } = pagedProvider(pages);
+    const resumed = await runBillingProviderReconciliation({
+      store: reconcileStore(["sub_tail"]),
+      provider,
+      livemode: false,
+      limit: 10,
+      cursor: "sub_tail",
+      previousFindings: [orphan("sub_old")],
+    });
+
+    expect(resumed.findings.map((finding) => finding.providerSubscriptionId)).toEqual([
+      "sub_old",
+    ]);
+    expect(resumed.nextCursor).toBeNull();
+    expect(billingProviderReconciliationExitCode(resumed)).toBe(1);
+    expect(billingProviderReconciliationAlarm(resumed, { resumed: true })).toEqual([
+      "findings",
+    ]);
+
+    const full = await runBillingProviderReconciliation({
+      store: reconcileStore(["sub_tail"]),
+      provider,
+      livemode: false,
+      limit: 10,
+      previousFindings: resumed.findings,
+    });
+    expect(calls).toEqual(["sub_tail", null]);
+    expect(full.findings).toEqual([]);
+    expect(full.nextCursor).toBeNull();
+    expect(billingProviderReconciliationExitCode(full)).toBe(0);
+  });
+
+  it("keeps carried findings when a fresh pass stops at the cap", async () => {
+    const pages = new Map<string, BillingProviderSubscriptionPage>([
+      ["START", page([summary("sub_a"), summary("sub_b")], "sub_b")],
+    ]);
+    const { provider } = pagedProvider(pages);
+    const report = await runBillingProviderReconciliation({
+      store: reconcileStore(["sub_a", "sub_b"]),
+      provider,
+      livemode: false,
+      limit: 10,
+      maxSubscriptions: 1,
+      previousFindings: [orphan("sub_old")],
+    });
+
+    expect(report).toMatchObject({ scanned: 1, nextCursor: "sub_a" });
+    expect(report.findings.map((finding) => finding.providerSubscriptionId)).toEqual([
+      "sub_old",
+    ]);
+  });
+
+  it("updates a carried finding when a full pass sees it", async () => {
+    const { provider } = pagedProvider(
+      new Map([
+        [
+          "START",
+          page([
+            summary("sub_old", {
+              ownerId: null,
+              currentPeriodEnd: "2027-01-01T00:00:00.000Z",
+            }),
+          ]),
+        ],
+      ]),
+    );
+    const report = await runBillingProviderReconciliation({
+      store: reconcileStore(),
+      provider,
+      livemode: false,
+      limit: 10,
+      previousFindings: [orphan("sub_old")],
+    });
+
+    expect(report.findings).toEqual([
+      orphan("sub_old", { ownerId: null, currentPeriodEnd: "2027-01-01T00:00:00.000Z" }),
+    ]);
+  });
+
+  it("clears carried findings when a restart completes a full pass", async () => {
+    const calls: (string | null)[] = [];
+    const provider = {
+      name: "stripe",
+      async listSubscriptions(input: { cursor?: string | null } = {}) {
+        const cursor = input.cursor ?? null;
+        calls.push(cursor);
+        if (cursor === "sub_stale") throw new Error("No such subscription");
+        return page([summary("sub_linked")]);
+      },
+    } as unknown as BillingProvider;
+
+    const report = await runBillingProviderReconciliation({
+      store: reconcileStore(["sub_linked"]),
+      provider,
+      livemode: false,
+      limit: 10,
+      cursor: "sub_stale",
+      previousFindings: [orphan("sub_old")],
+    });
+
+    expect(calls).toEqual(["sub_stale", null]);
+    expect(report).toMatchObject({ restarted: true, scanned: 1, findings: [] });
   });
 
   it("restarts once from the beginning when a resumed cursor is rejected", async () => {

@@ -6,6 +6,7 @@ artifacts/
 *.log
 .billing-audit-state*
 .billing-provider-state*
+.billing-provider-report.json
 e2e-account-failure.png
 .DS_Store
 .env

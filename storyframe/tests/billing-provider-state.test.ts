@@ -2,7 +2,10 @@ import { mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import type { BillingProviderReconciliationReport } from "../server/billing-reconcile";
+import type {
+  BillingProviderOrphan,
+  BillingProviderReconciliationReport,
+} from "../server/billing-reconcile";
 import {
   nextBillingProviderCursorState,
   parseBillingProviderCursorState,
@@ -14,10 +17,22 @@ import {
 const CHECKED_AT = "2026-12-01T00:00:00.000Z";
 const OWNER_ID = "11111111-1111-4111-8111-111111111111";
 
+function finding(overrides: Partial<BillingProviderOrphan> = {}): BillingProviderOrphan {
+  return {
+    providerSubscriptionId: "sub_orphan",
+    status: "active",
+    livemode: false,
+    ownerId: OWNER_ID,
+    currentPeriodEnd: null,
+    ...overrides,
+  };
+}
+
 function state(overrides: Partial<BillingProviderCursorState> = {}): BillingProviderCursorState {
   return {
     version: 1,
     cursor: "sub_page_1",
+    findings: [],
     updatedAt: CHECKED_AT,
     ...overrides,
   };
@@ -54,11 +69,23 @@ afterEach(async () => {
 });
 
 describe("billing provider cursor state", () => {
-  it("parses a valid cursor state", () => {
-    expect(parseBillingProviderCursorState(state())).toEqual(state());
+  it("parses a valid cursor state with findings", () => {
+    expect(parseBillingProviderCursorState(state({ findings: [finding()] }))).toEqual(
+      state({ findings: [finding()] }),
+    );
     expect(parseBillingProviderCursorState(state({ cursor: null }))).toEqual(
       state({ cursor: null }),
     );
+  });
+
+  it("defaults missing findings to an empty list", () => {
+    expect(
+      parseBillingProviderCursorState({
+        version: 1,
+        cursor: "sub_page_1",
+        updatedAt: CHECKED_AT,
+      }),
+    ).toEqual(state());
   });
 
   it("rejects malformed state instead of silently restarting", () => {
@@ -71,6 +98,45 @@ describe("billing provider cursor state", () => {
     expect(() => parseBillingProviderCursorState({ ...state(), cursor: "x".repeat(256) })).toThrow(
       "cursor",
     );
+    expect(() => parseBillingProviderCursorState({ ...state(), findings: "nope" })).toThrow(
+      "findings",
+    );
+    expect(() => parseBillingProviderCursorState({ ...state(), findings: [null] })).toThrow(
+      "finding",
+    );
+    expect(() =>
+      parseBillingProviderCursorState({
+        ...state(),
+        findings: [{ ...finding(), status: "canceled" }],
+      }),
+    ).toThrow("status");
+    expect(() =>
+      parseBillingProviderCursorState({
+        ...state(),
+        findings: [{ ...finding(), providerSubscriptionId: "" }],
+      }),
+    ).toThrow("subscription id");
+    expect(() =>
+      parseBillingProviderCursorState({
+        ...state(),
+        findings: [{ ...finding(), livemode: "yes" }],
+      }),
+    ).toThrow("livemode");
+    expect(() =>
+      parseBillingProviderCursorState({
+        ...state(),
+        findings: [{ ...finding(), ownerId: 42 }],
+      }),
+    ).toThrow("ownerId");
+    expect(() =>
+      parseBillingProviderCursorState({
+        ...state(),
+        findings: [{ ...finding(), currentPeriodEnd: 42 }],
+      }),
+    ).toThrow("currentPeriodEnd");
+    expect(() =>
+      parseBillingProviderCursorState({ ...state(), findings: [finding(), finding()] }),
+    ).toThrow("unique");
     expect(() => parseBillingProviderCursorState({ ...state(), updatedAt: "not-a-time" })).toThrow(
       "updatedAt",
     );
@@ -88,14 +154,19 @@ describe("billing provider cursor state", () => {
     ).toThrow("cursor");
   });
 
-  it("advances or clears the cursor from the reconciliation itself", () => {
+  it("advances or clears the cursor while keeping findings", () => {
     expect(
       nextBillingProviderCursorState(
-        report({ nextCursor: "sub_page_1", finishedAt: "2026-12-01T01:00:00.000Z" }),
+        report({
+          nextCursor: "sub_page_1",
+          findings: [finding()],
+          finishedAt: "2026-12-01T01:00:00.000Z",
+        }),
       ),
     ).toEqual({
       version: 1,
       cursor: "sub_page_1",
+      findings: [finding()],
       updatedAt: "2026-12-01T01:00:00.000Z",
     });
 
@@ -106,17 +177,25 @@ describe("billing provider cursor state", () => {
     ).toEqual({
       version: 1,
       cursor: null,
+      findings: [],
       updatedAt: "2026-12-02T01:00:00.000Z",
     });
+
+    expect(
+      nextBillingProviderCursorState(
+        report({ nextCursor: null, findings: [finding()] }),
+      ),
+    ).toMatchObject({ cursor: null, findings: [finding()] });
   });
 
-  it("reads and atomically rewrites the state file", async () => {
+  it("reads and atomically rewrites findings with the state", async () => {
     const dir = await tempDir();
     const path = join(dir, "nested", "state.json");
     await expect(readBillingProviderCursorState(path)).resolves.toBeNull();
 
-    await writeBillingProviderCursorState(path, state());
-    await expect(readBillingProviderCursorState(path)).resolves.toEqual(state());
+    const withFinding = state({ findings: [finding()] });
+    await writeBillingProviderCursorState(path, withFinding);
+    await expect(readBillingProviderCursorState(path)).resolves.toEqual(withFinding);
     expect((await readdir(join(dir, "nested"))).sort()).toEqual(["state.json"]);
 
     await writeBillingProviderCursorState(path, state({ cursor: null }));
