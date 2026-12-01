@@ -4,6 +4,7 @@ dist-server/
 coverage/
 artifacts/
 *.log
+.billing-audit-state*
 e2e-account-failure.png
 .DS_Store
 .env

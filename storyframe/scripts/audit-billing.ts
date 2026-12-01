@@ -4,6 +4,7 @@ import { createSupabaseBillingStore } from "../server/billing";
 import {
   BILLING_AUDIT_USAGE,
   billingAuditExitCode,
+  billingAuditSweepAlarm,
   billingAuditSweepExitCode,
   formatBillingAudit,
   formatBillingAuditSweep,
@@ -14,6 +15,13 @@ import {
   stripeKeyMode,
   type BillingAuditArguments,
 } from "../server/billing-audit";
+import {
+  assertBillingAuditStateMatches,
+  nextBillingAuditState,
+  readBillingAuditState,
+  writeBillingAuditState,
+  type BillingAuditState,
+} from "../server/billing-audit-state";
 import { loadConfig } from "../server/config";
 import { createStripeBillingProvider } from "../server/stripe-billing";
 
@@ -77,6 +85,17 @@ if (!mode) {
   process.exit(2);
 }
 
+if (
+  request.mode === "sweep" &&
+  (request.coverageAlarm || request.stateFile !== null) &&
+  mode !== "test"
+) {
+  console.error(
+    "SKIP  The scheduled/resumable coverage audit is test-mode only; use a Stripe test key.",
+  );
+  process.exit(2);
+}
+
 // Checkout and webhook settings are intentionally not required: this command
 // only calls Stripe's read-only subscription endpoint.
 const provider = createStripeBillingProvider({
@@ -98,6 +117,21 @@ try {
     console.log(formatBillingAudit(report, request.ownerId));
     process.exitCode = billingAuditExitCode(report);
   } else {
+    let previousState: BillingAuditState | null = null;
+    if (request.stateFile) {
+      try {
+        previousState = await readBillingAuditState(request.stateFile);
+        if (previousState) assertBillingAuditStateMatches(previousState, provider.name, mode);
+      } catch (error) {
+        console.error(
+          `SKIP  ${
+            error instanceof Error ? error.message : "The billing audit state could not be read."
+          }`,
+        );
+        process.exit(2);
+      }
+    }
+
     const report = await runBillingAuditSweep({
       store,
       provider,
@@ -105,7 +139,7 @@ try {
       limit: request.limit,
       maxAccounts: request.maxAccounts,
       maxRuntimeMs: request.maxRuntimeMs,
-      after: request.after,
+      after: previousState ? previousState.after : request.after,
     });
     if (request.json) {
       // stdout stays one JSON object; the mode travels inside it.
@@ -114,7 +148,39 @@ try {
       console.log(`stripe mode: ${mode}`);
       console.log(formatBillingAuditSweep(report));
     }
-    process.exitCode = billingAuditSweepExitCode(report);
+
+    const alarm = request.coverageAlarm ? billingAuditSweepAlarm(report) : [];
+    if (alarm.length > 0) {
+      console.error(`ALARM  ${alarm.join("; ")}. Nothing was changed.`);
+    }
+    let exitCode: number = request.coverageAlarm
+      ? alarm.length > 0
+        ? 1
+        : 0
+      : billingAuditSweepExitCode(report);
+
+    if (request.stateFile) {
+      try {
+        await writeBillingAuditState(
+          request.stateFile,
+          nextBillingAuditState({
+            previous: previousState,
+            report,
+            provider: provider.name,
+            mode,
+            now: Date.now(),
+          }),
+        );
+      } catch (error) {
+        console.error(
+          `FAIL  The audit completed but its resume state could not be saved: ${
+            error instanceof Error ? error.message : "unknown error"
+          }`,
+        );
+        exitCode = 2;
+      }
+    }
+    process.exitCode = exitCode;
   }
 } catch (error) {
   // A failed check is not "clean": report it as a failure, never as drift-free.

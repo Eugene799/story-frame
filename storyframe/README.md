@@ -1367,7 +1367,22 @@ The sweep exits `1` when it finds drift, an account check fails, or a bound
 leaves rows unchecked. `--json` prints one object instead of the text report:
 the Stripe key mode, `counts` (`checked`, `clean`, `drifted`, `errors`),
 `failures` (drift differences or per-account errors), `nextOwnerId`, and
-`checkedAt`/`finishedAt`/`durationMs`. It never writes or repairs state.
+`checkedAt`/`finishedAt`/`durationMs`. It never writes or repairs billing state.
+
+A scheduled test-mode sweep lives in `.github/workflows/billing-audit.yml`. It
+runs daily at 07:23 UTC (and on demand), restores the previous cursor from the
+Actions cache, runs the sweep with `--state-file .billing-audit-state.json
+--coverage-alarm --json`, and saves the cursor even when the job fails. Set
+`STRIPE_TEST_SECRET_KEY`, `SUPABASE_URL`, and `SUPABASE_SERVICE_ROLE_KEY` as
+repository secrets; the scheduled/resumable run refuses a live key. The alarm exits `1`
+when the run finds drift, an account read fails, the sweep is incomplete (a
+cursor remains), or no accounts were checked, so a failed workflow is the
+alert. `--json` keeps stdout to one object; the `ALARM` line goes to stderr.
+The cursor file is Git-ignored; an evicted cache restarts from the first owner,
+which is safe but repeats work, and a pass that spans several runs reports
+incomplete until its final page. Run the same resumable check locally with
+`npm run audit:billing -- --all --state-file .billing-audit-state.json
+--coverage-alarm`.
 
 The Stripe adapter creates a subscription-mode Checkout Session server-side with
 the exact amount, plan/owner metadata, and the checkout id as Stripe's idempotency

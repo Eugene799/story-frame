@@ -8,6 +8,7 @@ import type { BillingProvider } from "../server/billing-provider";
 import { createStripeBillingProvider } from "../server/stripe-billing";
 import {
   billingAuditExitCode,
+  billingAuditSweepAlarm,
   billingAuditSweepExitCode,
   formatBillingAudit,
   formatBillingAuditSweep,
@@ -162,6 +163,8 @@ describe("billing drift audit arguments", () => {
       limit: 50,
       maxAccounts: 100,
       maxRuntimeMs: 300_000,
+      stateFile: null,
+      coverageAlarm: false,
       json: false,
     });
     expect(
@@ -182,7 +185,29 @@ describe("billing drift audit arguments", () => {
       limit: 10,
       maxAccounts: 25,
       maxRuntimeMs: 120_000,
+      stateFile: null,
+      coverageAlarm: false,
       json: true,
+    });
+  });
+
+  it("accepts a resumable coverage configuration", () => {
+    expect(
+      parseBillingAuditArguments([
+        "--all",
+        "--state-file",
+        ".billing-audit-state.json",
+        "--coverage-alarm",
+      ]),
+    ).toEqual({
+      mode: "sweep",
+      after: null,
+      limit: 50,
+      maxAccounts: 100,
+      maxRuntimeMs: 300_000,
+      stateFile: ".billing-audit-state.json",
+      coverageAlarm: true,
+      json: false,
     });
   });
 
@@ -227,6 +252,60 @@ describe("billing drift audit arguments", () => {
     expect(() => parseBillingAuditArguments(["--all", "--max-runtime", "1.5"])).toThrow(
       "whole number",
     );
+    expect(() => parseBillingAuditArguments(["--state-file", "state.json"])).toThrow(
+      "requires --all",
+    );
+    expect(() => parseBillingAuditArguments(["--coverage-alarm"])).toThrow("requires --all");
+    expect(() =>
+      parseBillingAuditArguments(["--all", "--state-file", "state.json", "--after", OWNER_ID]),
+    ).toThrow("cannot be combined");
+    expect(() =>
+      parseBillingAuditArguments(["--all", "--state-file", "a.json", "--state-file", "b.json"]),
+    ).toThrow("only be given once");
+    expect(() => parseBillingAuditArguments(["--all", "--coverage-alarm=1"])).toThrow(
+      "does not take a value",
+    );
+  });
+});
+
+describe("billing drift audit coverage alarm", () => {
+  const base = (): BillingAuditSweepReport => ({
+    checkedAt: CHECKED_AT,
+    finishedAt: CHECKED_AT,
+    durationMs: 0,
+    checked: 1,
+    clean: 1,
+    drifted: 0,
+    failed: 0,
+    entries: [],
+    nextOwnerId: null,
+  });
+
+  it("stays quiet for a clean, complete, non-empty run", () => {
+    expect(billingAuditSweepAlarm(base())).toEqual([]);
+  });
+
+  it("reports drift, errors, incomplete coverage, and an empty sweep", () => {
+    expect(billingAuditSweepAlarm({ ...base(), checked: 2, clean: 1, drifted: 1 })).toEqual([
+      "drift",
+    ]);
+    expect(billingAuditSweepAlarm({ ...base(), checked: 2, clean: 1, failed: 1 })).toEqual([
+      "errors",
+    ]);
+    expect(billingAuditSweepAlarm({ ...base(), nextOwnerId: OWNER_ID })).toEqual(["incomplete"]);
+    expect(billingAuditSweepAlarm({ ...base(), checked: 0, clean: 0 })).toEqual([
+      "no accounts checked",
+    ]);
+    expect(
+      billingAuditSweepAlarm({
+        ...base(),
+        checked: 0,
+        clean: 0,
+        drifted: 1,
+        failed: 1,
+        nextOwnerId: OWNER_ID,
+      }),
+    ).toEqual(["drift", "errors", "incomplete", "no accounts checked"]);
   });
 });
 

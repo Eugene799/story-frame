@@ -1,0 +1,55 @@
+name: Billing audit (test mode)
+
+on:
+  schedule:
+    # Daily at 07:23 UTC. The cursor resumes where the previous run stopped.
+    - cron: "23 7 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: billing-audit-test
+  cancel-in-progress: false
+
+jobs:
+  audit:
+    name: Read-only Stripe test-mode sweep
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - name: Restore sweep cursor
+        uses: actions/cache/restore@v4
+        with:
+          path: .billing-audit-state.json
+          key: billing-audit-state-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            billing-audit-state-
+      - name: Sweep test-mode subscriptions
+        env:
+          BILLING_PROVIDER: stripe
+          # Map a Stripe TEST key here. The coverage alarm refuses live keys.
+          STRIPE_SECRET_KEY: ${{ secrets.STRIPE_TEST_SECRET_KEY }}
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
+        run: >-
+          npm run --silent audit:billing --
+          --all
+          --max-runtime 240
+          --json
+          --state-file .billing-audit-state.json
+          --coverage-alarm
+      - name: Save sweep cursor
+        if: always()
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: .billing-audit-state.json
+          key: billing-audit-state-${{ github.run_id }}-${{ github.run_attempt }}

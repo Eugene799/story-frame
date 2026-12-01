@@ -10,7 +10,7 @@ import { DEFAULT_BILLING_PLANS } from "./billing-plans";
 
 export const BILLING_AUDIT_USAGE =
   "Usage: npm run audit:billing -- --owner <uuid>\n" +
-  "       npm run audit:billing -- --all [--limit <n>] [--max-accounts <n>] [--max-runtime <seconds>] [--after <uuid>] [--json]";
+  "       npm run audit:billing -- --all [--limit <n>] [--max-accounts <n>] [--max-runtime <seconds>] [--after <uuid>] [--state-file <path>] [--coverage-alarm] [--json]";
 
 const OWNER_ID_PATTERN =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -32,6 +32,8 @@ export type BillingAuditArguments =
       limit: number;
       maxAccounts: number;
       maxRuntimeMs: number;
+      stateFile: string | null;
+      coverageAlarm: boolean;
       json: boolean;
     };
 
@@ -69,7 +71,7 @@ export function parseBillingAuditArguments(argv: string[]): BillingAuditArgument
     const equals = argument.indexOf("=");
     const name = equals < 0 ? argument : argument.slice(0, equals);
     const inline = equals < 0 ? undefined : argument.slice(equals + 1);
-    if (name === "--all" || name === "--json") {
+    if (name === "--all" || name === "--json" || name === "--coverage-alarm") {
       if (inline !== undefined) throw new Error(`${name} does not take a value.`);
       if (flags.has(name)) throw new Error(`${name} may only be given once.`);
       flags.add(name);
@@ -80,7 +82,8 @@ export function parseBillingAuditArguments(argv: string[]): BillingAuditArgument
       name !== "--after" &&
       name !== "--limit" &&
       name !== "--max-accounts" &&
-      name !== "--max-runtime"
+      name !== "--max-runtime" &&
+      name !== "--state-file"
     ) {
       throw new Error(`Unknown argument "${argument}".`);
     }
@@ -99,6 +102,7 @@ export function parseBillingAuditArguments(argv: string[]): BillingAuditArgument
 
   const all = flags.has("--all");
   const json = flags.has("--json");
+  const coverageAlarm = flags.has("--coverage-alarm");
   const owner = values.get("--owner");
   if (all && owner !== undefined) throw new Error("--owner and --all cannot be combined.");
   if (!all) {
@@ -106,12 +110,17 @@ export function parseBillingAuditArguments(argv: string[]): BillingAuditArgument
     if (values.has("--limit")) throw new Error("--limit requires --all.");
     if (values.has("--max-accounts")) throw new Error("--max-accounts requires --all.");
     if (values.has("--max-runtime")) throw new Error("--max-runtime requires --all.");
+    if (values.has("--state-file")) throw new Error("--state-file requires --all.");
+    if (coverageAlarm) throw new Error("--coverage-alarm requires --all.");
     if (json) throw new Error("--json requires --all.");
     if (owner === undefined) throw new Error("--owner or --all is required.");
     return { mode: "owner", ownerId: accountId("--owner", owner) };
   }
 
   const after = values.get("--after");
+  if (values.has("--state-file") && after !== undefined) {
+    throw new Error("--state-file manages the sweep cursor and cannot be combined with --after.");
+  }
   return {
     mode: "sweep",
     after: after === undefined ? null : accountId("--after", after),
@@ -129,6 +138,8 @@ export function parseBillingAuditArguments(argv: string[]): BillingAuditArgument
         DEFAULT_MAX_RUNTIME_SECONDS,
         MAX_RUNTIME_SECONDS,
       ) * 1000,
+    stateFile: values.get("--state-file") ?? null,
+    coverageAlarm,
     json,
   };
 }
@@ -212,6 +223,16 @@ export interface BillingAuditSweepReport {
 /** Exit 0 only when every subscription in the sweep was checked clean. */
 export function billingAuditSweepExitCode(report: BillingAuditSweepReport): 0 | 1 {
   return report.drifted > 0 || report.failed > 0 || report.nextOwnerId !== null ? 1 : 0;
+}
+
+/** Reasons a scheduled coverage alarm should fire for this sweep report. */
+export function billingAuditSweepAlarm(report: BillingAuditSweepReport): string[] {
+  const reasons: string[] = [];
+  if (report.drifted > 0) reasons.push("drift");
+  if (report.failed > 0) reasons.push("errors");
+  if (report.nextOwnerId !== null) reasons.push("incomplete");
+  if (report.checked === 0) reasons.push("no accounts checked");
+  return reasons;
 }
 
 /** Compact sweep output: counts, failures only, and the resume cursor. */
