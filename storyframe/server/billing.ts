@@ -88,8 +88,37 @@ export interface BillingSubscriptionDrift {
   differences: BillingDriftDifference[];
 }
 
+/** A read-only keyset page of subscriptions for an operator sweep. */
+export interface BillingSubscriptionPage {
+  /** Rows ordered by ascending owner id. */
+  rows: BillingSubscriptionRow[];
+  /**
+   * Pass back as `after` to read the next page. A page shorter than the
+   * requested limit is the last page; a full page always returns a cursor, so
+   * an exact multiple ends with one empty page.
+   */
+  nextOwnerId: string | null;
+}
+
+export interface BillingSubscriptionPageRequest {
+  /** Owner id of the last row on the previous page. */
+  after?: string;
+  /** Page size, 1-200. Defaults to 50. */
+  limit?: number;
+  /** Only rows for this provider, e.g. `stripe`. */
+  provider?: string;
+  /** Only rows for this provider mode. */
+  livemode?: boolean;
+}
+
 export interface BillingStore {
   getSubscription(ownerId: string): Promise<BillingSubscriptionRow | null>;
+  /**
+   * Read-only enumeration ordered by owner id. Rows from another provider or
+   * mode are filtered at the source, so a single-provider check never compares
+   * local state that belongs to a different provider or mode.
+   */
+  listSubscriptions(input?: BillingSubscriptionPageRequest): Promise<BillingSubscriptionPage>;
   findSubscriptionByProviderId(providerSubscriptionId: string): Promise<BillingSubscriptionRow | null>;
   findCheckout(ownerId: string, checkoutId: string): Promise<BillingCheckoutRow | null>;
   findCheckoutByKey(ownerId: string, idempotencyKey: string): Promise<BillingCheckoutRow | null>;
@@ -245,6 +274,42 @@ function subscriptionRow(raw: Record<string, unknown>): BillingSubscriptionRow {
   };
 }
 
+const SUBSCRIPTION_PAGE_LIMIT = 50;
+const SUBSCRIPTION_PAGE_MAX = 200;
+const OWNER_ID_PATTERN =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/** Validates a page request before any read and builds its PostgREST filters. */
+function subscriptionPageRequest(input: BillingSubscriptionPageRequest): {
+  limit: number;
+  filters: Record<string, string>;
+} {
+  const limit = input.limit ?? SUBSCRIPTION_PAGE_LIMIT;
+  if (!Number.isInteger(limit) || limit < 1 || limit > SUBSCRIPTION_PAGE_MAX) {
+    throw new ApiError(
+      400,
+      "INVALID_BILLING_PAGE",
+      `The subscription page limit must be a whole number from 1 to ${SUBSCRIPTION_PAGE_MAX}.`,
+    );
+  }
+  const filters: Record<string, string> = {};
+  if (input.after !== undefined) {
+    if (!OWNER_ID_PATTERN.test(input.after)) {
+      throw new ApiError(400, "INVALID_BILLING_PAGE", "The subscription page cursor must be an owner id.");
+    }
+    filters.owner_id = `gt.${input.after.toLowerCase()}`;
+  }
+  if (input.provider !== undefined) {
+    const provider = input.provider.trim();
+    if (provider.length === 0 || provider.length > 64) {
+      throw new ApiError(400, "INVALID_BILLING_PAGE", "The subscription provider filter must be 1 to 64 characters.");
+    }
+    filters.provider = `eq.${provider}`;
+  }
+  if (input.livemode !== undefined) filters.livemode = `eq.${input.livemode}`;
+  return { limit, filters };
+}
+
 function checkoutRow(raw: Record<string, unknown>): BillingCheckoutRow {
   const planId = text(raw, "plan_id");
   if (planId !== "creator" && planId !== "pro" && planId !== "studio") {
@@ -337,6 +402,28 @@ export function createSupabaseBillingStore(input: {
         ),
       );
       return found[0] ? subscriptionRow(found[0]) : null;
+    },
+
+    async listSubscriptions(input = {}) {
+      const { limit, filters } = subscriptionPageRequest(input);
+      const found = rows(
+        await request(
+          table("billing_subscriptions", {
+            select: subscriptionColumns,
+            order: "owner_id.asc",
+            limit: String(limit),
+            ...filters,
+          }),
+          { headers: readHeaders },
+          "the subscription page read",
+        ),
+      );
+      const pageRows = found.map(subscriptionRow);
+      const last = pageRows.at(-1);
+      return {
+        rows: pageRows,
+        nextOwnerId: pageRows.length === limit && last ? last.ownerId : null,
+      };
     },
 
     async findSubscriptionByProviderId(providerSubscriptionId) {

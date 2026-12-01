@@ -853,6 +853,7 @@ describe("billing webhook concurrency", () => {
         return false;
       }),
       markEventProcessed: vi.fn(async () => undefined),
+      listSubscriptions: vi.fn(async () => ({ rows: [], nextOwnerId: null })),
       renderCreditsSince: vi.fn(async () => 0),
     };
     const service = createBillingService({
@@ -927,6 +928,7 @@ describe("billing webhook concurrency", () => {
       claimEvent: vi.fn(async () => true),
       eventProcessed: vi.fn(async () => false),
       markEventProcessed: vi.fn(async () => undefined),
+      listSubscriptions: vi.fn(async () => ({ rows: [], nextOwnerId: null })),
       renderCreditsSince: vi.fn(async () => 0),
     };
     const service = createBillingService({
@@ -1125,6 +1127,7 @@ describe("billing entitlement guards", () => {
       claimEvent: vi.fn(async () => false),
       eventProcessed: vi.fn(async () => false),
       markEventProcessed: vi.fn(async () => undefined),
+      listSubscriptions: vi.fn(async () => ({ rows: [], nextOwnerId: null })),
       renderCreditsSince: vi.fn(async () => used),
     };
   }
@@ -1200,6 +1203,146 @@ describe("billing usage metering", () => {
       await expect(
         store.renderCreditsSince(USER_A.id, "2026-11-01T00:00:00.000Z"),
       ).resolves.toBe(500);
+    } finally {
+      await supabase.close();
+    }
+  });
+});
+
+describe("billing subscription enumeration", () => {
+  function subscription(
+    ownerId: string,
+    overrides: Record<string, unknown> = {},
+  ): Record<string, unknown> {
+    return {
+      owner_id: ownerId,
+      plan_id: "creator",
+      term: "month",
+      status: "active",
+      seats: 1,
+      current_period_start: "2026-11-01T00:00:00.000Z",
+      current_period_end: "2026-12-01T00:00:00.000Z",
+      cancel_at_period_end: false,
+      provider: "stripe",
+      livemode: false,
+      provider_customer_id: null,
+      provider_subscription_id: `sub_${ownerId}`,
+      created_at: "2026-11-01T00:00:00.000Z",
+      updated_at: "2026-11-01T00:00:00.000Z",
+      ...overrides,
+    };
+  }
+
+  function storeFor(url: string) {
+    return createSupabaseBillingStore({
+      url,
+      serviceRoleKey: SERVICE_ROLE_KEY,
+      timeoutMs: 1_000,
+    });
+  }
+
+  it("pages by owner id without gaps or repeats", async () => {
+    const supabase = await startFakeSupabase();
+    try {
+      // Inserted out of order: page order must come from the cursor, not storage order.
+      const owners = [
+        "00000000-0000-4000-8000-00000000000e",
+        "00000000-0000-4000-8000-000000000002",
+        "00000000-0000-4000-8000-00000000000a",
+        "00000000-0000-4000-8000-000000000001",
+        "00000000-0000-4000-8000-000000000007",
+      ];
+      for (const owner of owners) supabase.billingSubscriptions.push(subscription(owner));
+      const store = storeFor(supabase.url);
+      const expected = [...owners].sort();
+
+      const first = await store.listSubscriptions({ limit: 2 });
+      expect(first.rows.map((row) => row.ownerId)).toEqual(expected.slice(0, 2));
+      expect(first.nextOwnerId).toBe(expected[1]);
+
+      const second = await store.listSubscriptions({ after: first.nextOwnerId!, limit: 2 });
+      expect(second.rows.map((row) => row.ownerId)).toEqual(expected.slice(2, 4));
+      expect(second.nextOwnerId).toBe(expected[3]);
+
+      const last = await store.listSubscriptions({ after: second.nextOwnerId!, limit: 2 });
+      expect(last.rows.map((row) => row.ownerId)).toEqual(expected.slice(4));
+      expect(last.nextOwnerId).toBeNull();
+    } finally {
+      await supabase.close();
+    }
+  });
+
+  it("hands out a cursor on a full page and an empty page after it", async () => {
+    const supabase = await startFakeSupabase();
+    try {
+      const owners = [
+        "00000000-0000-4000-8000-000000000004",
+        "00000000-0000-4000-8000-000000000003",
+        "00000000-0000-4000-8000-000000000002",
+        "00000000-0000-4000-8000-000000000001",
+      ];
+      for (const owner of owners) supabase.billingSubscriptions.push(subscription(owner));
+      const store = storeFor(supabase.url);
+      const expected = [...owners].sort();
+
+      const first = await store.listSubscriptions({ limit: 2 });
+      const second = await store.listSubscriptions({ after: first.nextOwnerId!, limit: 2 });
+      expect(second.rows.map((row) => row.ownerId)).toEqual(expected.slice(2));
+      expect(second.nextOwnerId).toBe(expected[3]);
+
+      const empty = await store.listSubscriptions({ after: second.nextOwnerId!, limit: 2 });
+      expect(empty.rows).toEqual([]);
+      expect(empty.nextOwnerId).toBeNull();
+    } finally {
+      await supabase.close();
+    }
+  });
+
+  it("filters a page by provider and provider mode", async () => {
+    const supabase = await startFakeSupabase();
+    try {
+      const live = "00000000-0000-4000-8000-0000000000a1";
+      const test = "00000000-0000-4000-8000-0000000000a2";
+      const fake = "00000000-0000-4000-8000-0000000000a3";
+      supabase.billingSubscriptions.push(
+        subscription(live, { livemode: true }),
+        subscription(test),
+        subscription(fake, { provider: "fake" }),
+      );
+      const store = storeFor(supabase.url);
+
+      const livePage = await store.listSubscriptions({ provider: "stripe", livemode: true });
+      expect(livePage.rows.map((row) => row.ownerId)).toEqual([live]);
+      expect(livePage.rows[0]).toMatchObject({ provider: "stripe", livemode: true });
+
+      const testPage = await store.listSubscriptions({ provider: "stripe", livemode: false });
+      expect(testPage.rows.map((row) => row.ownerId)).toEqual([test]);
+
+      await expect(store.listSubscriptions({ provider: "fake", livemode: true })).resolves.toEqual({
+        rows: [],
+        nextOwnerId: null,
+      });
+    } finally {
+      await supabase.close();
+    }
+  });
+
+  it("rejects an invalid page request before reading", async () => {
+    const supabase = await startFakeSupabase();
+    try {
+      const store = storeFor(supabase.url);
+      for (const input of [
+        { after: "not-an-owner-id" },
+        { limit: 0 },
+        { limit: 201 },
+        { limit: 1.5 },
+        { provider: "   " },
+      ]) {
+        await expect(store.listSubscriptions(input)).rejects.toMatchObject({
+          status: 400,
+          code: "INVALID_BILLING_PAGE",
+        });
+      }
     } finally {
       await supabase.close();
     }

@@ -61,6 +61,7 @@ function subscriptionRow(overrides: Partial<SubscriptionRow> = {}): Subscription
 function emptyStore(row: SubscriptionRow | null): BillingStore {
   return {
     getSubscription: vi.fn(async () => row),
+    listSubscriptions: vi.fn(async () => ({ rows: [], nextOwnerId: null })),
     findSubscriptionByProviderId: vi.fn(async () => null),
     findCheckout: vi.fn(async () => null),
     findCheckoutByKey: vi.fn(async () => null),

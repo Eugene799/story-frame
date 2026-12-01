@@ -2055,7 +2055,15 @@ export async function startFakeSupabase(
             }
             let rows = data.filter(matches);
             const order = url.searchParams.get("order");
-            if (order === "position.asc") {
+            if (order === "owner_id.asc") {
+              // UUID columns compare bytewise; canonical lowercase strings sort
+              // in the same order as the `gt.` cursor the billing store uses.
+              rows = rows.slice().sort((a, b) => {
+                const left = String(a.owner_id);
+                const right = String(b.owner_id);
+                return left < right ? -1 : left > right ? 1 : 0;
+              });
+            } else if (order === "position.asc") {
               rows = rows.slice().sort((a, b) => Number(a.position) - Number(b.position));
             } else if (order === "created_at.asc") {
               rows = rows.slice().sort((a, b) => String(a.created_at).localeCompare(String(b.created_at)));
