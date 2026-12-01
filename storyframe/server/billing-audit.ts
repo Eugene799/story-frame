@@ -10,7 +10,7 @@ import { DEFAULT_BILLING_PLANS } from "./billing-plans";
 
 export const BILLING_AUDIT_USAGE =
   "Usage: npm run audit:billing -- --owner <uuid>\n" +
-  "       npm run audit:billing -- --all [--limit <n>] [--max-accounts <n>] [--after <uuid>] [--json]";
+  "       npm run audit:billing -- --all [--limit <n>] [--max-accounts <n>] [--max-runtime <seconds>] [--after <uuid>] [--json]";
 
 const OWNER_ID_PATTERN =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -19,12 +19,21 @@ const DEFAULT_PAGE_SIZE = 50;
 const MAX_PAGE_SIZE = 200;
 const DEFAULT_MAX_ACCOUNTS = 100;
 const MAX_ACCOUNTS = 1000;
+const DEFAULT_MAX_RUNTIME_SECONDS = 300;
+const MAX_RUNTIME_SECONDS = 3600;
 
 type StripeKeyMode = "test" | "live";
 
 export type BillingAuditArguments =
   | { mode: "owner"; ownerId: string }
-  | { mode: "sweep"; after: string | null; limit: number; maxAccounts: number; json: boolean };
+  | {
+      mode: "sweep";
+      after: string | null;
+      limit: number;
+      maxAccounts: number;
+      maxRuntimeMs: number;
+      json: boolean;
+    };
 
 /** Rejects publishable/invalid keys before the CLI makes a Stripe request. */
 export function stripeKeyMode(secretKey: string): StripeKeyMode | null {
@@ -66,7 +75,13 @@ export function parseBillingAuditArguments(argv: string[]): BillingAuditArgument
       flags.add(name);
       continue;
     }
-    if (name !== "--owner" && name !== "--after" && name !== "--limit" && name !== "--max-accounts") {
+    if (
+      name !== "--owner" &&
+      name !== "--after" &&
+      name !== "--limit" &&
+      name !== "--max-accounts" &&
+      name !== "--max-runtime"
+    ) {
       throw new Error(`Unknown argument "${argument}".`);
     }
     if (values.has(name)) throw new Error(`${name} may only be given once.`);
@@ -90,6 +105,7 @@ export function parseBillingAuditArguments(argv: string[]): BillingAuditArgument
     if (values.has("--after")) throw new Error("--after requires --all.");
     if (values.has("--limit")) throw new Error("--limit requires --all.");
     if (values.has("--max-accounts")) throw new Error("--max-accounts requires --all.");
+    if (values.has("--max-runtime")) throw new Error("--max-runtime requires --all.");
     if (json) throw new Error("--json requires --all.");
     if (owner === undefined) throw new Error("--owner or --all is required.");
     return { mode: "owner", ownerId: accountId("--owner", owner) };
@@ -106,6 +122,13 @@ export function parseBillingAuditArguments(argv: string[]): BillingAuditArgument
       DEFAULT_MAX_ACCOUNTS,
       MAX_ACCOUNTS,
     ),
+    maxRuntimeMs:
+      wholeNumber(
+        "--max-runtime",
+        values.get("--max-runtime"),
+        DEFAULT_MAX_RUNTIME_SECONDS,
+        MAX_RUNTIME_SECONDS,
+      ) * 1000,
     json,
   };
 }
@@ -212,7 +235,7 @@ export function formatBillingAuditSweep(report: BillingAuditSweepReport): string
   }
   if (report.nextOwnerId !== null) {
     lines.push(
-      `INCOMPLETE  stopped at the account limit; resume with --all --after ${report.nextOwnerId}. Nothing was changed.`,
+      `INCOMPLETE  stopped before the end; resume with --all --after ${report.nextOwnerId}. Nothing was changed.`,
     );
   } else if (report.drifted === 0 && report.failed === 0) {
     lines.push(
@@ -281,7 +304,9 @@ function auditService(input: {
 /**
  * Reads one provider/mode page at a time and audits each account in isolation:
  * a failed read is recorded and the sweep continues with the next account.
- * Nothing is written, and the run stops at `maxAccounts`.
+ * Nothing is written, and the run stops at `maxAccounts` or at the
+ * `maxRuntimeMs` wall-clock budget, checked between accounts so a provider
+ * call is never cut off and the last checked owner is a resume cursor.
  */
 export async function runBillingAuditSweep(input: {
   store: BillingStore;
@@ -290,12 +315,21 @@ export async function runBillingAuditSweep(input: {
   livemode: boolean;
   limit: number;
   maxAccounts: number;
+  /** Wall-clock budget in milliseconds; defaults to five minutes. */
+  maxRuntimeMs?: number;
   after?: string | null;
   now?: () => number;
 }): Promise<BillingAuditSweepReport> {
   const limit = boundedWholeNumber("limit", input.limit, MAX_PAGE_SIZE);
   const maxAccounts = boundedWholeNumber("maxAccounts", input.maxAccounts, MAX_ACCOUNTS);
-  const startedMs = input.now?.() ?? Date.now();
+  const maxRuntimeMs = boundedWholeNumber(
+    "maxRuntimeMs",
+    input.maxRuntimeMs ?? DEFAULT_MAX_RUNTIME_SECONDS * 1000,
+    MAX_RUNTIME_SECONDS * 1000,
+  );
+  const clock = input.now ?? (() => Date.now());
+  const startedMs = clock();
+  const deadlineMs = startedMs + maxRuntimeMs;
   const startedAt = new Date(startedMs).toISOString();
   const service = auditService({ store: input.store, provider: input.provider, now: input.now });
   const entries: BillingAuditSweepEntry[] = [];
@@ -305,6 +339,8 @@ export async function runBillingAuditSweep(input: {
   let failed = 0;
   let after = input.after ?? null;
   let nextOwnerId: string | null = null;
+  let lastCheckedOwnerId: string | null = null;
+  let stoppedByRuntime = false;
 
   for (;;) {
     const page = await input.store.listSubscriptions({
@@ -317,7 +353,12 @@ export async function runBillingAuditSweep(input: {
 
     const rows = page.rows.slice(0, maxAccounts - checked);
     for (const row of rows) {
+      if (checked > 0 && clock() >= deadlineMs) {
+        stoppedByRuntime = true;
+        break;
+      }
       checked += 1;
+      lastCheckedOwnerId = row.ownerId;
       try {
         const report = await service.checkSubscriptionDrift(row.ownerId);
         if (report.drift) {
@@ -336,6 +377,12 @@ export async function runBillingAuditSweep(input: {
       }
     }
 
+    if (stoppedByRuntime) {
+      // The deadline is only checked between accounts, so the last checked
+      // owner is both fully audited and the correct resume cursor.
+      nextOwnerId = lastCheckedOwnerId;
+      break;
+    }
     if (rows.length < page.rows.length) {
       // The account limit stopped this page partway through, so the row after
       // the last one checked is the resume cursor.
@@ -358,7 +405,7 @@ export async function runBillingAuditSweep(input: {
     }
   }
 
-  const finishedMs = input.now?.() ?? Date.now();
+  const finishedMs = clock();
   return {
     checkedAt: startedAt,
     finishedAt: new Date(finishedMs).toISOString(),

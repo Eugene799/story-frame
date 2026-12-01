@@ -104,6 +104,7 @@ try {
       livemode: mode === "live",
       limit: request.limit,
       maxAccounts: request.maxAccounts,
+      maxRuntimeMs: request.maxRuntimeMs,
       after: request.after,
     });
     if (request.json) {

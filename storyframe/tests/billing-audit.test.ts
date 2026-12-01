@@ -161,6 +161,7 @@ describe("billing drift audit arguments", () => {
       after: null,
       limit: 50,
       maxAccounts: 100,
+      maxRuntimeMs: 300_000,
       json: false,
     });
     expect(
@@ -169,11 +170,20 @@ describe("billing drift audit arguments", () => {
         "--limit",
         "10",
         "--max-accounts=25",
+        "--max-runtime",
+        "120",
         "--after",
         OWNER_ID,
         "--json",
       ]),
-    ).toEqual({ mode: "sweep", after: OWNER_ID, limit: 10, maxAccounts: 25, json: true });
+    ).toEqual({
+      mode: "sweep",
+      after: OWNER_ID,
+      limit: 10,
+      maxAccounts: 25,
+      maxRuntimeMs: 120_000,
+      json: true,
+    });
   });
 
   it("rejects missing, duplicate, unknown, and malformed arguments", () => {
@@ -206,6 +216,16 @@ describe("billing drift audit arguments", () => {
     );
     expect(() => parseBillingAuditArguments(["--all", "--json=1"])).toThrow(
       "does not take a value",
+    );
+    expect(() => parseBillingAuditArguments(["--max-runtime", "60"])).toThrow("requires --all");
+    expect(() => parseBillingAuditArguments(["--all", "--max-runtime", "0"])).toThrow(
+      "1 to 3600",
+    );
+    expect(() => parseBillingAuditArguments(["--all", "--max-runtime", "3601"])).toThrow(
+      "1 to 3600",
+    );
+    expect(() => parseBillingAuditArguments(["--all", "--max-runtime", "1.5"])).toThrow(
+      "whole number",
     );
   });
 });
@@ -337,6 +357,54 @@ describe("billing drift audit sweep", () => {
       finishedAt: new Date(startedMs + 1500).toISOString(),
       durationMs: 1500,
     });
+  });
+
+  it("stops cleanly at the wall-clock budget and resumes from that cursor", async () => {
+    const rows = OWNERS.slice(0, 3).map((owner) => row(owner));
+    const startedMs = Date.parse(CHECKED_AT);
+    let now = startedMs;
+    const base = providerFor(rows);
+    const slowProvider: BillingProvider = {
+      ...base,
+      async retrieveSubscription(id) {
+        const result = await base.retrieveSubscription!(id);
+        // The first provider read consumes the whole budget.
+        now += 2_000;
+        return result;
+      },
+    };
+
+    const first = await runBillingAuditSweep({
+      store: sweepStore(rows).store,
+      provider: slowProvider,
+      livemode: false,
+      limit: 10,
+      maxAccounts: 10,
+      maxRuntimeMs: 1_000,
+      now: () => now,
+    });
+
+    expect(first).toMatchObject({
+      checked: 1,
+      clean: 1,
+      nextOwnerId: OWNERS[0],
+      durationMs: 2_000,
+    });
+    expect(billingAuditSweepExitCode(first)).toBe(1);
+    expect(formatBillingAuditSweep(first)).toContain(`--all --after ${OWNERS[0]}`);
+
+    const resumed = await runBillingAuditSweep({
+      store: sweepStore(rows).store,
+      provider: providerFor(rows),
+      livemode: false,
+      limit: 10,
+      maxAccounts: 10,
+      after: first.nextOwnerId,
+      maxRuntimeMs: 60_000,
+      now: () => startedMs,
+    });
+    expect(resumed).toMatchObject({ checked: 2, clean: 2, nextOwnerId: null });
+    expect(billingAuditSweepExitCode(resumed)).toBe(0);
   });
 
   it("survives a transient Stripe 429 while sweeping", async () => {
@@ -480,6 +548,12 @@ describe("billing drift audit sweep", () => {
     await expect(
       runBillingAuditSweep({ ...base, limit: 2, maxAccounts: 1001 }),
     ).rejects.toThrow("maxAccounts must be a whole number from 1 to 1000");
+    await expect(
+      runBillingAuditSweep({ ...base, limit: 2, maxAccounts: 10, maxRuntimeMs: 0 }),
+    ).rejects.toThrow("maxRuntimeMs must be a whole number");
+    await expect(
+      runBillingAuditSweep({ ...base, limit: 2, maxAccounts: 10, maxRuntimeMs: 3_600_001 }),
+    ).rejects.toThrow("maxRuntimeMs must be a whole number");
     expect(listSubscriptions).not.toHaveBeenCalled();
   });
 
