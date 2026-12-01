@@ -37,9 +37,16 @@ async function seed(app: TestApp): Promise<DiscoveryStateResponse> {
     body: JSON.stringify(PREFERENCES),
   });
   expect(saved.status).toBe(200);
-  const response = await apiRequest(app.url, "/api/studio/discover");
-  expect(response.status).toBe(200);
-  return (await response.json()) as DiscoveryStateResponse;
+  return refresh(app);
+}
+
+function refresh(app: TestApp): Promise<DiscoveryStateResponse> {
+  return apiRequest(app.url, "/api/studio/discover/refresh?format=short", { method: "POST" }).then(
+    async (response) => {
+      expect(response.status).toBe(200);
+      return (await response.json()) as DiscoveryStateResponse;
+    },
+  );
 }
 
 function discover(app: TestApp): Promise<DiscoveryStateResponse> {
@@ -71,17 +78,21 @@ describe("discovery evidence expiry and demo labels", () => {
     const expiredAt = new Date(Date.now() - 60_000).toISOString();
     for (const row of stored) row.data.expiresAt = expiredAt;
 
-    const second = await discover(app);
+    const waiting = await discover(app);
+    expect(waiting.needsBatch).toBe(true);
+    expect(waiting.ideas).toHaveLength(0);
+    expect(waiting.evidence).toHaveLength(0);
+    // GET is read-only: it does not create a replacement batch.
+    expect(rows(app, "idea_batch")).toHaveLength(1);
 
+    const second = await refresh(app);
+    expect(second.needsBatch).toBe(false);
     expect(second.evidence.length).toBeGreaterThan(0);
     expect(second.evidence.every((item) => Date.parse(item.expiresAt) > Date.now())).toBe(true);
     // The same deterministic source ids were refreshed in place, not duplicated.
     expect(rows(app, "evidence")).toHaveLength(stored.length);
     expect(second.evidence.some((item) => first.evidence.some((old) => old.id === item.id))).toBe(true);
-
-    const batches = rows(app, "idea_batch");
-    expect(batches).toHaveLength(2);
-    expect(batches.filter((row) => row.data.stale === true)).toHaveLength(1);
+    expect(rows(app, "idea_batch")).toHaveLength(2);
   });
 
   it("computes state.demo from stored idea and evidence flags", async () => {
@@ -124,12 +135,12 @@ describe("discovery evidence expiry and demo labels", () => {
     delete stored[0]!.data.expiresAt;
     stored[1]!.data.expiresAt = "not-a-date";
 
-    const next = await discover(app);
+    const waiting = await discover(app);
+    expect(waiting.needsBatch).toBe(true);
+    const next = await refresh(app);
     expect(next.evidence.length).toBeGreaterThan(0);
     expect(next.evidence.every((item) => Date.parse(item.expiresAt) > Date.now())).toBe(true);
-    expect(
-      rows(app, "idea_batch").filter((row) => row.data.stale === true),
-    ).toHaveLength(1);
+    expect(rows(app, "idea_batch")).toHaveLength(2);
   });
 
   it("refuses to replace when a cited evidence row is missing", async () => {

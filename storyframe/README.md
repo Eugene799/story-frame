@@ -1568,7 +1568,9 @@ for comments and exact-fingerprint approval.
   the fake bundle and swaps in live evidence only when
   `YOUTUBE_DISCOVERY_MODE=live`, an `AIza` Data API key, and the Supabase ledger
   configuration all exist. A `live` request that falls back logs one reason-only
-  startup warning. No `AIza` key exists, so every card stays demo-labeled.
+  startup warning. `GET /api/studio/discover` is read-only; an absent or expired
+  batch returns `needsBatch` and waits for the explicit refresh route. No `AIza`
+  key exists, so every card stays demo-labeled.
 
 Migrations 24–34 and 41 (the YouTube quota ledger) remain **local/unapplied**;
 migrations 35–40 are applied. Phase 17

@@ -274,9 +274,12 @@ export function StudioPanel({ getAccessToken, onBusyChange, onProjectCreated }: 
     await withBusy(async () => {
       const token = await getAccessToken();
       await putDiscoveryPreferences(token, preferences);
-      await loadDiscovery();
+      // Saving is an explicit action, so the paid batch is created through the
+      // refresh route rather than the read-only discovery GET.
+      const state = await refreshDiscovery(token, format);
+      setDiscovery(state);
       setEditingPreferences(false);
-      setNotice("Preferences saved. Pending cards from the previous niche are invalidated; saved ideas remain.");
+      setNotice("Preferences saved. New ideas generated; saved ideas remain.");
     });
   }
 

@@ -92,6 +92,8 @@ export interface DiscoveryStateResponse {
   ideas: DiscoveryIdea[];
   evidence: DiscoveryEvidence[];
   needsPreferences: boolean;
+  /** GET is read-only; the refresh route creates a new batch. */
+  needsBatch: boolean;
   staleBatch: boolean;
   quota: DiscoveryQuotaView;
 }

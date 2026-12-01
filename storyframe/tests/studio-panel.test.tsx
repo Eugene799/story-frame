@@ -164,6 +164,7 @@ const DISCOVERY: DiscoveryStateResponse = {
   demo: true,
   format: "short",
   needsPreferences: false,
+  needsBatch: false,
   staleBatch: false,
   quota: {
     status: "demo",

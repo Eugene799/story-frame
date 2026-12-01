@@ -183,9 +183,19 @@ describe("studio fake expansion", () => {
     });
     expect(saved.status).toBe(200);
 
-    const discovered = await apiRequest(app.url, "/api/studio/discover");
+    const waiting = await apiRequest(app.url, "/api/studio/discover");
+    expect(waiting.status).toBe(200);
+    const waitingState = (await waiting.json()) as DiscoveryStateResponse;
+    expect(waitingState.needsBatch).toBe(true);
+    expect(waitingState.ideas).toHaveLength(0);
+    expect(waitingState.evidence).toHaveLength(0);
+    // GET is read-only: no batch exists until the refresh route runs.
+    expect(app.supabase.studioRecords.filter((record) => record.kind === "idea_batch")).toHaveLength(0);
+
+    const discovered = await apiRequest(app.url, "/api/studio/discover/refresh", { method: "POST" });
     expect(discovered.status).toBe(200);
     const state = (await discovered.json()) as DiscoveryStateResponse;
+    expect(state.needsBatch).toBe(false);
     expect(state.demo).toBe(true);
     expect(state.quota).toMatchObject({ status: "demo", canRefresh: true, reason: "demo" });
     expect(state.needsPreferences).toBe(false);
@@ -203,7 +213,14 @@ describe("studio fake expansion", () => {
       body: JSON.stringify({ ...PREFERENCES, niche: "home espresso" }),
     });
     expect(changed.status).toBe(200);
-    const refreshed = await apiRequest(app.url, "/api/studio/discover");
+    const waitingForChange = await apiRequest(app.url, "/api/studio/discover");
+    const waitingForChangeState = (await waitingForChange.json()) as DiscoveryStateResponse;
+    expect(waitingForChangeState.needsBatch).toBe(true);
+    expect(waitingForChangeState.preferences?.niche).toBe("home espresso");
+    expect(waitingForChangeState.ideas).toHaveLength(0);
+    expect(app.supabase.studioRecords.filter((record) => record.kind === "idea_batch")).toHaveLength(1);
+
+    const refreshed = await apiRequest(app.url, "/api/studio/discover/refresh", { method: "POST" });
     const refreshedState = (await refreshed.json()) as DiscoveryStateResponse;
     expect(refreshedState.preferences?.niche).toBe("home espresso");
     expect(refreshedState.ideas[0].title).toContain("home espresso");
@@ -215,7 +232,9 @@ describe("studio fake expansion", () => {
       method: "PUT",
       body: JSON.stringify(PREFERENCES),
     });
-    const discovered = (await (await apiRequest(app.url, "/api/studio/discover")).json()) as DiscoveryStateResponse;
+    const discovered = (await (
+      await apiRequest(app.url, "/api/studio/discover/refresh", { method: "POST" })
+    ).json()) as DiscoveryStateResponse;
     const idea = discovered.ideas[0];
 
     const saved = await apiRequest(app.url, `/api/studio/ideas/${idea.id}/feedback`, {

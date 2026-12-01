@@ -431,11 +431,8 @@ export function createStudioService(input: {
       .map(ideaFrom);
   }
 
-  async function evidenceFor(
-    ownerId: string,
-    ids: string[],
-    at = now(),
-  ): Promise<DiscoveryEvidence[]> {
+  async function evidenceFor(ownerId: string, ids: string[]): Promise<DiscoveryEvidence[]> {
+    const at = now();
     const wanted = new Set(ids);
     return (await list(ownerId, "evidence"))
       .filter(
@@ -448,7 +445,7 @@ export function createStudioService(input: {
 
   async function storeIdeas(
     ownerId: string,
-    batch: { id: string; format: DiscoveryFormat; evidenceFingerprint: string; preferencesFingerprint: string },
+    batch: { id: string; format: DiscoveryFormat },
     drafts: IdeaDraft[],
   ): Promise<DiscoveryIdea[]> {
     const created: DiscoveryIdea[] = [];
@@ -462,7 +459,6 @@ export function createStudioService(input: {
         index,
         state: "new",
         projectId: null,
-        demo: draft.demo,
         createdAt: stamp(),
       });
       created.push(ideaFrom(row));
@@ -499,7 +495,6 @@ export function createStudioService(input: {
       evidence.push(evidenceFrom(row));
     }
     const preferencesFingerprint = fingerprint(preferences);
-    const evidenceFingerprint = fingerprint(evidence.map((item) => item.id).sort());
     const batchId = randomUUID();
     const drafts = await input.providers.ideas({
       preferences,
@@ -512,11 +507,10 @@ export function createStudioService(input: {
       id: batchId,
       format,
       preferencesFingerprint,
-      evidenceFingerprint,
       createdAt: stamp(),
       stale: false,
     });
-    return { ideas: await storeIdeas(ownerId, { id: batchId, format, evidenceFingerprint, preferencesFingerprint }, drafts), evidence };
+    return { ideas: await storeIdeas(ownerId, { id: batchId, format }, drafts), evidence };
   }
 
   async function discover(ownerId: string, format: DiscoveryFormat): Promise<DiscoveryStateResponse> {
@@ -530,6 +524,7 @@ export function createStudioService(input: {
         ideas: [],
         evidence: [],
         needsPreferences: true,
+        needsBatch: false,
         staleBatch: false,
         quota: await quotaView(),
       };
@@ -548,8 +543,8 @@ export function createStudioService(input: {
       const ideas = await ideasFor(ownerId, batchId);
       const citedIds = [...new Set(ideas.flatMap((idea) => idea.evidenceIds))];
       const evidence = await evidenceFor(ownerId, citedIds);
-      // Expired evidence cannot back a current batch. Retire the batch before
-      // generating again so the next read cannot pick it up.
+      // A valid current batch returns its cards. Expired or missing evidence
+      // makes the GET report needsBatch; it never regenerates or retires rows.
       if (ideas.length > 0 && evidence.length === citedIds.length) {
         return {
           ok: true,
@@ -559,31 +554,23 @@ export function createStudioService(input: {
           ideas,
           evidence,
           needsPreferences: false,
+          needsBatch: false,
           staleBatch: false,
           quota: await quotaView(),
         };
       }
-      try {
-        await input.store.update(
-          ownerId,
-          "idea_batch",
-          current.id,
-          { ...current.data, stale: true },
-          current.version,
-        );
-      } catch {
-        // A concurrent refresh already retired this batch.
-      }
     }
-    const generated = await generateBatch(ownerId, preferences, format);
+    // GET is read-only. An absent, expired, or incomplete batch waits for the
+    // refresh route instead of spending provider quota here.
     return {
       ok: true,
-      demo: isDemoBatch(generated.ideas, generated.evidence),
+      demo: isDemoBatch([], []),
       preferences,
       format,
-      ideas: generated.ideas,
-      evidence: generated.evidence,
+      ideas: [],
+      evidence: [],
       needsPreferences: false,
+      needsBatch: true,
       staleBatch: Boolean(current) || batches.some((row) => row.data.stale === true),
       quota: await quotaView(),
     };
@@ -601,6 +588,7 @@ export function createStudioService(input: {
       ideas: generated.ideas,
       evidence: generated.evidence,
       needsPreferences: false,
+      needsBatch: false,
       staleBatch: true,
       quota: await quotaView(),
     };
@@ -674,16 +662,7 @@ export function createStudioService(input: {
     const fresh = drafts.find((draft) => draft.title !== row.data.title) ?? drafts[0];
     if (!fresh) throw new ApiError(503, "IDEA_GENERATION_FAILED", "The fake provider returned no replacement idea.");
     const batchId = String(row.data.batchId ?? "");
-    const created = await storeIdeas(
-      ownerId,
-      {
-        id: batchId,
-        format,
-        evidenceFingerprint: fingerprint(evidence.map((item) => item.id).sort()),
-        preferencesFingerprint: fingerprint(preferences),
-      },
-      [fresh],
-    );
+    const created = await storeIdeas(ownerId, { id: batchId, format }, [fresh]);
     await input.store.update(ownerId, "idea", row.id, { ...row.data, state: "dismissed" }, row.version);
     return created[0];
   }

@@ -24,9 +24,12 @@ provider and every card stays demo-labeled.
   without a usable key or ledger stays on the fake bundle, records a reason, and
   logs one reason-only startup warning; a missing migration 41 fails closed at the
   first reservation.
+- `GET /api/studio/discover` is read-only. An absent or expired current batch
+  returns `needsBatch: true` with no cards; only `POST
+  /api/studio/discover/refresh` reserves quota and creates a batch.
 - `server/youtube-data.ts` — injected `search.list`/`videos.list` client. It refuses
-  any value that is not a 39-character `AIza` Data API key, so the OAuth secret currently stored
-  under `YOUTUBE_DATA_API_KEY` cannot be sent to Google.
+  any value that is not a 39-character `AIza` Data API key, so the OAuth secret
+  currently stored under `YOUTUBE_DATA_API_KEY` cannot be sent to Google.
 - `server/discovery-youtube.ts` — maps public videos to evidence with observed
   metrics, `demo: false`, and a 30-day expiry. It reserves quota before every call
   and never downloads media, transcripts, or comments.
