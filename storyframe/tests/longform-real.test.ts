@@ -819,6 +819,114 @@ describe("real long-form production", () => {
     expect(loaded.render).toBeNull();
   });
 
+  it("refuses to submit a render when measured narration overflows the timeline", async () => {
+    app = await startRealApp();
+    const line = "A measured line that fits the character budget.";
+    const { project, plan: restored } = await importCraftedLongForm(
+      app,
+      [
+        {
+          id: "chapter-1",
+          title: "1. Measured narration",
+          summary: "A crafted chapter.",
+          targetDurationSeconds: 300,
+          status: "scripted",
+          reviewed: true,
+          script: line,
+          scenes: [
+            {
+              heading: "Beat 1",
+              narration: line,
+              visualDirection: "",
+              onScreenText: "",
+              durationSeconds: 300,
+            },
+          ],
+          generatedAt: new Date().toISOString(),
+        },
+      ],
+      300,
+    );
+    // The text is well under the 4,500-character preflight budget; only the
+    // measured track reveals the overflow.
+    app.setDeepgramSeconds(301);
+    await subscribe(app, "pro", "month");
+
+    const blocked = await assembleRequest(app, project, restored.version);
+    expect(blocked.status).toBe(409);
+    const body = (await blocked.json()) as { error?: { code?: string; message?: string } };
+    expect(body.error?.code).toBe("LONG_FORM_NARRATION_OVERFLOW");
+    expect(body.error?.message).toContain("301");
+    expect(body.error?.message).toContain("300 seconds");
+
+    // Narration is paid for and persisted, but the render is never submitted.
+    expect(app.calls.deepgram).toBe(1);
+    expect(app.calls.renderSubmits).toBe(0);
+    expect(app.supabase.narrationUsage).toHaveLength(1);
+    expect(app.supabase.videoUsage).toHaveLength(0);
+    const loaded = await loadPlan(app, project);
+    expect(loaded.narration).toMatchObject({ durationSeconds: 301 });
+    expect(loaded.render).toBeNull();
+
+    // A retry reuses the persisted track and refuses again without another
+    // Deepgram call or render submission.
+    const retry = await assembleRequest(app, project, restored.version);
+    expect(retry.status).toBe(409);
+    expect(await retry.json()).toMatchObject({
+      error: { code: "LONG_FORM_NARRATION_OVERFLOW" },
+    });
+    expect(app.calls.deepgram).toBe(1);
+    expect(app.calls.renderSubmits).toBe(0);
+    expect(app.supabase.videoUsage).toHaveLength(0);
+  });
+
+  it("submits the render when measured narration exactly fills the timeline", async () => {
+    app = await startRealApp();
+    const line = "A measured line that fits the character budget.";
+    const { project, plan: restored } = await importCraftedLongForm(
+      app,
+      [
+        {
+          id: "chapter-1",
+          title: "1. Exact narration",
+          summary: "A crafted chapter.",
+          targetDurationSeconds: 300,
+          status: "scripted",
+          reviewed: true,
+          script: line,
+          scenes: [
+            {
+              heading: "Beat 1",
+              narration: line,
+              visualDirection: "",
+              onScreenText: "",
+              durationSeconds: 300,
+            },
+          ],
+          generatedAt: new Date().toISOString(),
+        },
+      ],
+      300,
+    );
+    // The gate is a strict comparison: exactly filling the timeline is valid.
+    app.setDeepgramSeconds(300);
+    await subscribe(app, "pro", "month");
+
+    const response = await assembleRequest(app, project, restored.version);
+    expect(response.status).toBe(200);
+    const assembled = ((await response.json()) as { plan: LongFormPlan }).plan;
+    expect(assembled.narration?.durationSeconds).toBe(300);
+    expect(assembled.render?.exportId).toEqual(expect.any(String));
+    expect(app.calls.deepgram).toBe(1);
+    expect(app.calls.renderSubmits).toBe(1);
+    expect(app.supabase.narrationUsage).toHaveLength(1);
+    expect(app.supabase.videoUsage).toHaveLength(1);
+
+    const loaded = await loadPlan(app, project);
+    expect(loaded.narration?.durationSeconds).toBe(300);
+    expect(loaded.render?.exportId).toBe(assembled.render?.exportId);
+  });
+
   it("uses the planning route, narrates, meters usage, and submits a render", async () => {
     app = await startRealApp();
     const project = await createProject(app);

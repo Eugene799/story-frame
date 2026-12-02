@@ -346,6 +346,25 @@ export function longFormNarrationText(data: LongFormPlanData): string {
 }
 
 /**
+ * The preflight can only estimate speech length. Once narration is measured,
+ * refuse a track that would overflow the scene timeline before render spend.
+ */
+export function assertLongFormNarrationFitsTimeline(
+  data: LongFormPlanData,
+  narrationSeconds: number,
+): void {
+  const timeline = longFormTimelineSeconds(data);
+  if (narrationSeconds > timeline) {
+    throw new ApiError(
+      409,
+      "LONG_FORM_NARRATION_OVERFLOW",
+      `The measured narration is ${narrationSeconds.toFixed(2)} seconds, but the scene timeline is ${timeline} seconds. ` +
+        "Shorten the narration or lengthen the scenes before rendering.",
+    );
+  }
+}
+
+/**
  * A long-form movie is rendered from its scene durations, not from the plan's
  * declared total. Refuse a ready plan whose reviewed scenes are shorter than
  * the configured floor before any paid narration or render call.

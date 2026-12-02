@@ -5,6 +5,7 @@ import { ApiError } from "./api-error";
 import {
   buildLongFormPlan,
   assembleLongFormPlan,
+  assertLongFormNarrationFitsTimeline,
   longFormNarrationText,
   type LongFormProduction,
   type ParsedLongFormPlanInput,
@@ -365,6 +366,9 @@ export function createRealLongFormProduction(deps: RealLongFormDeps): LongFormPr
 
       let renderExportId = data.renderExportId;
       if (!renderExportId) {
+        // The character preflight is only an estimate. The measured track is
+        // durable now, so refuse an overflow without submitting a paid render.
+        assertLongFormNarrationFitsTimeline(data, narration.durationSeconds);
         renderExportId = (
           await deps.submitRender({
             ownerId,
