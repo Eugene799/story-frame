@@ -1,8 +1,10 @@
+import { createHash, randomUUID } from "node:crypto";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { emptyDocument } from "../shared/project-defaults";
 import type { ProjectDocumentV2, ProjectRecord } from "../shared/project-contract";
 import type { LongFormEntitlementResponse, LongFormPlan } from "../shared/longform-contract";
 import type { BackupBundle, TeamMember } from "../shared/studio-contract";
+import { assertLongFormRenderable, type LongFormPlanData } from "../server/longform";
 import { USER_A, USER_B } from "./fake-supabase";
 import { apiRequest, startTestServer, type TestApp } from "./server-helpers";
 
@@ -130,6 +132,94 @@ async function errorCode(response: Response): Promise<string> {
   return ((await response.json()) as { error?: { code?: string } }).error?.code ?? "";
 }
 
+function craftedLongFormChapter(
+  index: number,
+  scenes: { durationSeconds: number; heading?: string }[],
+  targetDurationSeconds = scenes.reduce((sum, scene) => sum + scene.durationSeconds, 0) || 1,
+): Record<string, unknown> {
+  return {
+    id: `chapter-${index + 1}`,
+    title: `${index + 1}. Crafted`,
+    summary: "A crafted chapter.",
+    targetDurationSeconds,
+    status: "scripted",
+    reviewed: true,
+    script: "A crafted reviewed script.",
+    scenes: scenes.map((scene, sceneIndex) => ({
+      heading: scene.heading ?? `Beat ${sceneIndex + 1}`,
+      narration: "A crafted reviewed line.",
+      visualDirection: "A neutral desk.",
+      onScreenText: "Beat",
+      durationSeconds: scene.durationSeconds,
+    })),
+    generatedAt: new Date().toISOString(),
+  };
+}
+
+async function exportCraftedLongForm(
+  app: TestApp,
+  chapters: Record<string, unknown>[],
+  totalDurationSeconds: number,
+): Promise<BackupBundle> {
+  const project = await createProject(app);
+  const stamp = new Date().toISOString();
+  app.supabase.studioRecords.push({
+    id: randomUUID(),
+    owner_id: USER_A.id,
+    kind: "long_form",
+    record_key: `project-${project.id}`,
+    data: {
+      projectId: project.id,
+      projectVersion: project.version,
+      outline: "A crafted long-form plan.",
+      continuityNotes: "",
+      chapters,
+      outlineApproved: true,
+      status: "approved",
+      totalDurationSeconds,
+      assembledAt: null,
+      manifestHash: null,
+      demo: true,
+      narration: null,
+      renderExportId: null,
+    },
+    version: 1,
+    created_at: stamp,
+    updated_at: stamp,
+  });
+
+  const backupResponse = await apiRequest(app.url, `/api/studio/projects/${project.id}/backup`);
+  expect(backupResponse.status).toBe(200);
+  return ((await backupResponse.json()) as { bundle: BackupBundle }).bundle;
+}
+
+async function importCraftedLongForm(
+  app: TestApp,
+  chapters: Record<string, unknown>[],
+  totalDurationSeconds: number,
+): Promise<{ project: ProjectRecord; plan: LongFormPlan }> {
+  const bundle = await exportCraftedLongForm(app, chapters, totalDurationSeconds);
+  const importedResponse = await apiRequest(app.url, "/api/studio/backups/import", {
+    method: "POST",
+    body: JSON.stringify(bundle),
+  });
+  expect(importedResponse.status).toBe(201);
+  const imported = ((await importedResponse.json()) as { project: ProjectRecord }).project;
+  const planResponse = await apiRequest(app.url, `/api/studio/projects/${imported.id}/long-form`);
+  expect(planResponse.status).toBe(200);
+  const plan = ((await planResponse.json()) as { plan: LongFormPlan }).plan;
+  return { project: imported, plan };
+}
+
+async function expectNoLongFormArtifacts(app: TestApp, project: ProjectRecord): Promise<void> {
+  const response = await apiRequest(app.url, `/api/studio/projects/${project.id}/long-form`);
+  expect(response.status).toBe(200);
+  const plan = ((await response.json()) as { plan: LongFormPlan }).plan;
+  expect(plan.status).toBe("approved");
+  expect(plan.narration).toBeNull();
+  expect(plan.render).toBeNull();
+}
+
 let subscriptionSequence = 0;
 
 async function subscribe(
@@ -191,6 +281,41 @@ async function entitlement(
   return (await response.json()) as LongFormEntitlementResponse;
 }
 
+function renderablePlanWithWords(words: number, word = "word"): LongFormPlanData {
+  const perScene = Math.floor(words / 2);
+  const narration = Array.from({ length: perScene }, () => word).join(" ");
+  return {
+    projectId: "project-1",
+    projectVersion: 1,
+    outline: "",
+    continuityNotes: "",
+    chapters: [
+      {
+        id: "chapter-1",
+        title: "1. Test",
+        summary: "",
+        targetDurationSeconds: 300,
+        status: "scripted",
+        reviewed: true,
+        script: `${narration}\n\n${narration}`,
+        scenes: [
+          { heading: "Beat 1", narration, visualDirection: "", onScreenText: "", durationSeconds: 150 },
+          { heading: "Beat 2", narration, visualDirection: "", onScreenText: "", durationSeconds: 150 },
+        ],
+        generatedAt: null,
+      },
+    ],
+    outlineApproved: true,
+    status: "approved",
+    totalDurationSeconds: 300,
+    assembledAt: null,
+    manifestHash: null,
+    demo: true,
+    narration: null,
+    renderExportId: null,
+  };
+}
+
 describe("fake long-form production", () => {
   let app: TestApp;
 
@@ -200,6 +325,44 @@ describe("fake long-form production", () => {
 
   afterEach(async () => {
     await app.close();
+  });
+
+  it("keeps a normal 300-second plan with 700 narration words renderable", () => {
+    // 700 four-letter words plus spaces total 3,500 characters, below the
+    // 4,500-character budget for a 300-second timeline.
+    expect(() => assertLongFormRenderable(renderablePlanWithWords(700))).not.toThrow();
+  });
+
+  it("rejects 700 long words that exceed a 300-second timeline", () => {
+    // 700 eighteen-letter words plus spaces total 13,300 characters, which
+    // needs about 887 seconds at 15 characters per second.
+    expect(() =>
+      assertLongFormRenderable(renderablePlanWithWords(700, "characteristically")),
+    ).toThrow(/scene timeline is 300 seconds/);
+  });
+
+  it("enforces the 4,500-character budget at the exact boundary", () => {
+    // One 300-second scene gives a 300 × 15 = 4,500-character budget. The
+    // comparison is inclusive at the limit and rejects the next character.
+    const atBudget = renderablePlanWithWords(2);
+    atBudget.chapters[0]!.script = "x".repeat(4_500);
+    atBudget.chapters[0]!.scenes = [
+      {
+        heading: "Beat 1",
+        narration: "x".repeat(4_500),
+        visualDirection: "",
+        onScreenText: "",
+        durationSeconds: 300,
+      },
+    ];
+    expect(() => assertLongFormRenderable(atBudget)).not.toThrow();
+
+    const overBudget = structuredClone(atBudget);
+    overBudget.chapters[0]!.script = "x".repeat(4_501);
+    overBudget.chapters[0]!.scenes[0]!.narration = "x".repeat(4_501);
+    expect(() => assertLongFormRenderable(overBudget)).toThrow(
+      /has 4501 characters, but the scene timeline is 300 seconds and allows at most 4500 characters/,
+    );
   });
 
   it("builds a persisted chapter outline pinned to the project version", async () => {
@@ -419,6 +582,309 @@ describe("fake long-form production", () => {
     expect(restored.chapters[0]!.script).toBe(reviewed.chapters[0]!.script);
     expect(restored.status).toBe("approved");
     expect(restored.manifestHash).toBeNull();
+  });
+
+  it("clamps a long-form plan restored from a backup to the configured floor", async () => {
+    // A 120-second floor proves the restore uses the deployment's configured
+    // plan minimum, not the 180-second default.
+    await app.close();
+    app = await startTestServer({ env: { LONG_FORM_MIN_SECONDS: "120" } });
+    const project = await createProject(app);
+    const stamp = new Date().toISOString();
+    app.supabase.studioRecords.push({
+      id: randomUUID(),
+      owner_id: USER_A.id,
+      kind: "long_form",
+      record_key: `project-${project.id}`,
+      data: {
+        projectId: project.id,
+        projectVersion: project.version,
+        outline: "A below-floor restored outline.",
+        continuityNotes: "",
+        chapters: [
+          {
+            id: "chapter-1",
+            title: "1. Opening",
+            summary: "A short chapter.",
+            targetDurationSeconds: 30,
+            status: "planned",
+            reviewed: false,
+            script: "",
+            scenes: [],
+            generatedAt: null,
+          },
+        ],
+        outlineApproved: false,
+        status: "draft",
+        totalDurationSeconds: 30,
+        assembledAt: null,
+        manifestHash: null,
+        demo: true,
+        narration: null,
+        renderExportId: null,
+      },
+      version: 1,
+      created_at: stamp,
+      updated_at: stamp,
+    });
+
+    const backupResponse = await apiRequest(app.url, `/api/studio/projects/${project.id}/backup`);
+    expect(backupResponse.status).toBe(200);
+    const bundle = ((await backupResponse.json()) as { bundle: BackupBundle }).bundle;
+    expect(bundle.longForm!.totalDurationSeconds).toBe(30);
+
+    const importedResponse = await apiRequest(app.url, "/api/studio/backups/import", {
+      method: "POST",
+      body: JSON.stringify(bundle),
+    });
+    expect(importedResponse.status).toBe(201);
+    const imported = ((await importedResponse.json()) as { project: ProjectRecord }).project;
+
+    const restoredResponse = await apiRequest(app.url, `/api/studio/projects/${imported.id}/long-form`);
+    expect(restoredResponse.status).toBe(200);
+    const restored = ((await restoredResponse.json()) as { plan: LongFormPlan }).plan;
+    expect(restored.totalDurationSeconds).toBe(120);
+    expect(restored.chapters).toHaveLength(1);
+    // The planned chapter must fill the floor too, or its generated scenes
+    // would still render a sub-floor movie.
+    expect(restored.chapters[0]!.targetDurationSeconds).toBe(120);
+  });
+
+  it("restores a scripted plan's scene timeline to the configured floor", async () => {
+    await app.close();
+    app = await startTestServer({ env: { LONG_FORM_MIN_SECONDS: "120" } });
+    const project = await createProject(app);
+    const stamp = new Date().toISOString();
+    app.supabase.studioRecords.push({
+      id: randomUUID(),
+      owner_id: USER_A.id,
+      kind: "long_form",
+      record_key: `project-${project.id}`,
+      data: {
+        projectId: project.id,
+        projectVersion: project.version,
+        outline: "A below-floor reviewed outline.",
+        continuityNotes: "",
+        chapters: [
+          {
+            id: "chapter-1",
+            title: "1. Opening",
+            summary: "A short chapter.",
+            targetDurationSeconds: 30,
+            status: "scripted",
+            reviewed: true,
+            script: "A short reviewed script.",
+            scenes: [
+              {
+                heading: "Opening",
+                narration: "One short reviewed line.",
+                visualDirection: "A neutral desk.",
+                onScreenText: "Opening",
+                durationSeconds: 30,
+              },
+            ],
+            generatedAt: stamp,
+          },
+        ],
+        outlineApproved: true,
+        status: "approved",
+        totalDurationSeconds: 30,
+        assembledAt: null,
+        manifestHash: null,
+        demo: true,
+        narration: null,
+        renderExportId: null,
+      },
+      version: 1,
+      created_at: stamp,
+      updated_at: stamp,
+    });
+
+    const backupResponse = await apiRequest(app.url, `/api/studio/projects/${project.id}/backup`);
+    expect(backupResponse.status).toBe(200);
+    const bundle = ((await backupResponse.json()) as { bundle: BackupBundle }).bundle;
+
+    const importedResponse = await apiRequest(app.url, "/api/studio/backups/import", {
+      method: "POST",
+      body: JSON.stringify(bundle),
+    });
+    expect(importedResponse.status).toBe(201);
+    const imported = ((await importedResponse.json()) as { project: ProjectRecord }).project;
+
+    const restoredResponse = await apiRequest(app.url, `/api/studio/projects/${imported.id}/long-form`);
+    expect(restoredResponse.status).toBe(200);
+    const restored = ((await restoredResponse.json()) as { plan: LongFormPlan }).plan;
+    expect(restored.totalDurationSeconds).toBe(120);
+    expect(restored.chapters[0]!.targetDurationSeconds).toBe(120);
+    expect(
+      restored.chapters[0]!.scenes.reduce((sum, scene) => sum + scene.durationSeconds, 0),
+    ).toBe(120);
+    expect(restored.chapters[0]!.reviewed).toBe(true);
+  });
+
+  it("clamps a crafted declared total to the 300-second maximum at the reader bound", async () => {
+    // The reader accepts a declared total at its 86,400-second bound, but the
+    // fixed plan maximum is stricter. The scene timeline is already 300, so
+    // this also proves the boundary itself is accepted.
+    const { plan: restored } = await importCraftedLongForm(
+      app,
+      [
+        craftedLongFormChapter(0, [{ durationSeconds: 150 }], 150),
+        craftedLongFormChapter(1, [{ durationSeconds: 150 }], 150),
+      ],
+      86_400,
+    );
+    expect(restored.totalDurationSeconds).toBe(300);
+    expect(restored.chapters.reduce((sum, chapter) => sum + chapter.targetDurationSeconds, 0)).toBe(300);
+    expect(
+      restored.chapters
+        .flatMap((chapter) => chapter.scenes)
+        .reduce((sum, scene) => sum + scene.durationSeconds, 0),
+    ).toBe(300);
+  });
+
+  it("rejects a restored scene timeline one second above the 300-second maximum", async () => {
+    const bundle = await exportCraftedLongForm(
+      app,
+      [craftedLongFormChapter(0, [{ durationSeconds: 301 }], 301)],
+      // A short declared total must not hide the oversized scene timeline.
+      240,
+    );
+    // The checksum covers the project and long-form plan, not media, so this
+    // valid entry must be rejected by the long-form parse before it is decoded
+    // or written.
+    const mediaBytes = Buffer.from([0]);
+    bundle.media.push({
+      id: "crafted-media",
+      source: "scene-asset",
+      kind: "image",
+      contentType: "image/png",
+      byteSize: mediaBytes.length,
+      sha256: createHash("sha256").update(mediaBytes).digest("hex"),
+      dataBase64: mediaBytes.toString("base64"),
+      included: true,
+    });
+    bundle.mediaBytesIncluded = true;
+
+    const projectsBefore = app.supabase.projects.length;
+    const mediaBefore = app.supabase.media.length;
+    const studioRecordsBefore = app.supabase.studioRecords.length;
+
+    const response = await apiRequest(app.url, "/api/studio/backups/import", {
+      method: "POST",
+      body: JSON.stringify(bundle),
+    });
+    expect(response.status).toBe(400);
+    const body = (await response.json()) as { error?: { code?: string; message?: string } };
+    expect(body.error?.code).toBe("INVALID_BACKUP");
+    expect(body.error?.message).toContain("301 seconds");
+    expect(body.error?.message).toContain("above the 300-second plan maximum");
+    // The rejection happens before any project, media, or long-form row write.
+    expect(app.supabase.projects).toHaveLength(projectsBefore);
+    expect(app.supabase.media).toHaveLength(mediaBefore);
+    expect(app.supabase.studioRecords).toHaveLength(studioRecordsBefore);
+  });
+
+  it("refuses to narrate a restored plan with a zero-duration scene", async () => {
+    const { project, plan: restored } = await importCraftedLongForm(
+      app,
+      [craftedLongFormChapter(0, [{ durationSeconds: 240 }, { durationSeconds: 0 }], 240)],
+      240,
+    );
+    const response = await assemble(app, project, restored.version);
+    expect(response.status).toBe(409);
+    expect(await errorCode(response)).toBe("LONG_FORM_NOT_RENDERABLE");
+    await expectNoLongFormArtifacts(app, project);
+  });
+
+  it("refuses to narrate a restored plan with an empty scripted chapter", async () => {
+    const { project, plan: restored } = await importCraftedLongForm(
+      app,
+      [
+        craftedLongFormChapter(0, [{ durationSeconds: 240 }], 240),
+        craftedLongFormChapter(1, [], 1),
+      ],
+      240,
+    );
+    const response = await assemble(app, project, restored.version);
+    expect(response.status).toBe(409);
+    expect(await errorCode(response)).toBe("LONG_FORM_NOT_RENDERABLE");
+    await expectNoLongFormArtifacts(app, project);
+  });
+
+  it("refuses to narrate a restored plan above the renderer's scene limit", async () => {
+    const { project, plan: restored } = await importCraftedLongForm(
+      app,
+      Array.from({ length: 3 }, (_, index) =>
+        craftedLongFormChapter(
+          index,
+          Array.from({ length: 20 }, () => ({ durationSeconds: 1 })),
+          20,
+        ),
+      ),
+      // The 60-second timeline is raised to the floor on import; the scene
+      // count, not the timeline, is what must fail at assembly.
+      60,
+    );
+    const response = await assemble(app, project, restored.version);
+    expect(response.status).toBe(409);
+    expect(await errorCode(response)).toBe("LONG_FORM_NOT_RENDERABLE");
+    await expectNoLongFormArtifacts(app, project);
+  });
+
+  it("refuses to assemble reviewed scenes that render below the long-form floor", async () => {
+    const project = await createProject(app);
+    const stamp = new Date().toISOString();
+    app.supabase.studioRecords.push({
+      id: randomUUID(),
+      owner_id: USER_A.id,
+      kind: "long_form",
+      record_key: `project-${project.id}`,
+      data: {
+        projectId: project.id,
+        projectVersion: project.version,
+        outline: "A reviewed outline with a short scene timeline.",
+        continuityNotes: "",
+        chapters: [
+          {
+            id: "chapter-1",
+            title: "1. Opening",
+            summary: "A short chapter.",
+            targetDurationSeconds: 30,
+            status: "scripted",
+            reviewed: true,
+            script: "A short reviewed script.",
+            scenes: [
+              {
+                heading: "Opening",
+                narration: "One short reviewed line.",
+                visualDirection: "A neutral desk.",
+                onScreenText: "Opening",
+                durationSeconds: 30,
+              },
+            ],
+            generatedAt: stamp,
+          },
+        ],
+        outlineApproved: true,
+        status: "approved",
+        // A declared total alone must not pass the gate: the renderer uses the
+        // 30 seconds of scene durations above.
+        totalDurationSeconds: 240,
+        assembledAt: null,
+        manifestHash: null,
+        demo: true,
+        narration: null,
+        renderExportId: null,
+      },
+      version: 1,
+      created_at: stamp,
+      updated_at: stamp,
+    });
+
+    const response = await assemble(app, project, 1);
+    expect(response.status).toBe(409);
+    expect(await errorCode(response)).toBe("LONG_FORM_BELOW_MINIMUM");
   });
 
   it("restores an assembled plan as reviewed content and clears the source manifest", async () => {

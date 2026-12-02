@@ -41,11 +41,14 @@ import type {
   LongFormSceneDraft,
 } from "../shared/longform-contract";
 import {
+  LONG_FORM_LIMITS,
+  LONG_FORM_TOTAL_MAX_SECONDS,
   parseLongFormAssembleInput,
   parseLongFormPlanInput,
   reviewLongFormChapter,
   parseLongFormVersionInput,
   type LongFormPlanData,
+  type LongFormPlanLimits,
   type LongFormProduction,
 } from "./longform";
 import type { StudioKind, StudioRow, StudioStore } from "./studio-store";
@@ -357,6 +360,8 @@ export function createStudioService(input: {
   };
   providers: StudioProviders;
   longFormProduction: LongFormProduction;
+  /** Duration/chapter bounds for a long-form plan request. */
+  longFormLimits?: LongFormPlanLimits;
   /** Plan-tier gate for creating or generating long-form content. */
   assertLongFormAllowed?: (ownerId: string) => Promise<void>;
   /** The project owner's plan projection for the long-form panel. */
@@ -368,6 +373,9 @@ export function createStudioService(input: {
 }): StudioService {
   const now = input.now ?? (() => Date.now());
   const backupMaxBytes = input.backupMaxBytes ?? BACKUP_BUNDLE_MAX_BYTES;
+  // A restored plan must satisfy the same duration bounds as a new plan request.
+  const longFormMinimumSeconds = input.longFormLimits?.targetDurationMin ?? LONG_FORM_LIMITS.targetDurationMin;
+  const longFormMaximumSeconds = input.longFormLimits?.targetDurationMax ?? LONG_FORM_LIMITS.targetDurationMax;
   const stamp = (): string => new Date(now()).toISOString();
 
   // Quota visibility must never make discovery unreadable. A ledger read
@@ -1052,16 +1060,102 @@ export function createStudioService(input: {
     };
   }
 
-  function parseBackupLongForm(value: unknown): BackupLongFormPlan | null {
+  /** The seconds a restored chapter contributes to the render timeline. */
+  function backupChapterSeconds(chapter: LongFormChapter): number {
+    return chapter.scenes.length > 0
+      ? chapter.scenes.reduce((sum, scene) => sum + scene.durationSeconds, 0)
+      : chapter.targetDurationSeconds;
+  }
+
+  /** Scales integer durations to `target`, keeping every entry at least one second. */
+  function scaleDurations(values: readonly number[], target: number): number[] {
+    if (values.length === 0) return [];
+    const budget = Math.max(target, values.length);
+    const total = values.reduce((sum, value) => sum + Math.max(1, value), 0);
+    let remaining = budget;
+    return values.map((value, index) => {
+      if (index === values.length - 1) return remaining;
+      const ceiling = remaining - (values.length - index - 1);
+      const seconds = Math.min(
+        ceiling,
+        Math.max(1, Math.round((Math.max(1, value) / total) * budget)),
+      );
+      remaining -= seconds;
+      return seconds;
+    });
+  }
+
+  /**
+   * The renderer builds a long-form movie from its chapter scenes, not from the
+   * plan's declared total. Raise a below-floor restored timeline to the floor,
+   * but reject an oversized one: shortening only the scene clock leaves the
+   * reviewed narration text unchanged, so a real assembly would pay Deepgram
+   * for audio that then overflows the shortened timeline.
+   */
+  function normalizeBackupChapterTimeline(
+    chapters: LongFormChapter[],
+    minimumSeconds: number,
+    maximumSeconds: number,
+  ): LongFormChapter[] {
+    const timeline = chapters.reduce((sum, chapter) => sum + backupChapterSeconds(chapter), 0);
+    if (timeline > maximumSeconds) {
+      throw new ApiError(
+        400,
+        "INVALID_BACKUP",
+        `The backup long-form scene timeline is ${timeline} seconds, above the ${maximumSeconds}-second plan maximum. Restore a shorter plan instead.`,
+      );
+    }
+    if (timeline >= minimumSeconds) return chapters;
+    const chapterTargets = scaleDurations(
+      chapters.map((chapter) => backupChapterSeconds(chapter)),
+      minimumSeconds,
+    );
+    return chapters.map((chapter, index) => {
+      const target = chapterTargets[index] ?? 1;
+      if (chapter.scenes.length === 0) return { ...chapter, targetDurationSeconds: target };
+      const durations = scaleDurations(
+        chapter.scenes.map((scene) => scene.durationSeconds),
+        target,
+      );
+      return {
+        ...chapter,
+        targetDurationSeconds: durations.reduce((sum, seconds) => sum + seconds, 0),
+        scenes: chapter.scenes.map((scene, sceneIndex) => ({
+          ...scene,
+          durationSeconds: durations[sceneIndex] ?? 1,
+        })),
+      };
+    });
+  }
+
+  function parseBackupLongForm(
+    value: unknown,
+    minimumSeconds: number,
+    maximumSeconds: number,
+  ): BackupLongFormPlan | null {
     if (value === undefined || value === null) return null;
     if (!isRecord(value)) {
       throw new ApiError(400, "INVALID_BACKUP", "The backup long-form plan must be a JSON object.");
     }
     try {
-      const chapters = Array.isArray(value.chapters) ? value.chapters.map(longFormChapterFrom) : [];
+      const chapters = normalizeBackupChapterTimeline(
+        Array.isArray(value.chapters) ? value.chapters.map(longFormChapterFrom) : [],
+        minimumSeconds,
+        maximumSeconds,
+      );
       if (chapters.length === 0) {
         throw new ApiError(400, "INVALID_BACKUP", "The backup long-form plan has no chapters.");
       }
+      const declaredTotalSeconds = integer(
+        value.totalDurationSeconds,
+        "longForm.totalDurationSeconds",
+        1,
+        LONG_FORM_TOTAL_MAX_SECONDS,
+      );
+      const timelineSeconds = chapters.reduce(
+        (sum, chapter) => sum + backupChapterSeconds(chapter),
+        0,
+      );
       const status: LongFormPlanStatus = oneOf(value.status, "longForm.status", [
         "draft",
         "approved",
@@ -1073,7 +1167,15 @@ export function createStudioService(input: {
         chapters,
         outlineApproved: value.outlineApproved === true || status !== "draft",
         status,
-        totalDurationSeconds: integer(value.totalDurationSeconds, "longForm.totalDurationSeconds", 1, 86400),
+        // A backup is just JSON: clamp an edited total toward the plan bounds
+        // and raise a below-floor timeline. An oversized timeline was rejected
+        // above instead of shortened, because its narration text is not
+        // rescaled. The reader bound remains an outer safety net.
+        totalDurationSeconds: Math.min(
+          LONG_FORM_TOTAL_MAX_SECONDS,
+          maximumSeconds,
+          Math.max(minimumSeconds, declaredTotalSeconds, timelineSeconds),
+        ),
         assembledAt: typeof value.assembledAt === "string" ? value.assembledAt : null,
         manifestHash: typeof value.manifestHash === "string" ? value.manifestHash : null,
         // Pre-real-slice backups contain only deterministic content.
@@ -1202,7 +1304,13 @@ export function createStudioService(input: {
       throw new ApiError(400, "INVALID_BACKUP", "The backup document is not schema version 2.");
     }
     const title = text(projectPart.title, "backup.title", 120);
-    const longForm = parseBackupLongForm(body.longForm);
+    // Parse the long-form plan before decoding media or creating the project:
+    // an invalid or oversized restore must fail without side effects.
+    const longForm = parseBackupLongForm(
+      body.longForm,
+      longFormMinimumSeconds,
+      longFormMaximumSeconds,
+    );
     const mediaEntries = Array.isArray(body.media) ? body.media : [];
     const decoded = mediaEntries
       .filter(isRecord)
@@ -1728,7 +1836,12 @@ export function createStudioService(input: {
       chapters: Array.isArray(data.chapters) ? data.chapters.map(longFormChapterFrom) : [],
       outlineApproved: data.outlineApproved === true,
       status,
-      totalDurationSeconds: integer(data.totalDurationSeconds, "totalDurationSeconds", 1, 86400),
+      totalDurationSeconds: integer(
+        data.totalDurationSeconds,
+        "totalDurationSeconds",
+        1,
+        LONG_FORM_TOTAL_MAX_SECONDS,
+      ),
       stale: storedProjectVersion !== projectVersion,
       version: row.version,
       createdAt: row.createdAt,
@@ -1831,7 +1944,7 @@ export function createStudioService(input: {
   ): Promise<LongFormPlan> {
     access.require("edit");
     const project = await input.projects.get(access.ownerId, projectId);
-    const parsed = parseLongFormPlanInput(body);
+    const parsed = parseLongFormPlanInput(body, input.longFormLimits);
     if (parsed.projectVersion !== project.version) {
       throw new ApiError(
         409,

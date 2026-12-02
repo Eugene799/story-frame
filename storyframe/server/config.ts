@@ -13,6 +13,7 @@ import {
 } from "./planning";
 import type { R2Config } from "./r2";
 import { loadResendSettings, type ResendSettings } from "./resend";
+import { LONG_FORM_LIMITS, type LongFormPlanLimits } from "./longform";
 
 /** Keep the source readable after the provider call can no longer run. */
 const FOOTAGE_TRANSCRIPTION_SOURCE_URL_MARGIN_MS = 60_000;
@@ -73,7 +74,7 @@ export interface AppConfig {
   /** One configured model per planning route; see Phase 5 in the README. */
   planning: { routes: ResolvedPlanningRoute[] };
   /** Phase 18 real production, or the deterministic fake used by tests. */
-  longForm: { provider: "fake" | "real" };
+  longForm: { provider: "fake" | "real"; limits: LongFormPlanLimits };
   /** Phase 16B invitation email; null leaves token-only invitations. */
   resend: ResendSettings | null;
   /** Phase 9 render bounds, single-copy download limits, and the credit guard. */
@@ -196,6 +197,22 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     MAX_PLANNING_PROVIDER_CALLS * providerTimeoutMs + 3 * authTimeoutMs,
   );
 
+  const longFormLimits: LongFormPlanLimits = {
+    chapterCountMin: LONG_FORM_LIMITS.chapterCountMin,
+    chapterCountMax: LONG_FORM_LIMITS.chapterCountMax,
+    // A provider plan can cap one movie below the default three-minute floor,
+    // so the floor is configurable down to 120 seconds. The 300-second cap is
+    // fixed and deliberately not an environment override.
+    targetDurationMin: intEnv(
+      env,
+      "LONG_FORM_MIN_SECONDS",
+      LONG_FORM_LIMITS.targetDurationMin,
+      120,
+      LONG_FORM_LIMITS.targetDurationMax,
+    ),
+    targetDurationMax: LONG_FORM_LIMITS.targetDurationMax,
+  };
+
   const media = loadMediaLimits(env);
   const footageTranscriptionTimeoutMs = intEnv(
     env,
@@ -264,7 +281,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
       usageWindowMs: 24 * 60 * 60 * 1000,
     },
     planning: { routes: planningRoutes(env) },
-    longForm: { provider: longFormProvider(env) },
+    longForm: { provider: longFormProvider(env), limits: longFormLimits },
     resend: loadResendSettings(env),
     video: {
       resolution: resolveVideoResolution(env.VIDEO_RESOLUTION),

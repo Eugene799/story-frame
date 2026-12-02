@@ -5,6 +5,7 @@ import { ApiError } from "./api-error";
 import {
   buildLongFormPlan,
   assembleLongFormPlan,
+  longFormNarrationText,
   type LongFormProduction,
   type ParsedLongFormPlanInput,
 } from "./longform";
@@ -343,10 +344,7 @@ export function createRealLongFormProduction(deps: RealLongFormDeps): LongFormPr
 
     async assemble(ownerId, project, data, planId, voiceModel, checkpoint) {
       const assembled = assembleLongFormPlan(data, now());
-      const text = data.chapters
-        .flatMap((chapter) => chapter.scenes.map((scene) => scene.narration.trim()))
-        .filter((line) => line.length > 0)
-        .join("\n\n");
+      const text = longFormNarrationText(data);
       if (text.length === 0) {
         throw new ApiError(422, "LONG_FORM_EMPTY_SCRIPT", "The reviewed chapters have no narration to synthesize.");
       }

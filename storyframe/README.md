@@ -30,12 +30,19 @@ sit beside silence. Phase 12D/12E turn reviewed ranges into private MP4 exports 
 single or three-clip batches, and durable sweep/credit accounting. Phase 13 adds validated, allowlisted scoped edit
 plans with lock conflicts, provider/cost previews, a fingerprint recheck, and one-revision undo. Phase 14
 slice 4 adds a separate customer/promotional credit ledger and credit summary view, never folded into provider spend. Phase 18 adds a
-persisted, versioned long-form slice: a 3–5 minute chapter outline and per-chapter scripts generated through the configured
+persisted, versioned long-form slice: a chapter outline (3–5 minutes by default) and per-chapter scripts generated through the configured
 `script` planning route, explicit outline and chapter review, continuity notes, Deepgram narration, and a real render submitted
 through the existing video-export service so the normal sweep settles it and charges video usage. Every planning call is metered
 in `ai_usage`, narration in `narration_usage`, and the render in `video_usage`. Assembly remains a deterministic manifest over
 the reviewed chapters. `LONG_FORM_PROVIDER=fake` keeps the deterministic offline path for tests, and the plan is covered by
-backup/import and project-delete cleanup. Phases 16, 19–21, and D1–D5 add the mostly
+backup/import and project-delete cleanup. The default duration floor is 180 seconds; `LONG_FORM_MIN_SECONDS` lets
+an operator match a provider plan that caps one movie below that floor. The 300-second cap is fixed. A plan
+restored from a backup has a below-floor chapter/scene timeline raised to the deployment's long-form floor and its
+stored total clamped to the fixed 300-second maximum (and the 86,400-second plan-reader bound). A backup whose scene
+timeline is above 300 seconds is rejected instead of shortened, because its reviewed narration text is not rescaled
+and would overflow a shortened track. Before any paid narration, assembly validates the exact scene document: a plan
+below the floor, with an empty scripted chapter, a non-positive scene duration, more than the renderer's 50-scene
+limit, or narration text above the hard 15-character-per-second scene timeline budget is refused. The budget counts every character regardless of spacing or word length, so an unspaced blob or whitespace-separated chunks cannot evade it; a 300-second timeline allows 4,500 characters. The 700-long-word case is rejected because that text cannot fit 300 seconds. Phases 16, 19–21, and D1–D5 add the mostly
 fake-backed studio expansion: teams and review, backups, brands, formats, languages,
 publishing and demo analytics, API keys and templates, and discovery. Resend invitation
 email and durable outbound webhooks are opt-in real adapters; the remaining provider paths
@@ -107,7 +114,7 @@ Other commands:
 
 ```bash
 npm run check             # TypeScript type-check (app, server, scripts, tests)
-npm test                  # Vitest (103 files / 971 tests; mocked providers + fake Supabase)
+npm test                  # Vitest (103 files / 985 tests; mocked providers + fake Supabase)
 npm run verify:local-gates # local fake-backed checks for Phase 17/22/D6 gates
 npm run verify:load -- --help # Phase 22 read-only load harness; --approve sends requests
 npm run verify:youtube-gate # YouTube OAuth preflight; --technical stays local, --discovery checks live migrations 41–42 and ledger reads
@@ -716,6 +723,7 @@ needs the Supabase dashboard; the service-role key cannot edit URL configuration
 | --- | --- |
 | `OLLAMA_API_KEY` | Ollama Cloud bearer key. Read only in the Node process. |
 | `LONG_FORM_PROVIDER` | `real` (default) uses the configured `script` planning route plus Deepgram narration and JSON2Video render; `fake` keeps deterministic chapter content and performs no provider call, for tests and offline development. |
+| `LONG_FORM_MIN_SECONDS` | Long-form duration floor in seconds (default 180, allowed 120–300). The 300-second cap is fixed and is not configurable. Lower the floor only to match a provider plan's per-movie allowance; a 120-second JSON2Video plan needs `LONG_FORM_MIN_SECONDS=120`. |
 | `OLLAMA_BASE_URL` | Must be `https://ollama.com`; other values are refused. |
 | `SUPABASE_URL` | Supabase project URL used for Auth and the ledger. |
 | `SUPABASE_PUBLISHABLE_KEY` | Publishable key sent as `apikey` to Auth. `SUPABASE_ANON_KEY` is accepted as a fallback. |
@@ -1519,13 +1527,21 @@ for comments and exact-fingerprint approval.
   stretch.
 - **18 long-form:** `GET/POST /api/studio/projects/:id/long-form...` persists one plan per project in
   `studio_records` kind `long_form`. A plan is pinned to the project version, outlines 3–8 chapters totaling
-  180–300 seconds, requires explicit outline approval, generates each chapter locally, returns an already-scripted
-  chapter unchanged, requires explicit chapter review, and assembles only when every chapter is scripted and
-  reviewed. The deterministic SHA-256 manifest records chapter/scene drafts and continuity notes; no AI, narration, render, or resume provider is called. A project edit
+  the configured 180–300 seconds by default, requires explicit outline approval, generates each chapter through
+  the configured planning route, returns an already-scripted chapter unchanged, requires explicit chapter review,
+  and assembles only when every chapter is scripted and reviewed. The deterministic SHA-256 manifest records
+  chapter/scene drafts and continuity notes. `LONG_FORM_PROVIDER=real` (the default) sends outline and chapter
+  calls to the planning route, narration to Deepgram, and assembly to JSON2Video; `fake` performs no provider
+  call. A project edit
   makes the plan stale and fences approval/generation until it is rebuilt. Project backups include the plan and restore it
-  under the new project (clearing any source-project assembly manifest), while deleting a project removes its plan via
-  both the app store path and a database trigger. The Project Editor's **Long-form** tab exposes the whole fake flow and
-  states that no video is produced.
+  under the new project, raising a below-floor chapter/scene timeline to the deployment floor, clamping the stored total
+  to the fixed 300-second maximum (and the 86,400-second reader bound), rejecting a backup whose scene timeline is above
+  300 seconds rather than shortening its narration text, and clearing any source-project assembly manifest. Before
+  narration, assembly also refuses a plan below the floor, with an empty scripted chapter, with a non-positive scene
+  duration, with more than the renderer's 50-scene limit, or with narration text above the hard 15-character-per-second
+  scene timeline budget, so a restored plan cannot pay Deepgram for a track that will overflow. Deleting a project removes its plan via both the app store
+  path and a database trigger. The Project Editor's **Long-form** tab exposes the whole flow and
+  states that no video is produced only when the fake provider is selected.
 - **19 languages:** Language variants currently come from the deterministic fake translator:
   they preserve the original, carry a glossary, report word-based timing, and warn when
   translated timing is longer than the original scene. Stored variants are labeled `fake` and

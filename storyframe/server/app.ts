@@ -58,7 +58,9 @@ import type { BillingStateResponse } from "../shared/billing-contract";
 import { BACKUP_BUNDLE_MAX_BYTES } from "../shared/studio-contract";
 import { createStudioService, type BackupMediaAdapter, type StudioService } from "./studio";
 import {
+  assertLongFormMinimumDuration,
   assertLongFormReady,
+  assertLongFormRenderable,
   createFakeLongFormProduction,
   type LongFormProduction,
 } from "./longform";
@@ -1578,6 +1580,14 @@ export function createStoryframeServer(options: ServerOptions = {}): Server {
       // A retry that already checkpointed its render has nothing new to
       // spend; re-checking would block completion of work already paid for.
       if (!data.renderExportId) {
+        // Validate the exact scene document before the first paid narration
+        // call. A restored plan can be ready and long enough yet still carry an
+        // empty chapter, a zero-duration scene, or too many scenes to render.
+        assertLongFormRenderable(data);
+        // The renderer builds the movie from scene durations, so the declared
+        // total alone cannot prove the floor is met. Refuse a short plan before
+        // narration or render spend.
+        assertLongFormMinimumDuration(data, config.longForm.limits.targetDurationMin);
         // Long-form production is a Pro/Studio entitlement. Check it before
         // the credit allowance so a Creator with annual credits is refused
         // by plan, not by quota.
@@ -1626,6 +1636,7 @@ export function createStoryframeServer(options: ServerOptions = {}): Server {
           ownerProjects: projectStore,
           providers: studioProviders.providers,
           longFormProduction: longFormProductionWithAllowance,
+          longFormLimits: config.longForm.limits,
           assertLongFormAllowed: async (ownerId) => {
             await billing?.assertLongFormAllowed(ownerId);
           },

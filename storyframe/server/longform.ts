@@ -8,6 +8,7 @@ import type {
   LongFormSceneDraft,
 } from "../shared/longform-contract";
 import { ApiError } from "./api-error";
+import { VIDEO_MAX_SCENES } from "../shared/video-contract";
 
 /**
  * Phase 18 local long-form slice.
@@ -25,6 +26,25 @@ export const LONG_FORM_LIMITS = {
   targetDurationMax: 300,
   onScreenTextChars: 300,
 } as const;
+
+/** The stored plan total reader bound; imports clamp to it so every plan stays readable. */
+export const LONG_FORM_TOTAL_MAX_SECONDS = 86_400;
+
+/**
+ * Hard spoken-pace budget used before a paid narration call. Aura-2's default
+ * voices can run faster, but a scene timeline cannot safely hold more than 15
+ * characters per second of narration. Unlike a word count, this budget is
+ * independent of whitespace and token length.
+ */
+const LONG_FORM_NARRATION_CHARS_PER_SECOND = 15;
+
+/** The request bounds, configurable when a provider plan caps a single movie. */
+export type LongFormPlanLimits = {
+  chapterCountMin: number;
+  chapterCountMax: number;
+  targetDurationMin: number;
+  targetDurationMax: number;
+};
 
 export interface LongFormPlanData {
   projectId: string;
@@ -112,7 +132,10 @@ function requireExactKeys(value: Record<string, unknown>, allowed: readonly stri
   }
 }
 
-export function parseLongFormPlanInput(value: unknown): ParsedLongFormPlanInput {
+export function parseLongFormPlanInput(
+  value: unknown,
+  limits: LongFormPlanLimits = LONG_FORM_LIMITS,
+): ParsedLongFormPlanInput {
   if (!isRecord(value)) {
     throw new ApiError(400, "INVALID_LONG_FORM_INPUT", "The long-form plan request must be a JSON object.");
   }
@@ -122,15 +145,15 @@ export function parseLongFormPlanInput(value: unknown): ParsedLongFormPlanInput 
     chapterCount:
       value.chapterCount === undefined
         ? 4
-        : integer(value.chapterCount, "chapterCount", LONG_FORM_LIMITS.chapterCountMin, LONG_FORM_LIMITS.chapterCountMax),
+        : integer(value.chapterCount, "chapterCount", limits.chapterCountMin, limits.chapterCountMax),
     targetDurationSeconds:
       value.targetDurationSeconds === undefined
         ? 240
         : integer(
             value.targetDurationSeconds,
             "targetDurationSeconds",
-            LONG_FORM_LIMITS.targetDurationMin,
-            LONG_FORM_LIMITS.targetDurationMax,
+            limits.targetDurationMin,
+            limits.targetDurationMax,
           ),
   };
 }
@@ -303,6 +326,98 @@ export function reviewLongFormChapter(data: LongFormPlanData, chapterId: string)
   return data.chapters.map((chapter, chapterIndex) =>
     chapterIndex === index ? { ...chapter, reviewed: true } : chapter,
   );
+}
+
+/** The scene timeline the long-form renderer will build, in seconds. */
+export function longFormTimelineSeconds(data: LongFormPlanData): number {
+  return data.chapters.reduce(
+    (total, chapter) =>
+      total + chapter.scenes.reduce((sum, scene) => sum + scene.durationSeconds, 0),
+    0,
+  );
+}
+
+/** The exact narration text sent to Deepgram, shared with the spend preflight. */
+export function longFormNarrationText(data: LongFormPlanData): string {
+  return data.chapters
+    .flatMap((chapter) => chapter.scenes.map((scene) => scene.narration.trim()))
+    .filter((line) => line.length > 0)
+    .join("\n\n");
+}
+
+/**
+ * A long-form movie is rendered from its scene durations, not from the plan's
+ * declared total. Refuse a ready plan whose reviewed scenes are shorter than
+ * the configured floor before any paid narration or render call.
+ */
+export function assertLongFormMinimumDuration(
+  data: LongFormPlanData,
+  minimumSeconds: number,
+): void {
+  const timeline = longFormTimelineSeconds(data);
+  if (timeline < minimumSeconds) {
+    throw new ApiError(
+      409,
+      "LONG_FORM_BELOW_MINIMUM",
+      `The reviewed chapter scenes total ${timeline} seconds, below the ${minimumSeconds}-second long-form minimum.`,
+    );
+  }
+}
+
+/**
+ * Check the exact scene document the renderer will receive before narration is
+ * paid for. This catches malformed restored plans that still satisfy the
+ * readiness and duration checks: an empty scripted chapter, a non-positive
+ * scene duration, more scenes than the renderer accepts, or narration text
+ * above the hard 15-character-per-second scene timeline budget.
+ */
+export function assertLongFormRenderable(data: LongFormPlanData): void {
+  const emptyChapter = data.chapters.find(
+    (chapter) => chapter.status === "scripted" && chapter.scenes.length === 0,
+  );
+  if (emptyChapter) {
+    throw new ApiError(
+      409,
+      "LONG_FORM_NOT_RENDERABLE",
+      `Chapter "${emptyChapter.title}" is scripted but has no scenes to render.`,
+    );
+  }
+  const scenes = data.chapters.flatMap((chapter) => chapter.scenes);
+  const invalid = scenes.find(
+    (scene) => !Number.isFinite(scene.durationSeconds) || scene.durationSeconds <= 0,
+  );
+  if (invalid) {
+    throw new ApiError(
+      409,
+      "LONG_FORM_NOT_RENDERABLE",
+      `Scene "${invalid.heading}" needs a positive duration before assembly.`,
+    );
+  }
+  if (scenes.length > VIDEO_MAX_SCENES) {
+    throw new ApiError(
+      409,
+      "LONG_FORM_NOT_RENDERABLE",
+      `The plan has ${scenes.length} scenes; a render accepts at most ${VIDEO_MAX_SCENES}.`,
+    );
+  }
+  if (scenes.length === 0) {
+    throw new ApiError(409, "LONG_FORM_NOT_RENDERABLE", "The plan has no scenes to render.");
+  }
+  const narration = longFormNarrationText(data);
+  if (narration.length > 0) {
+    const characters = Array.from(narration).length;
+    const timeline = longFormTimelineSeconds(data);
+    const budget = timeline * LONG_FORM_NARRATION_CHARS_PER_SECOND;
+    if (characters > budget) {
+      throw new ApiError(
+        409,
+        "LONG_FORM_NOT_RENDERABLE",
+        `The narration has ${characters} characters, but the scene timeline is ${timeline} seconds ` +
+          `and allows at most ${Math.floor(budget)} characters at ${LONG_FORM_NARRATION_CHARS_PER_SECOND} ` +
+          "characters per second. Shorten the narration or lengthen the scenes before rebuilding the plan.",
+      );
+    }
+  }
 }
 
 /** The paid assembly steps require an approved outline and every chapter reviewed. */

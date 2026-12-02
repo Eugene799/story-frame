@@ -1,8 +1,10 @@
+import { randomUUID } from "node:crypto";
 import { afterEach, describe, expect, it } from "vitest";
 import { emptyDocument } from "../shared/project-defaults";
 import type { BillingStateResponse } from "../shared/billing-contract";
 import type { LongFormPlan } from "../shared/longform-contract";
 import type { ProjectRecord } from "../shared/project-contract";
+import type { BackupBundle } from "../shared/studio-contract";
 import { createRealLongFormProduction } from "../server/longform-real";
 import type { UsageLedger } from "../server/usage-ledger";
 import { USER_A } from "./fake-supabase";
@@ -99,6 +101,7 @@ interface RealApp extends TestApp {
   calls: { deepgram: number; renderSubmits: number };
   failRenderSubmits: (fail: boolean) => void;
   holdDeepgram: () => () => void;
+  setDeepgramSeconds: (seconds: number) => void;
 }
 
 async function startRealApp(shared?: Pick<TestApp, "supabase" | "r2">): Promise<RealApp> {
@@ -108,6 +111,7 @@ async function startRealApp(shared?: Pick<TestApp, "supabase" | "r2">): Promise<
   const calls = { deepgram: 0, renderSubmits: 0 };
   let failRenders = false;
   let deepgramHold: Promise<void> | null = null;
+  let deepgramWav = WAV;
   const fetchImpl = (async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = String(input);
     if (url.startsWith("https://r2.example.test/")) {
@@ -123,7 +127,7 @@ async function startRealApp(shared?: Pick<TestApp, "supabase" | "r2">): Promise<
     if (url.startsWith(SPEAK_PREFIX)) {
       calls.deepgram += 1;
       if (deepgramHold) await deepgramHold;
-      return new Response(new Uint8Array(WAV), {
+      return new Response(new Uint8Array(deepgramWav), {
         status: 200,
         headers: { "Content-Type": "audio/wav" },
       });
@@ -195,6 +199,9 @@ async function startRealApp(shared?: Pick<TestApp, "supabase" | "r2">): Promise<
         release();
       };
     },
+    setDeepgramSeconds: (seconds: number) => {
+      deepgramWav = wavBytes(seconds);
+    },
   });
 }
 
@@ -217,13 +224,59 @@ async function createProject(app: TestApp): Promise<ProjectRecord> {
   return ((await response.json()) as { project: ProjectRecord }).project;
 }
 
+async function importCraftedLongForm(
+  app: TestApp,
+  chapters: Record<string, unknown>[],
+  totalDurationSeconds: number,
+): Promise<{ project: ProjectRecord; plan: LongFormPlan }> {
+  const source = await createProject(app);
+  const stamp = new Date().toISOString();
+  app.supabase.studioRecords.push({
+    id: randomUUID(),
+    owner_id: USER_A.id,
+    kind: "long_form",
+    record_key: `project-${source.id}`,
+    data: {
+      projectId: source.id,
+      projectVersion: source.version,
+      outline: "A crafted long-form plan.",
+      continuityNotes: "",
+      chapters,
+      outlineApproved: true,
+      status: "approved",
+      totalDurationSeconds,
+      assembledAt: null,
+      manifestHash: null,
+      demo: true,
+      narration: null,
+      renderExportId: null,
+    },
+    version: 1,
+    created_at: stamp,
+    updated_at: stamp,
+  });
+
+  const exported = await apiRequest(app.url, `/api/studio/projects/${source.id}/backup`);
+  expect(exported.status).toBe(200);
+  const bundle = ((await exported.json()) as { bundle: BackupBundle }).bundle;
+  const imported = await apiRequest(app.url, "/api/studio/backups/import", {
+    method: "POST",
+    body: JSON.stringify(bundle),
+  });
+  expect(imported.status).toBe(201);
+  const project = ((await imported.json()) as { project: ProjectRecord }).project;
+  const planResponse = await apiRequest(app.url, `/api/studio/projects/${project.id}/long-form`);
+  expect(planResponse.status).toBe(200);
+  return { project, plan: ((await planResponse.json()) as { plan: LongFormPlan }).plan };
+}
+
 async function plan(app: TestApp, project: ProjectRecord): Promise<LongFormPlan> {
   const response = await apiRequest(app.url, `/api/studio/projects/${project.id}/long-form/plan`, {
     method: "POST",
     body: JSON.stringify({
       projectVersion: project.version,
       chapterCount: 3,
-      targetDurationSeconds: 180,
+      targetDurationSeconds: 300,
     }),
   });
   expect(response.status).toBe(201);
@@ -402,7 +455,7 @@ describe("real long-form production", () => {
 
     await subscribe(app, "pro", "month");
 
-    // Pro includes 600 credits and this plan needs 180 seconds, so 500 settled
+    // Pro includes 600 credits and this plan needs 300 seconds, so 500 settled
     // credits already cross the allowance.
     app.supabase.videoUsage.push({
       id: "usage-long-form-preflight",
@@ -597,6 +650,175 @@ describe("real long-form production", () => {
     expect(app.calls.renderSubmits).toBe(1);
   });
 
+  it("refuses a restored plan whose narration is too long before paying Deepgram", async () => {
+    app = await startRealApp();
+    // 600 four-letter words per scene is 2,999 characters; the two scenes
+    // plus separators need 400 seconds at 15 cps, above the 300-second timeline.
+    const line = "word ".repeat(600).trim();
+    const { project, plan: restored } = await importCraftedLongForm(
+      app,
+      [
+        {
+          id: "chapter-1",
+          title: "1. Long narration",
+          summary: "A crafted chapter.",
+          targetDurationSeconds: 300,
+          status: "scripted",
+          reviewed: true,
+          script: `${line}\n\n${line}`,
+          scenes: [
+            {
+              heading: "Beat 1",
+              narration: line,
+              visualDirection: "",
+              onScreenText: "",
+              durationSeconds: 150,
+            },
+            {
+              heading: "Beat 2",
+              narration: line,
+              visualDirection: "",
+              onScreenText: "",
+              durationSeconds: 150,
+            },
+          ],
+          generatedAt: new Date().toISOString(),
+        },
+      ],
+      300,
+    );
+    // If the preflight regresses, this paid 301-second track would be measured
+    // and then rejected against the 300-second scene timeline.
+    app.setDeepgramSeconds(301);
+    await subscribe(app, "pro", "month");
+
+    const blocked = await assembleRequest(app, project, restored.version);
+    expect(blocked.status).toBe(409);
+    const body = (await blocked.json()) as { error?: { code?: string; message?: string } };
+    expect(body.error?.code).toBe("LONG_FORM_NOT_RENDERABLE");
+    expect(body.error?.message).toContain("narration");
+    expect(body.error?.message).toContain("300 seconds");
+
+    // The text/timeline check runs before the Deepgram reservation or call, so
+    // an overflowing restored plan cannot spend narration money.
+    expect(app.calls.deepgram).toBe(0);
+    expect(app.calls.renderSubmits).toBe(0);
+    expect(app.supabase.narrationUsage).toHaveLength(0);
+    const loaded = await loadPlan(app, project);
+    expect(loaded.narration).toBeNull();
+    expect(loaded.render).toBeNull();
+  });
+
+  it("refuses a restored plan with unspaced narration before paying Deepgram", async () => {
+    app = await startRealApp();
+    // Each scene is one token with no word boundary. The hard character budget
+    // must reject it regardless of whitespace.
+    const token = "x".repeat(3900);
+    const { project, plan: restored } = await importCraftedLongForm(
+      app,
+      [
+        {
+          id: "chapter-1",
+          title: "1. Unspaced narration",
+          summary: "A crafted chapter.",
+          targetDurationSeconds: 300,
+          status: "scripted",
+          reviewed: true,
+          script: token,
+          scenes: [
+            {
+              heading: "Beat 1",
+              narration: token,
+              visualDirection: "",
+              onScreenText: "",
+              durationSeconds: 150,
+            },
+            {
+              heading: "Beat 2",
+              narration: token,
+              visualDirection: "",
+              onScreenText: "",
+              durationSeconds: 150,
+            },
+          ],
+          generatedAt: new Date().toISOString(),
+        },
+      ],
+      300,
+    );
+    app.setDeepgramSeconds(301);
+    await subscribe(app, "pro", "month");
+
+    const blocked = await assembleRequest(app, project, restored.version);
+    expect(blocked.status).toBe(409);
+    const body = (await blocked.json()) as { error?: { code?: string; message?: string } };
+    expect(body.error?.code).toBe("LONG_FORM_NOT_RENDERABLE");
+    expect(body.error?.message).toContain("narration");
+    expect(body.error?.message).toContain("300 seconds");
+
+    expect(app.calls.deepgram).toBe(0);
+    expect(app.calls.renderSubmits).toBe(0);
+    expect(app.supabase.narrationUsage).toHaveLength(0);
+    const loaded = await loadPlan(app, project);
+    expect(loaded.narration).toBeNull();
+    expect(loaded.render).toBeNull();
+  });
+
+  it("refuses a restored plan with whitespace-separated chunks before paying Deepgram", async () => {
+    app = await startRealApp();
+    // Spaces every 40 characters do not change the character count; the hard
+    // timeline budget must reject it.
+    const spaced = Array.from({ length: 97 }, () => "x".repeat(40)).join(" ");
+    const { project, plan: restored } = await importCraftedLongForm(
+      app,
+      [
+        {
+          id: "chapter-1",
+          title: "1. Spaced narration",
+          summary: "A crafted chapter.",
+          targetDurationSeconds: 300,
+          status: "scripted",
+          reviewed: true,
+          script: spaced,
+          scenes: [
+            {
+              heading: "Beat 1",
+              narration: spaced,
+              visualDirection: "",
+              onScreenText: "",
+              durationSeconds: 150,
+            },
+            {
+              heading: "Beat 2",
+              narration: spaced,
+              visualDirection: "",
+              onScreenText: "",
+              durationSeconds: 150,
+            },
+          ],
+          generatedAt: new Date().toISOString(),
+        },
+      ],
+      300,
+    );
+    app.setDeepgramSeconds(301);
+    await subscribe(app, "pro", "month");
+
+    const blocked = await assembleRequest(app, project, restored.version);
+    expect(blocked.status).toBe(409);
+    const body = (await blocked.json()) as { error?: { code?: string; message?: string } };
+    expect(body.error?.code).toBe("LONG_FORM_NOT_RENDERABLE");
+    expect(body.error?.message).toContain("narration");
+    expect(body.error?.message).toContain("300 seconds");
+
+    expect(app.calls.deepgram).toBe(0);
+    expect(app.calls.renderSubmits).toBe(0);
+    expect(app.supabase.narrationUsage).toHaveLength(0);
+    const loaded = await loadPlan(app, project);
+    expect(loaded.narration).toBeNull();
+    expect(loaded.render).toBeNull();
+  });
+
   it("uses the planning route, narrates, meters usage, and submits a render", async () => {
     app = await startRealApp();
     const project = await createProject(app);
@@ -605,8 +827,8 @@ describe("real long-form production", () => {
     expect(built.demo).toBe(false);
     expect(built.outline).toBe("A three-part workshop story.");
     expect(built.chapters).toHaveLength(3);
-    expect(built.totalDurationSeconds).toBe(180);
-    expect(built.chapters.reduce((sum, chapter) => sum + chapter.targetDurationSeconds, 0)).toBe(180);
+    expect(built.totalDurationSeconds).toBe(300);
+    expect(built.chapters.reduce((sum, chapter) => sum + chapter.targetDurationSeconds, 0)).toBe(300);
     expect(built.chapters.map((chapter) => chapter.title)).toEqual([
       "1. Arrival",
       "2. The work",
