@@ -81,10 +81,21 @@ describe("legal placeholders", () => {
     ).toMatchObject({ ok: false, draftNotice: true });
   });
 
-  it("accepts a clean served legal page", () => {
+  it("accepts a clean served legal page with its heading", () => {
     expect(
-      classifyHostedLegalPage("/terms", 200, "text/html; charset=utf-8", "<h1>Terms</h1>"),
-    ).toMatchObject({ ok: true, status: 200 });
+      classifyHostedLegalPage(
+        "/terms",
+        200,
+        "text/html; charset=utf-8",
+        "<h1>StoryFrame Terms of Service</h1>",
+      ),
+    ).toMatchObject({ ok: true, status: 200, heading: true });
+  });
+
+  it("rejects a bare SPA shell without the legal heading", () => {
+    expect(
+      classifyHostedLegalPage("/privacy", 200, "text/html; charset=utf-8", '<div id="root"></div>'),
+    ).toMatchObject({ ok: false, heading: false });
   });
 });
 
@@ -129,6 +140,17 @@ describe("auth configuration", () => {
     expect(check.findings).toContain("mailer_autoconfirm is true");
     expect(check.findings).toContain("custom SMTP is not configured");
   });
+
+  it("fails when mailer_autoconfirm is absent", () => {
+    const check = classifyAuthConfig({
+      site_url: launchReady.site_url,
+      uri_allow_list: launchReady.uri_allow_list,
+      smtp_host: launchReady.smtp_host,
+      external_email_enabled: launchReady.external_email_enabled,
+    });
+    expect(check.status).toBe("fail");
+    expect(check.findings).toContain("mailer_autoconfirm is missing");
+  });
 });
 
 describe("expected hosted key names", () => {
@@ -149,11 +171,18 @@ describe("expected hosted key names", () => {
     });
   });
 
-  it("warns, but does not fail, when only an optional provider key is missing", () => {
+  it("warns, but does not fail, when only optional provider keys are missing", () => {
     expect(diffEnvKeys(["A", "PEXELS_API_KEY"], ["A"])).toMatchObject({
       status: "warn",
       missingRequired: [],
       missingOptional: ["PEXELS_API_KEY"],
+    });
+    expect(
+      diffEnvKeys(["A", "DEEPGRAM_API_KEY", "JSON2VIDEO_API_KEY", "OLLAMA_API_KEY"], ["A"]),
+    ).toMatchObject({
+      status: "warn",
+      missingRequired: [],
+      missingOptional: ["DEEPGRAM_API_KEY", "JSON2VIDEO_API_KEY", "OLLAMA_API_KEY"],
     });
   });
 
@@ -178,7 +207,6 @@ describe("RLS and grant drift", () => {
     name: "projects",
     kind: "r",
     rls: true,
-    policies: 1,
     browserGrants: 0,
     serviceReads: true,
   };
@@ -186,7 +214,6 @@ describe("RLS and grant drift", () => {
     name: "project_spend_summary",
     kind: "v",
     rls: false,
-    policies: 0,
     browserGrants: 0,
     serviceReads: true,
   };

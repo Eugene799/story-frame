@@ -16,6 +16,7 @@ function expectSecurityHeaders(response: Response): void {
   expect(csp).toContain("connect-src 'self'");
   expect(csp).not.toContain("unsafe-eval");
   expect(response.headers.get("strict-transport-security")).toBe(HSTS_VALUE);
+  expect(response.headers.get("x-content-type-options")).toBe("nosniff");
   expect(response.headers.get("referrer-policy")).toBe(REFERRER_POLICY_VALUE);
   expect(response.headers.get("x-frame-options")).toBe("DENY");
 }
@@ -33,6 +34,7 @@ describe("security header policy", () => {
     expect(headers["Strict-Transport-Security"]).toBe(
       "max-age=31536000; includeSubDomains",
     );
+    expect(headers["X-Content-Type-Options"]).toBe("nosniff");
     expect(headers["Referrer-Policy"]).toBe("strict-origin-when-cross-origin");
     expect(headers["X-Frame-Options"]).toBe("DENY");
   });

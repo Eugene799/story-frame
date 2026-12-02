@@ -87,10 +87,17 @@ export interface HostedLegalPage {
   contentType: string;
   draftNotice: boolean;
   placeholders: string[];
+  heading: boolean;
   ok: boolean;
 }
 
-/** The served page must be the reviewed copy, not the draft with its notice. */
+/** The reviewed page carries its own H1; the SPA shell carries none. */
+const EXPECTED_LEGAL_HEADINGS: Record<string, string> = {
+  "/privacy": "StoryFrame Privacy Policy",
+  "/terms": "StoryFrame Terms of Service",
+};
+
+/** The served page must be the reviewed copy, not the draft or the SPA shell. */
 export function classifyHostedLegalPage(
   path: string,
   status: number,
@@ -99,17 +106,23 @@ export function classifyHostedLegalPage(
 ): HostedLegalPage {
   const placeholders = [...new Set(body.match(PLACEHOLDER) ?? [])].sort().slice(0, 10);
   const draftNotice = /Draft for review\./.test(body);
+  const expectedHeading = EXPECTED_LEGAL_HEADINGS[path] ?? null;
+  const heading =
+    expectedHeading !== null &&
+    new RegExp(`<h1[^>]*>\\s*${expectedHeading}\\s*</h1>`, "i").test(body);
   return {
     path,
     status,
     contentType,
     draftNotice,
     placeholders,
+    heading,
     ok:
       status === 200 &&
       contentType.includes("text/html") &&
       !draftNotice &&
-      placeholders.length === 0,
+      placeholders.length === 0 &&
+      heading,
   };
 }
 
@@ -166,7 +179,7 @@ export function classifyAuthConfig(config: AuthConfigLike): AuthConfigCheck {
     );
   const allowListHasLoopback = allowListEntries.some((entry) => loopback.test(entry));
   const allowListHasWildcard = allowListEntries.includes("*");
-  const emailConfirmationsRequired = config.mailer_autoconfirm !== true;
+  const emailConfirmationsRequired = config.mailer_autoconfirm === false;
   const customSmtpConfigured = text(config.smtp_host).length > 0;
 
   const findings: string[] = [];
@@ -176,7 +189,8 @@ export function classifyAuthConfig(config: AuthConfigLike): AuthConfigCheck {
   if (!allowListIncludesSite) findings.push("uri_allow_list does not include the site origin");
   if (allowListHasLoopback) findings.push("uri_allow_list still allows loopback");
   if (allowListHasWildcard) findings.push("uri_allow_list is a wildcard");
-  if (!emailConfirmationsRequired) findings.push("mailer_autoconfirm is true");
+  if (typeof config.mailer_autoconfirm !== "boolean") findings.push("mailer_autoconfirm is missing");
+  else if (!emailConfirmationsRequired) findings.push("mailer_autoconfirm is true");
   if (!customSmtpConfigured) findings.push("custom SMTP is not configured");
   if (config.external_email_enabled === false) findings.push("email signups are disabled");
 
@@ -203,9 +217,12 @@ export const CLIENT_SAFE_KEYS = new Set([
 export const OPTIONAL_HOSTED_KEYS = new Set([
   "CLOUDFLARE_ACCOUNT_ID",
   "CLOUDFLARE_AI_API_TOKEN",
+  "DEEPGRAM_API_KEY",
   "EVERYPIXEL_CLIENT_ID",
   "EVERYPIXEL_SECRET_ID",
+  "JSON2VIDEO_API_KEY",
   "LEONARDO_API_KEY",
+  "OLLAMA_API_KEY",
   "PEXELS_API_KEY",
   "PIXABAY_API_KEY",
 ]);
@@ -258,7 +275,6 @@ export interface RelationRow {
   name: string;
   kind: string;
   rls: boolean;
-  policies: number;
   browserGrants: number;
   serviceReads: boolean;
 }

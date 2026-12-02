@@ -174,8 +174,6 @@ select
   c.relname as name,
   c.relkind as kind,
   c.relrowsecurity as rls,
-  (select count(*) from pg_policies p
-     where p.schemaname = 'public' and p.tablename = c.relname)::int as policies,
   (select count(*) from information_schema.role_table_grants g
      where g.table_schema = 'public' and g.table_name = c.relname
        and g.grantee in ('anon', 'authenticated'))::int as browser_grants,
@@ -195,7 +193,6 @@ function relationRows(rows: Record<string, unknown>[]): RelationRow[] {
     name: String(row.name ?? ""),
     kind: String(row.kind ?? ""),
     rls: truthy(row.rls),
-    policies: Number(row.policies ?? 0),
     browserGrants: Number(row.browser_grants ?? 0),
     serviceReads: truthy(row.service_reads),
   }));

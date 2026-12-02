@@ -47,6 +47,11 @@ Pass* before releasing — the API's deprecated `autoDeploy` field cannot expres
 That mismatch is known and is not corrected by a push; a Blueprint sync would
 try to apply `starter`.
 
+**Stored env must be deployable.** `BILLING_PROVIDER=stripe` requires both
+`STRIPE_SECRET_KEY` and `STRIPE_WEBHOOK_SECRET`; the server throws at startup
+without them. `npm run verify:launch` reports missing required key names
+without printing values. Fix the stored env before pushing.
+
 ## How the gate behaves
 
 - A normal push to `story-frame` creates a GitHub Actions run, and Render starts
@@ -109,7 +114,9 @@ preflight reports a `FAIL`. A preflight run against the old deploy proves the
 old deploy is healthy; it is a baseline, not evidence for the new commit. On
 the current `961f26c` baseline, the `/api/version` check fails because that
 endpoint is not live yet; that single expected failure disappears after the
-first release that includes it.
+first release that includes it. The free instance may be asleep; the first
+request can fail with an origin error. Warm `/api/health` and rerun the
+preflight before treating that as a regression.
 
 ## 2. Push and watch CI
 

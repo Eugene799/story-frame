@@ -69,6 +69,7 @@ export function buildSecurityHeaders(
   return {
     "Content-Security-Policy": contentSecurityPolicy(sources),
     "Strict-Transport-Security": HSTS_VALUE,
+    "X-Content-Type-Options": "nosniff",
     // frame-ancestors covers modern browsers; this covers the rest.
     "X-Frame-Options": "DENY",
     "Referrer-Policy": REFERRER_POLICY_VALUE,
