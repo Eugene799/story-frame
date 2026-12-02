@@ -141,6 +141,15 @@ export interface DiscoveryAccountLedger {
   }): Promise<DiscoveryAccountReservation>;
   /** Releases only the caller's search lock. */
   releaseSearch(input: { ownerId: string; day: string; holder: string }): Promise<void>;
+  /**
+   * Refunds a batch count after a failed provider call without touching the
+   * search lease, which `releaseSearch` clears. The spacing timestamp is
+   * preserved so the ten-minute gap still protects the search bucket. Call
+   * this before `releaseSearch`: the holder guard needs the live lease.
+   */
+  releaseBatch(input: { ownerId: string; day: string; holder: string }): Promise<void>;
+  /** Refunds a refresh count after its provider call failed. */
+  releaseRefresh(input: { ownerId: string; day: string }): Promise<void>;
   /** Read-only usage for account quota display; never creates a row. */
   usage(input: { ownerId: string; day: string }): Promise<DiscoveryAccountUsage>;
 }
@@ -272,6 +281,8 @@ export function createSupabaseDiscoveryQuotaLedger(
 const ACCOUNT_BATCH_RPC = "reserve_youtube_discovery_batch";
 const ACCOUNT_REFRESH_RPC = "reserve_youtube_discovery_refresh";
 const ACCOUNT_RELEASE_RPC = "release_youtube_discovery_search";
+const ACCOUNT_BATCH_RELEASE_RPC = "release_youtube_discovery_batch";
+const ACCOUNT_REFRESH_RELEASE_RPC = "release_youtube_discovery_refresh";
 const ACCOUNT_TABLE = "youtube_discovery_account_ledger";
 
 function accountInputError(message: string): DiscoveryQuotaError {
@@ -335,6 +346,23 @@ export function createSupabaseDiscoveryAccountLedger(
     return { ok: true };
   }
 
+  async function releaseHolderRpc(
+    rpc: string,
+    input: { ownerId: string; day: string; holder: string },
+  ): Promise<void> {
+    if (input.ownerId.trim().length === 0 || !DAY_PATTERN.test(input.day) || input.holder.trim().length === 0) {
+      throw accountInputError("A discovery release needs an owner, day, and holder.");
+    }
+    await request(`${base}/rest/v1/rpc/${rpc}`, {
+      method: "POST",
+      body: JSON.stringify({
+        p_owner_id: input.ownerId,
+        p_day: input.day,
+        p_holder: input.holder,
+      }),
+    });
+  }
+
   return {
     async reserveBatch(input) {
       validAccountInput(input);
@@ -375,17 +403,24 @@ export function createSupabaseDiscoveryAccountLedger(
     },
 
     async releaseSearch(input) {
-      if (input.ownerId.trim().length === 0 || !DAY_PATTERN.test(input.day) || input.holder.trim().length === 0) {
-        throw accountInputError("A discovery search release needs an owner, day, and holder.");
+      await releaseHolderRpc(ACCOUNT_RELEASE_RPC, input);
+    },
+
+    async releaseBatch(input) {
+      await releaseHolderRpc(ACCOUNT_BATCH_RELEASE_RPC, input);
+    },
+
+    async releaseRefresh(input) {
+      if (input.ownerId.trim().length === 0 || !DAY_PATTERN.test(input.day)) {
+        throw accountInputError("A discovery refresh release needs an owner and Pacific day.");
       }
       await request(
-        `${base}/rest/v1/rpc/${ACCOUNT_RELEASE_RPC}`,
+        `${base}/rest/v1/rpc/${ACCOUNT_REFRESH_RELEASE_RPC}`,
         {
           method: "POST",
           body: JSON.stringify({
             p_owner_id: input.ownerId,
             p_day: input.day,
-            p_holder: input.holder,
           }),
         },
       );

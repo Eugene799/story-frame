@@ -107,10 +107,10 @@ Other commands:
 
 ```bash
 npm run check             # TypeScript type-check (app, server, scripts, tests)
-npm test                  # Vitest (101 files / 947 tests; mocked providers + fake Supabase)
+npm test                  # Vitest (102 files / 962 tests; mocked providers + fake Supabase)
 npm run verify:local-gates # local fake-backed checks for Phase 17/22/D6 gates
 npm run verify:load -- --help # Phase 22 read-only load harness; --approve sends requests
-npm run verify:youtube-gate # YouTube OAuth preflight; add --technical before Google facts exist
+npm run verify:youtube-gate # YouTube OAuth preflight; --technical stays local, --discovery checks live migrations 41–42 and ledger reads
 npm run build             # type-check + production frontend build
 npm run smoke:live        # opt-in: five real requests + ledger check (see Tests)
 npm run verify:live-routes # provider-free two-user live route + ledger checks
@@ -1573,6 +1573,10 @@ for comments and exact-fingerprint approval.
   of an existing batch reuses its saved video ids through one `videos.list`
   call, with no `search.list`; first batches, per-account caps, the search lock,
   and the held-back 20-search/500-unit reserve are enforced by migrations 41–42.
+  A search or videos call that throws refunds the failed attempt's account batch
+  or refresh slot through the release RPCs while leaving its quota reservation
+  spent. `npm run verify:youtube-gate -- --discovery` checks the mode, key,
+  migration 41–42 readability, and release RPCs before live is enabled.
   No `AIza` key exists, so every card stays demo-labeled.
 
 Migrations 24–34, 41, and 42 (the YouTube quota and account ledgers) remain **local/unapplied**;

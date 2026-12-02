@@ -128,6 +128,65 @@ as $$
      and search_holder = p_holder;
 $$;
 
+-- A provider call that throws produced no evidence, so refund the batch slot
+-- it reserved. Only the attempt that still holds the search lease may refund,
+-- so a stale process cannot decrement a newer attempt's count; the adapter
+-- releases that lease separately. The batch's last_batch_at is intentionally
+-- kept: the ten-minute gap still protects the search bucket after a retry.
+-- The quota reservations are not refunded.
+create or replace function public.release_youtube_discovery_batch(
+  p_owner_id uuid,
+  p_day date,
+  p_holder uuid
+)
+returns boolean
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_released boolean;
+begin
+  update public.youtube_discovery_account_ledger
+     set batches = batches - 1,
+         updated_at = now()
+   where owner_id = p_owner_id
+     and day = p_day
+     and batches > 0
+     and search_holder = p_holder
+  returning true into v_released;
+
+  return coalesce(v_released, false);
+end;
+$$;
+
+-- A failed refresh re-reads no evidence, so refund its slot. The refresh cap is
+-- one per day, and only a successful reservation reaches the release path, so
+-- this cannot be called twice for the same reservation.
+create or replace function public.release_youtube_discovery_refresh(
+  p_owner_id uuid,
+  p_day date
+)
+returns boolean
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_released boolean;
+begin
+  update public.youtube_discovery_account_ledger
+     set refreshes = refreshes - 1,
+         updated_at = now()
+   where owner_id = p_owner_id
+     and day = p_day
+     and refreshes > 0
+  returning true into v_released;
+
+  return coalesce(v_released, false);
+end;
+$$;
+
 revoke all on function public.reserve_youtube_discovery_batch(uuid, date, integer, integer, uuid, integer, timestamptz)
   from public, anon, authenticated;
 grant execute on function public.reserve_youtube_discovery_batch(uuid, date, integer, integer, uuid, integer, timestamptz)
@@ -141,4 +200,14 @@ grant execute on function public.reserve_youtube_discovery_refresh(uuid, date, i
 revoke all on function public.release_youtube_discovery_search(uuid, date, uuid)
   from public, anon, authenticated;
 grant execute on function public.release_youtube_discovery_search(uuid, date, uuid)
+  to service_role;
+
+revoke all on function public.release_youtube_discovery_batch(uuid, date, uuid)
+  from public, anon, authenticated;
+grant execute on function public.release_youtube_discovery_batch(uuid, date, uuid)
+  to service_role;
+
+revoke all on function public.release_youtube_discovery_refresh(uuid, date)
+  from public, anon, authenticated;
+grant execute on function public.release_youtube_discovery_refresh(uuid, date)
   to service_role;

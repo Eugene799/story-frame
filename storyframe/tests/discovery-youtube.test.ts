@@ -195,10 +195,11 @@ describe("YouTube discovery evidence", () => {
   it("refuses before any provider call when the data-unit bucket is exhausted", async () => {
     const { client, calls } = fakeClient({ videos: [video("video-1")] });
     const memory = createMemoryDiscoveryQuotaLedger({ [`${DAY}:units`]: 9_500 });
+    const account = createMemoryDiscoveryAccountLedger();
     const provider = createYouTubeDiscoveryEvidence({
       client,
       ledger: memory.ledger,
-      account: createMemoryDiscoveryAccountLedger().ledger,
+      account: account.ledger,
     });
 
     await expect(provider.evidence(OWNER, PREFS, NOW)).rejects.toMatchObject({
@@ -210,6 +211,8 @@ describe("YouTube discovery evidence", () => {
     // the tiny videos.list reservation could have been saved by reordering.
     expect(memory.used(DAY, "search")).toBe(1);
     expect(memory.used(DAY, "units")).toBe(9_500);
+    // Nothing reached the provider, so the account keeps its batch slot too.
+    expect(account.used(OWNER, DAY).batches).toBe(0);
   });
 
   it("surfaces a provider quota refusal without inventing evidence", async () => {
@@ -229,6 +232,129 @@ describe("YouTube discovery evidence", () => {
     // A refused provider call still consumed its reserved quota.
     expect(memory.used(DAY, "search")).toBe(1);
     expect(memory.used(DAY, "units")).toBe(1);
+  });
+
+  it("refunds the account batch slot when search.list throws and allows a retry", async () => {
+    const failed = fakeClient({
+      searchError: new YouTubeDataError("UNAVAILABLE", "provider down"),
+    });
+    const memory = createMemoryDiscoveryQuotaLedger();
+    const account = createMemoryDiscoveryAccountLedger();
+    const provider = createYouTubeDiscoveryEvidence({
+      client: failed.client,
+      ledger: memory.ledger,
+      account: account.ledger,
+    });
+
+    await expect(provider.evidence(OWNER, PREFS, NOW)).rejects.toMatchObject({
+      code: "UNAVAILABLE",
+    });
+    // The failed attempt cost quota (Google may have charged it) but not the
+    // account's batch slot.
+    expect(memory.used(DAY, "search")).toBe(1);
+    expect(memory.used(DAY, "units")).toBe(1);
+    expect(failed.calls.videos).toHaveLength(0);
+    expect(account.used(OWNER, DAY).batches).toBe(0);
+
+    const retry = createYouTubeDiscoveryEvidence({
+      client: fakeClient({ videos: [video("video-1")] }).client,
+      ledger: memory.ledger,
+      account: account.ledger,
+    });
+    // The ten-minute gap still applies after a failed attempt.
+    await expect(retry.evidence(OWNER, PREFS, NOW + 60_000)).rejects.toMatchObject({
+      code: "DISCOVERY_ACCOUNT_LIMIT",
+    });
+    const evidence = await retry.evidence(OWNER, PREFS, NOW + 10 * 60_000);
+    expect(evidence.map((item) => item.id)).toEqual(["youtube-video-1"]);
+    expect(account.used(OWNER, DAY).batches).toBe(1);
+  });
+
+  it("refunds the account batch slot when videos.list throws", async () => {
+    const failed = fakeClient({
+      search: ["video-1"],
+      videosError: new YouTubeDataError("UNAVAILABLE", "provider down"),
+    });
+    const account = createMemoryDiscoveryAccountLedger();
+    const provider = createYouTubeDiscoveryEvidence({
+      client: failed.client,
+      ledger: createMemoryDiscoveryQuotaLedger().ledger,
+      account: account.ledger,
+    });
+
+    await expect(provider.evidence(OWNER, PREFS, NOW)).rejects.toMatchObject({
+      code: "UNAVAILABLE",
+    });
+    expect(failed.calls.search).toHaveLength(1);
+    expect(failed.calls.videos).toHaveLength(1);
+    expect(account.used(OWNER, DAY).batches).toBe(0);
+  });
+
+  it("refunds the batch slot but not the quota on an ambiguous timeout", async () => {
+    const timeout = new Error("The conversion timed out without a response.");
+    timeout.name = "TimeoutError";
+    const memory = createMemoryDiscoveryQuotaLedger();
+    const account = createMemoryDiscoveryAccountLedger();
+    const provider = createYouTubeDiscoveryEvidence({
+      client: fakeClient({ searchError: timeout }).client,
+      ledger: memory.ledger,
+      account: account.ledger,
+    });
+
+    await expect(provider.evidence(OWNER, PREFS, NOW)).rejects.toBe(timeout);
+    // The request may have reached Google, so its quota stays reserved. The
+    // account slot is still refunded because no evidence was produced.
+    expect(memory.used(DAY, "search")).toBe(1);
+    expect(memory.used(DAY, "units")).toBe(1);
+    expect(account.used(OWNER, DAY).batches).toBe(0);
+  });
+
+  it("keeps the batch slot when a successful search returns no videos", async () => {
+    const { client } = fakeClient({ search: [] });
+    const account = createMemoryDiscoveryAccountLedger();
+    const provider = createYouTubeDiscoveryEvidence({
+      client,
+      ledger: createMemoryDiscoveryQuotaLedger().ledger,
+      account: account.ledger,
+    });
+
+    expect(await provider.evidence(OWNER, PREFS, NOW)).toEqual([]);
+    // A provider response, even an empty one, is a completed search attempt.
+    expect(account.used(OWNER, DAY).batches).toBe(1);
+  });
+
+  it("refunds the account refresh slot when videos.list throws and allows a retry", async () => {
+    const failed = fakeClient({
+      videosError: new YouTubeDataError("UNAVAILABLE", "provider down"),
+    });
+    const memory = createMemoryDiscoveryQuotaLedger();
+    const account = createMemoryDiscoveryAccountLedger();
+    const provider = createYouTubeDiscoveryEvidence({
+      client: failed.client,
+      ledger: memory.ledger,
+      account: account.ledger,
+    });
+
+    await expect(
+      provider.refreshEvidence(OWNER, ["youtube-video-1"], PREFS, NOW),
+    ).rejects.toMatchObject({ code: "UNAVAILABLE" });
+    expect(memory.used(DAY, "units")).toBe(1);
+    expect(account.used(OWNER, DAY).refreshes).toBe(0);
+
+    const retry = createYouTubeDiscoveryEvidence({
+      client: fakeClient({ videos: [video("video-1")] }).client,
+      ledger: memory.ledger,
+      account: account.ledger,
+    });
+    const evidence = await retry.refreshEvidence(
+      OWNER,
+      ["youtube-video-1"],
+      PREFS,
+      NOW + 1_000,
+    );
+    expect(evidence.map((item) => item.id)).toEqual(["youtube-video-1"]);
+    expect(account.used(OWNER, DAY).refreshes).toBe(1);
+    expect(memory.used(DAY, "units")).toBe(2);
   });
 
   it("does not reserve quota without a usable niche", async () => {

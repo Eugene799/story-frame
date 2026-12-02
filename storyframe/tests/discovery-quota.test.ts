@@ -270,4 +270,59 @@ describe("Supabase discovery account ledger", () => {
       p_holder: "22222222-2222-4222-8222-222222222222",
     });
   });
+
+  it("refunds failed batch and refresh slots through their release RPCs", async () => {
+    const batch = accountLedgerWith(() => new Response("true", { status: 200 }));
+    await batch.ledger.releaseBatch({
+      ownerId: "11111111-1111-4111-8111-111111111111",
+      day: "2026-12-01",
+      holder: "22222222-2222-4222-8222-222222222222",
+    });
+    expect(batch.calls[0]?.url).toBe(
+      "https://project.supabase.co/rest/v1/rpc/release_youtube_discovery_batch",
+    );
+    expect(JSON.parse(String(batch.calls[0]?.init.body))).toEqual({
+      p_owner_id: "11111111-1111-4111-8111-111111111111",
+      p_day: "2026-12-01",
+      p_holder: "22222222-2222-4222-8222-222222222222",
+    });
+
+    const refresh = accountLedgerWith(() => new Response("false", { status: 200 }));
+    await refresh.ledger.releaseRefresh({
+      ownerId: "11111111-1111-4111-8111-111111111111",
+      day: "2026-12-01",
+    });
+    expect(refresh.calls[0]?.url).toBe(
+      "https://project.supabase.co/rest/v1/rpc/release_youtube_discovery_refresh",
+    );
+    expect(JSON.parse(String(refresh.calls[0]?.init.body))).toEqual({
+      p_owner_id: "11111111-1111-4111-8111-111111111111",
+      p_day: "2026-12-01",
+    });
+  });
+
+  it("rejects a release without an owner, holder, or Pacific day", async () => {
+    const { calls, ledger } = accountLedgerWith(() => new Response("true", { status: 200 }));
+    await expect(
+      ledger.releaseBatch({
+        ownerId: "  ",
+        day: "2026-12-01",
+        holder: "22222222-2222-4222-8222-222222222222",
+      }),
+    ).rejects.toMatchObject({ code: "DISCOVERY_LEDGER_UNAVAILABLE" });
+    await expect(
+      ledger.releaseBatch({
+        ownerId: "11111111-1111-4111-8111-111111111111",
+        day: "12/01/2026",
+        holder: "22222222-2222-4222-8222-222222222222",
+      }),
+    ).rejects.toMatchObject({ code: "DISCOVERY_LEDGER_UNAVAILABLE" });
+    await expect(
+      ledger.releaseRefresh({
+        ownerId: "11111111-1111-4111-8111-111111111111",
+        day: "12/01/2026",
+      }),
+    ).rejects.toMatchObject({ code: "DISCOVERY_LEDGER_UNAVAILABLE" });
+    expect(calls).toHaveLength(0);
+  });
 });

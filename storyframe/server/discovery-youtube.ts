@@ -228,9 +228,17 @@ export function createYouTubeDiscoveryEvidence(
         return videoById(ids, videos)
           .slice(0, DISCOVERY_MAX_EVIDENCE)
           .map((video) => toEvidence(video, preferences, now));
+      } catch (error) {
+        // Any failure after the batch slot was reserved produced no evidence,
+        // so it must not spend one of the account's four daily batch slots. The
+        // quota reservations stay spent: Google may already have charged the
+        // call, and an ambiguous timeout cannot be safely refunded.
+        await options.account.releaseBatch({ ownerId, day, holder }).catch(() => undefined);
+        throw error;
       } finally {
         // A failed provider call must not hold the account's search slot until
-        // the lease expires. A failed release is bounded by the lease TTL.
+        // the lease expires. The refund above runs first because it needs the
+        // holder; a failed release is bounded by the lease TTL.
         await options.account.releaseSearch({ ownerId, day, holder }).catch(() => undefined);
       }
     },
@@ -251,15 +259,23 @@ export function createYouTubeDiscoveryEvidence(
       });
       if (!account.ok) throw accountRefusal(account.reason);
 
-      // Refresh deliberately has no search reservation: it only re-reads the
-      // saved ids, which is one data-pool unit.
-      await reserve(options.ledger, day, "units", DISCOVERY_VIDEOS_UNITS, limits.units);
-      const videos = await options.client.videos({
-        ids: unique,
-        regionCode: preferences.region,
-        language: preferences.language,
-      });
-      return videoById(unique, videos).map((video) => toEvidence(video, preferences, now));
+      try {
+        // Refresh deliberately has no search reservation: it only re-reads the
+        // saved ids, which is one data-pool unit.
+        await reserve(options.ledger, day, "units", DISCOVERY_VIDEOS_UNITS, limits.units);
+        const videos = await options.client.videos({
+          ids: unique,
+          regionCode: preferences.region,
+          language: preferences.language,
+        });
+        return videoById(unique, videos).map((video) => toEvidence(video, preferences, now));
+      } catch (error) {
+        // Any failure after the refresh slot was reserved produced no evidence,
+        // so it must not spend the account's single daily refresh; the data-unit
+        // reservation stays spent (see evidence above).
+        await options.account.releaseRefresh({ ownerId, day }).catch(() => undefined);
+        throw error;
+      }
     },
 
     async accountUsage(ownerId, now) {

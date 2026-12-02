@@ -87,7 +87,10 @@ behalf. Put a client secret in Settings → Project settings → Secrets, never 
 Run `npm run verify:youtube-gate` from `storyframe/`. The command makes no Google call and
 prints no secret. It checks the four client inputs plus the local callback and token
 implementation, then reads [`gate-facts.json`](gate-facts.json) for the Google-side project,
-channel, legal, compliance, and lifecycle facts. The manifest groups related checks under
+channel, legal, compliance, and lifecycle facts. `--discovery` runs a separate live
+discovery readiness check, which reads the Supabase ledger tables (migrations 41–42) and
+probes the failed-call release RPCs without changing a row; `--technical` remains offline.
+The manifest groups related checks under
 `confirmed`; each gate line names the prerequisites covered by its group. It exits `1` until
 every group is confirmed; `--technical` limits the run to the executable OAuth checks, does
 not read the manifest, and is the mode that can pass before a client secret exists. `--json` prints the machine-readable result. Fill the manifest

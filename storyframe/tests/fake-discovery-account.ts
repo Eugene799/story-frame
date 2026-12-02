@@ -79,6 +79,18 @@ export function createMemoryDiscoveryAccountLedger(): MemoryDiscoveryAccountLedg
         entry.holder = null;
         entry.expiresAt = 0;
       },
+      async releaseBatch(input) {
+        const entry = days.get(key(input.ownerId, input.day));
+        if (!entry || entry.holder !== input.holder || entry.batches < 1) return;
+        // Keep lastBatchAt: the failed attempt still counts toward the gap. The
+        // lease is left for releaseSearch, which the adapter always calls.
+        entry.batches -= 1;
+      },
+      async releaseRefresh(input) {
+        const entry = days.get(key(input.ownerId, input.day));
+        if (!entry || entry.refreshes < 1) return;
+        entry.refreshes -= 1;
+      },
       async usage(input) {
         const entry = dayFor(input.ownerId, input.day);
         return {

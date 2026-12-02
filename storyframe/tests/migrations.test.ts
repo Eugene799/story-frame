@@ -416,6 +416,30 @@ describe("studio migration upgrade path", () => {
               [owner],
             )
           )[0]?.reserved ?? false;
+        const releaseBatch = async (owner: string, holder: string): Promise<boolean> =>
+          (
+            await as<{ released: boolean }>(
+              db,
+              "service_role",
+              null,
+              `select public.release_youtube_discovery_batch(
+                 $1::uuid, '2026-12-03'::date, $2::uuid
+               ) as released`,
+              [owner, holder],
+            )
+          )[0]?.released ?? false;
+        const releaseRefresh = async (owner: string): Promise<boolean> =>
+          (
+            await as<{ released: boolean }>(
+              db,
+              "service_role",
+              null,
+              `select public.release_youtube_discovery_refresh(
+                 $1::uuid, '2026-12-03'::date
+               ) as released`,
+              [owner],
+            )
+          )[0]?.released ?? false;
 
         expect(await reserveBatch(USER_A, "2026-12-03T12:00:00Z", HOLDER_1)).toBe(true);
         // The first search is still in flight, so the next batch is refused.
@@ -461,6 +485,54 @@ describe("studio migration upgrade path", () => {
             )
           )[0].allowed,
         ).toBe(false);
+
+        // A failed provider call refunds its slot through the release RPCs.
+        // The batch release only works for the holder that still owns the
+        // search lease, and it keeps last_batch_at so the gap still applies.
+        expect(await releaseBatch(USER_A, HOLDER_5)).toBe(false);
+        expect(await releaseRefresh(USER_A)).toBe(true);
+        expect(await releaseRefresh(USER_A)).toBe(false);
+        expect(
+          await count(
+            db,
+            "youtube_discovery_account_ledger",
+            "owner_id = $1 and day = '2026-12-03' and batches = 4 and refreshes = 0",
+            [USER_A],
+          ),
+        ).toBe(1);
+
+        expect(await reserveBatch(USER_B, "2026-12-03T13:00:00Z", HOLDER_1)).toBe(true);
+        // A stale holder cannot refund a reservation it no longer owns.
+        expect(await releaseBatch(USER_B, HOLDER_2)).toBe(false);
+        expect(
+          await count(
+            db,
+            "youtube_discovery_account_ledger",
+            "owner_id = $1 and day = '2026-12-03' and batches = 1",
+            [USER_B],
+          ),
+        ).toBe(1);
+        expect(await releaseBatch(USER_B, HOLDER_1)).toBe(true);
+        expect(
+          await count(
+            db,
+            "youtube_discovery_account_ledger",
+            "owner_id = $1 and day = '2026-12-03' and batches = 0",
+            [USER_B],
+          ),
+        ).toBe(1);
+        // The refund leaves the lease to releaseSearch; releasing it first
+        // would have made the holder-guarded refund a no-op.
+        await releaseSearch(USER_B, HOLDER_1);
+        // The failed attempt still counts toward the ten-minute gap.
+        expect(await reserveBatch(USER_B, "2026-12-03T13:05:00Z", HOLDER_2)).toBe(false);
+        expect(await reserveBatch(USER_B, "2026-12-03T13:10:00Z", HOLDER_2)).toBe(true);
+        expect(await releaseBatch(USER_B, HOLDER_2)).toBe(true);
+        await releaseSearch(USER_B, HOLDER_2);
+        // A refunded refresh slot can be reserved again for the same day.
+        expect(await reserveRefresh(USER_B)).toBe(true);
+        expect(await releaseRefresh(USER_B)).toBe(true);
+        expect(await reserveRefresh(USER_B)).toBe(true);
 
         expect(upgradeMigrations).toEqual([]);
         expect(await count(db, "studio_records", "true")).toBe(3);

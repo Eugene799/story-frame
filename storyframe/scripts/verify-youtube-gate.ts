@@ -5,16 +5,23 @@ import {
   formatYouTubeGateReport,
   runYouTubeGate,
 } from "../server/youtube-gate";
+import {
+  formatDiscoveryGateReport,
+  runDiscoveryGate,
+} from "../server/discovery-gate";
 
 /**
  * Usage:
  *   npm run verify:youtube-gate
  *   npm run verify:youtube-gate -- --technical
  *   npm run verify:youtube-gate -- --facts docs/youtube-oauth/gate-facts.json
+ *   npm run verify:youtube-gate -- --discovery
  *
  * The default command checks the four client inputs plus every documented
  * submission prerequisite. `--technical` runs only the local OAuth checks and
- * is the mode that can pass before Google-side facts are supplied.
+ * makes no network call, so it can pass before Google-side facts are supplied.
+ * `--discovery` runs the separate live discovery readiness gate: mode, Data API
+ * key, ledger configuration, migrations 41–42, and the release RPCs.
  *
  * Exit codes: 0 gate passed, 1 gate blocked, 2 invalid usage.
  */
@@ -29,6 +36,7 @@ try {
 
 const args = process.argv.slice(2);
 let technicalOnly = false;
+let discoveryOnly = false;
 let json = false;
 let factsPath = DEFAULT_YOUTUBE_GATE_FACTS_PATH;
 
@@ -36,6 +44,8 @@ for (let index = 0; index < args.length; index += 1) {
   const arg = args[index];
   if (arg === "--technical") {
     technicalOnly = true;
+  } else if (arg === "--discovery") {
+    discoveryOnly = true;
   } else if (arg === "--json") {
     json = true;
   } else if (arg === "--facts") {
@@ -50,10 +60,11 @@ for (let index = 0; index < args.length; index += 1) {
   } else if (arg === "--help" || arg === "-h") {
     console.log(
       [
-        "Usage: npm run verify:youtube-gate -- [--technical] [--json] [--facts <path>]",
+        "Usage: npm run verify:youtube-gate -- [--technical|--discovery] [--json] [--facts <path>]",
         "",
-        "Default: full submission gate; needs confirmed facts in the manifest.",
-        "--technical: local OAuth checks only; does not read the facts manifest.",
+        "Default: full OAuth submission gate; needs confirmed facts.",
+        "--technical: local OAuth checks only; no facts manifest and no network call.",
+        "--discovery: live discovery readiness; checks migrations 41-42 and ledger reads.",
         "--json: print the machine-readable result.",
         "",
         "Exit codes: 0 passed, 1 blocked, 2 invalid usage.",
@@ -65,6 +76,13 @@ for (let index = 0; index < args.length; index += 1) {
     process.exitCode = 2;
     process.exit();
   }
+}
+
+if (discoveryOnly) {
+  const discovery = await runDiscoveryGate({ env: process.env });
+  console.log(json ? JSON.stringify(discovery, null, 2) : formatDiscoveryGateReport(discovery));
+  process.exitCode = discovery.ok ? 0 : 1;
+  process.exit();
 }
 
 const result = runYouTubeGate({ factsPath, technicalOnly });

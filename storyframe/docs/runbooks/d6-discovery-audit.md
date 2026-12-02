@@ -47,10 +47,17 @@ provider and every card stays demo-labeled.
   batch and saved-refresh costs, and `canRefresh` reasons; the Discover panel shows
   the remaining budget and disables the action before an exhausted bucket would
   refuse it. Per-account caps are enforced by the ledger when the action runs.
+  A search or videos call that throws refunds the account's batch or refresh slot
+  through the release RPCs, while the quota reservations stay spent: Google may
+  have charged the call and a timeout is ambiguous.
 
 Wiring requires all of: `YOUTUBE_DISCOVERY_MODE=live`, an `AIza` Data API key,
-migrations 41–42 applied to the target schema, and a recorded product decision. Until
-then the adapter is inert and the seam reports a demo reason.
+migrations 41–42 applied to the target schema, and a recorded product decision.
+Run `npm run verify:youtube-gate -- --discovery` before enabling live: it checks
+the mode and key shape, reads both ledger tables through PostgREST, and probes the
+release RPCs with a nonexistent owner so no row changes. The OAuth submission
+default does not run these ledger probes; `--technical` stays local-only. Until
+every input is present the adapter is inert and the seam reports a demo reason.
 
 ## 1. Current local evidence
 
