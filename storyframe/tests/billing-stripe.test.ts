@@ -490,6 +490,32 @@ describe("Stripe billing provider", () => {
     expect(app.supabase.billingSubscriptions).toHaveLength(1);
   });
 
+  it("creates a customer-portal session for the stored provider customer", async () => {
+    const fetchImpl = vi.fn(async (url: string, init?: RequestInit) => {
+      expect(url).toBe("https://api.stripe.com/v1/billing_portal/sessions");
+      expect(init?.method).toBe("POST");
+      const form = new URLSearchParams(String(init?.body));
+      expect(form.get("customer")).toBe("cus_test_123");
+      expect(form.get("return_url")).toBe("https://storyframe.test/app?billing=past_due");
+      return new Response(
+        JSON.stringify({ id: "bps_test_123", url: "https://billing.stripe.com/p/session/test" }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    });
+    const provider = createStripeBillingProvider({
+      secretKey: "sk_test_stub",
+      webhookSecret: WEBHOOK_SECRET,
+      appOrigin: "https://storyframe.test",
+      timeoutMs: 1000,
+      fetchImpl: fetchImpl as typeof fetch,
+    });
+    const session = await provider.createPortalSession!({
+      providerCustomerId: "cus_test_123",
+      returnUrl: "https://storyframe.test/app?billing=past_due",
+    });
+    expect(session.url).toBe("https://billing.stripe.com/p/session/test");
+  });
+
   it("normalizes invoice and subscription events to provider ids", () => {
     const provider = createStripeBillingProvider({
       secretKey: "sk_test_stub",

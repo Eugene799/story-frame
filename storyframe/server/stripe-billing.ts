@@ -451,6 +451,36 @@ export function createStripeBillingProvider(input: {
       return checkoutUrl;
     },
 
+    async createPortalSession(inputValue: {
+      providerCustomerId: string;
+      returnUrl: string;
+    }): Promise<{ url: string }> {
+      const form = new URLSearchParams();
+      form.set("customer", inputValue.providerCustomerId);
+      form.set("return_url", inputValue.returnUrl);
+      const payload = await stripeRequest("/billing_portal/sessions", {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${input.secretKey}`,
+          "Content-Type": "application/x-www-form-urlencoded",
+        },
+        body: form.toString(),
+      });
+      const url = stringField(
+        payload,
+        "url",
+        "The payment provider did not return a customer-portal URL.",
+      );
+      if (!url.startsWith("https://")) {
+        throw new ApiError(
+          502,
+          "BILLING_PROVIDER_FAILED",
+          "The payment provider returned an insecure customer-portal URL.",
+        );
+      }
+      return { url };
+    },
+
     async retrieveSubscription(
       providerSubscriptionId: string,
     ): Promise<BillingProviderSubscription | null> {

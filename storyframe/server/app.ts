@@ -97,7 +97,7 @@ import {
   type StudioProvidersSelection,
 } from "./studio-providers";
 import type { StudioProviders } from "./fake-studio";
-import { sendInvitationEmail } from "./resend";
+import { sendInvitationEmail, sendPaymentFailedEmail } from "./resend";
 import { readVersion } from "./version";
 import { buildSecurityHeaders } from "./security-headers";
 import {
@@ -911,6 +911,12 @@ export function createStoryframeServer(options: ServerOptions = {}): Server {
 
   const billingPlans = loadBillingPlans(options.env ?? process.env);
   const billingEnv = options.env ?? process.env;
+  // The dunning notice and the portal return use the public app origin. Both
+  // stay optional: without them the webhook still records the past-due state.
+  const resendSettings = config.resend;
+  const portalReturnUrl = config.allowedOrigin
+    ? new URL("/app?billing=past_due", config.allowedOrigin).toString()
+    : undefined;
   // Explicit selection fails closed: unset disables billing, and an unknown
   // value or a selected provider missing its credentials fails startup.
   const billingProvider = resolveBillingProvider(billingEnv, {
@@ -937,6 +943,19 @@ export function createStoryframeServer(options: ServerOptions = {}): Server {
           // account itself is gone; otherwise it may be an out-of-order event
           // that must keep retrying until its row exists.
           accountExists: async (ownerId) => (accountService ? accountService.userExists(ownerId) : true),
+          notifyPaymentFailed: async ({ ownerId, planName }) => {
+            if (!resendSettings || !portalReturnUrl) return;
+            const to = accountService ? await accountService.ownerEmail(ownerId) : null;
+            if (!to) return;
+            await sendPaymentFailedEmail({
+              settings: resendSettings,
+              to,
+              planName,
+              updateUrl: portalReturnUrl,
+              fetchImpl,
+            });
+          },
+          portalReturnUrl,
           now,
           logger: log,
         })
@@ -3880,6 +3899,14 @@ export function createStoryframeServer(options: ServerOptions = {}): Server {
         throw new HttpError(405, "METHOD_NOT_ALLOWED", "Use POST to cancel the subscription.");
       }
       sendJson(response, 200, { ok: true, subscription: await service.cancel(user.id) });
+      return;
+    }
+
+    if (path === "/api/billing/portal") {
+      if (method !== "POST") {
+        throw new HttpError(405, "METHOD_NOT_ALLOWED", "Use POST to open the customer portal.");
+      }
+      sendJson(response, 200, { ok: true, ...(await service.portal(user.id)) });
       return;
     }
 

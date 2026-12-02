@@ -248,6 +248,131 @@ describe("billing plans and fake checkout", () => {
     expect(((await response.json()) as BillingStateResponse).subscription?.status).toBe("canceled");
   });
 
+  it("emails the owner once when the first payment failure arrives", async () => {
+    const sent: { to: string[]; subject: string; html: string }[] = [];
+    const dunner = await startTestServer({
+      env: {
+        RESEND_API_KEY: "re_test",
+        RESEND_FROM_EMAIL: "StoryFrame <billing@example.com>",
+      },
+      fetchImpl: (async (_url: string, init?: RequestInit) => {
+        sent.push(JSON.parse(String(init?.body)));
+        return new Response(JSON.stringify({ id: "email-dunning" }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }) as typeof fetch,
+    });
+    try {
+      const checkout = await subscribe(dunner);
+      await postWebhook(
+        dunner,
+        event("checkout.session.completed", {
+          providerSessionId: `fake_cs_${checkout.checkout.id}`,
+        }),
+      );
+      const subscriptionId = String(
+        dunner.supabase.billingSubscriptions[0]?.provider_subscription_id,
+      );
+
+      expect(
+        (
+          await postWebhook(
+            dunner,
+            event("invoice.payment_failed", { providerSubscriptionId: subscriptionId }),
+          )
+        ).status,
+      ).toBe(200);
+      expect(sent).toHaveLength(1);
+      expect(sent[0]).toMatchObject({
+        to: [USER_A.email],
+        subject: "Action needed: your StoryFrame payment failed",
+      });
+      expect(sent[0]?.html).toContain("StoryFrame Creator subscription");
+      expect(sent[0]?.html).toContain("https://storyframe.test/app?billing=past_due");
+
+      // A second failed invoice while already past due must not repeat the mail.
+      expect(
+        (
+          await postWebhook(
+            dunner,
+            event("invoice.payment_failed", { providerSubscriptionId: subscriptionId }),
+          )
+        ).status,
+      ).toBe(200);
+      expect(sent).toHaveLength(1);
+    } finally {
+      await dunner.close();
+    }
+  });
+
+  it("records past due without a dunning email when Resend is not configured", async () => {
+    const checkout = await subscribe(app);
+    await postWebhook(
+      app,
+      event("checkout.session.completed", {
+        providerSessionId: `fake_cs_${checkout.checkout.id}`,
+      }),
+    );
+    const subscriptionId = String(app.supabase.billingSubscriptions[0]?.provider_subscription_id);
+    const failed = await postWebhook(
+      app,
+      event("invoice.payment_failed", { providerSubscriptionId: subscriptionId }),
+    );
+    expect(failed.status).toBe(200);
+    const response = await apiRequest(app.url, "/api/billing/subscription");
+    expect(((await response.json()) as BillingStateResponse).subscription?.status).toBe("past_due");
+  });
+
+  it("keeps the past-due state when the dunning notice fails", async () => {
+    const failing = await startTestServer({
+      env: {
+        RESEND_API_KEY: "re_test",
+        RESEND_FROM_EMAIL: "StoryFrame <billing@example.com>",
+      },
+      fetchImpl: (async () => new Response("mail unavailable", { status: 500 })) as typeof fetch,
+    });
+    try {
+      const checkout = await subscribe(failing);
+      await postWebhook(
+        failing,
+        event("checkout.session.completed", {
+          providerSessionId: `fake_cs_${checkout.checkout.id}`,
+        }),
+      );
+      const subscriptionId = String(failing.supabase.billingSubscriptions[0]?.provider_subscription_id);
+      const failed = await postWebhook(
+        failing,
+        event("invoice.payment_failed", { providerSubscriptionId: subscriptionId }),
+      );
+      expect(failed.status).toBe(200);
+      const response = await apiRequest(failing.url, "/api/billing/subscription");
+      expect(((await response.json()) as BillingStateResponse).subscription?.status).toBe("past_due");
+    } finally {
+      await failing.close();
+    }
+  });
+
+  it("refuses a customer portal when the selected provider has none", async () => {
+    const checkout = await subscribe(app);
+    await postWebhook(
+      app,
+      event("checkout.session.completed", {
+        providerSessionId: `fake_cs_${checkout.checkout.id}`,
+      }),
+    );
+    const response = await apiRequest(
+      app.url,
+      "/api/billing/portal",
+      { method: "POST" },
+      USER_A.token,
+    );
+    expect(response.status).toBe(409);
+    expect((await response.json()) as { error?: { code?: string } }).toMatchObject({
+      error: { code: "BILLING_PORTAL_UNAVAILABLE" },
+    });
+  });
+
   it("refuses a second checkout while a subscription is still in effect", async () => {
     const checkout = await subscribe(app);
     const completed = event("checkout.session.completed", {

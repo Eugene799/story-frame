@@ -1,6 +1,7 @@
 /**
- * Server-only Resend adapter for one transactional message: a workspace
- * invitation. The API key and recipient address are never logged.
+ * Server-only Resend adapter for transactional messages: a workspace
+ * invitation and a failed-payment notice. The API key and recipient address
+ * are never logged.
  */
 export interface ResendSettings {
   apiKey: string;
@@ -57,12 +58,19 @@ export function invitationEmailHtml(input: {
   ].join("");
 }
 
-export async function sendInvitationEmail(input: {
+export function paymentFailedEmailHtml(input: { planName: string; updateUrl: string }): string {
+  return [
+    `<p>We could not collect the payment for your StoryFrame ${escapeHtml(input.planName)} subscription, so it is now past due.</p>`,
+    `<p><a href="${escapeHtml(input.updateUrl)}">Update your payment method</a></p>`,
+    `<p>Renders and exports stay paused until a payment succeeds. If you already updated your card, you can ignore this message.</p>`,
+  ].join("");
+}
+
+async function sendResendEmail(input: {
   settings: ResendSettings;
   to: string;
-  inviteUrl: string;
-  expiresAt: string;
-  inviterEmail?: string;
+  subject: string;
+  html: string;
   fetchImpl?: typeof fetch;
   timeoutMs?: number;
 }): Promise<{ id: string | null }> {
@@ -79,17 +87,13 @@ export async function sendInvitationEmail(input: {
       body: JSON.stringify({
         from: input.settings.from,
         to: [input.to],
-        subject: "You are invited to a StoryFrame workspace",
-        html: invitationEmailHtml({
-          inviteUrl: input.inviteUrl,
-          expiresAt: input.expiresAt,
-          inviterEmail: input.inviterEmail,
-        }),
+        subject: input.subject,
+        html: input.html,
       }),
       signal: controller.signal,
     });
     if (!response.ok) {
-      throw new ResendError(`Resend rejected the invitation email (HTTP ${response.status}).`, response.status);
+      throw new ResendError(`Resend rejected the email (HTTP ${response.status}).`, response.status);
     }
     const body = (await response.json().catch(() => null)) as { id?: unknown } | null;
     return { id: typeof body?.id === "string" ? body.id : null };
@@ -102,4 +106,46 @@ export async function sendInvitationEmail(input: {
   } finally {
     clearTimeout(timer);
   }
+}
+
+export async function sendInvitationEmail(input: {
+  settings: ResendSettings;
+  to: string;
+  inviteUrl: string;
+  expiresAt: string;
+  inviterEmail?: string;
+  fetchImpl?: typeof fetch;
+  timeoutMs?: number;
+}): Promise<{ id: string | null }> {
+  return sendResendEmail({
+    settings: input.settings,
+    to: input.to,
+    subject: "You are invited to a StoryFrame workspace",
+    html: invitationEmailHtml({
+      inviteUrl: input.inviteUrl,
+      expiresAt: input.expiresAt,
+      inviterEmail: input.inviterEmail,
+    }),
+    fetchImpl: input.fetchImpl,
+    timeoutMs: input.timeoutMs,
+  });
+}
+
+/** The dunning notice; the caller only wires this when Resend is configured. */
+export async function sendPaymentFailedEmail(input: {
+  settings: ResendSettings;
+  to: string;
+  planName: string;
+  updateUrl: string;
+  fetchImpl?: typeof fetch;
+  timeoutMs?: number;
+}): Promise<{ id: string | null }> {
+  return sendResendEmail({
+    settings: input.settings,
+    to: input.to,
+    subject: "Action needed: your StoryFrame payment failed",
+    html: paymentFailedEmailHtml(input),
+    fetchImpl: input.fetchImpl,
+    timeoutMs: input.timeoutMs,
+  });
 }

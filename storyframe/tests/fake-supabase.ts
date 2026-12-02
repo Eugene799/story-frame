@@ -667,12 +667,12 @@ export async function startFakeSupabase(
           return;
         }
         const userId = decodeURIComponent(url.pathname.slice("/auth/v1/admin/users/".length));
-        const found = [...users.values()].some((user) => user.id === userId);
+        const found = [...users.values()].find((user) => user.id === userId);
         if (!found) {
           sendJson(response, 404, { message: "user not found" });
           return;
         }
-        sendJson(response, 200, { id: userId });
+        sendJson(response, 200, { id: userId, email: found.email });
         return;
       }
 

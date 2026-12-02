@@ -200,6 +200,8 @@ export interface BillingService {
   handleWebhook(rawBody: string, signature: string | null): Promise<{ processed: boolean; duplicate: boolean }>;
   completeFakeCheckout(ownerId: string, checkoutId: string): Promise<BillingStateResponse>;
   cancel(ownerId: string): Promise<BillingSubscription>;
+  /** A single-use customer-portal URL for payment-method changes. */
+  portal(ownerId: string): Promise<{ url: string }>;
   /** Expire open checkouts, then cancel the subscription, before account deletion. */
   prepareAccountDeletion(ownerId: string): Promise<void>;
   longFormEntitlement(ownerId: string): Promise<LongFormEntitlement>;
@@ -939,6 +941,15 @@ export function createBillingService(input: {
   webhookSecret: string | null;
   /** Checks the auth account behind an event's verified owner metadata. */
   accountExists?: (ownerId: string) => Promise<boolean>;
+  /** Sends the first failed-payment notice; absent leaves the state change only. */
+  notifyPaymentFailed?: (input: {
+    ownerId: string;
+    planId: BillingPlanId;
+    planName: string;
+    term: BillingTerm;
+  }) => Promise<void>;
+  /** Absolute return URL for the provider's customer portal. */
+  portalReturnUrl?: string;
   now?: () => number;
   logger?: { error(message: string): void };
 }): BillingService {
@@ -1345,12 +1356,33 @@ export function createBillingService(input: {
       if (existing.status !== "canceled" && !eventIsStale(event, existing)) {
         // The conditional write is authoritative: a newer event can win after
         // this read, and then this older update applies zero rows.
-        await input.store.updateSubscriptionIfNewer({
+        const applied = await input.store.updateSubscriptionIfNewer({
           ...existing,
           status: "past_due",
           livemode: event.livemode,
           updatedAt: event.createdAt,
         });
+        // Only the first failure for a subscription sends the dunning notice;
+        // repeated invoices while already past due must not repeat the email.
+        if (applied && existing.status !== "past_due" && input.notifyPaymentFailed) {
+          try {
+            const plan = planFor(existing.planId);
+            await input.notifyPaymentFailed({
+              ownerId: existing.ownerId,
+              planId: plan.id,
+              planName: plan.name,
+              term: existing.term,
+            });
+          } catch (error) {
+            // The state change is authoritative. A mail outage must not make
+            // the provider retry this event and apply it again.
+            log.error(
+              `[billing] BILLING_DUNNING_FAILED subscription=${providerSubscriptionId} ${
+                error instanceof Error ? error.message : "unknown error"
+              }`,
+            );
+          }
+        }
       }
     } else if (event.type === "customer.subscription.updated") {
       const providerSubscriptionId = stringData(event, "providerSubscriptionId");
@@ -1459,6 +1491,35 @@ export function createBillingService(input: {
     };
     await input.store.upsertSubscription(updated);
     return publicSubscription(updated, planFor(updated.planId));
+  }
+
+  async function portal(ownerId: string): Promise<{ url: string }> {
+    const existing = await input.store.getSubscription(ownerId);
+    if (!existing || existing.status === "canceled") {
+      throw new ApiError(404, "BILLING_SUBSCRIPTION_NOT_FOUND", "This account has no subscription in effect.");
+    }
+    if (existing.provider !== input.provider.name) {
+      throw new ApiError(
+        409,
+        "BILLING_PROVIDER_MISMATCH",
+        "This subscription belongs to a different payment provider and cannot be managed here.",
+      );
+    }
+    if (
+      !existing.providerCustomerId ||
+      !input.portalReturnUrl ||
+      !input.provider.createPortalSession
+    ) {
+      throw new ApiError(
+        409,
+        "BILLING_PORTAL_UNAVAILABLE",
+        "The payment provider's customer portal is not configured for this subscription.",
+      );
+    }
+    return input.provider.createPortalSession({
+      providerCustomerId: existing.providerCustomerId,
+      returnUrl: input.portalReturnUrl,
+    });
   }
 
   async function prepareAccountDeletion(ownerId: string): Promise<void> {
@@ -1573,6 +1634,7 @@ export function createBillingService(input: {
     handleWebhook,
     completeFakeCheckout,
     cancel,
+    portal,
     prepareAccountDeletion,
     longFormEntitlement,
     assertLongFormAllowed,

@@ -94,6 +94,12 @@ export interface BillingCancelResponse {
   subscription: BillingSubscription;
 }
 
+export interface BillingPortalResponse {
+  ok: true;
+  /** Single-use customer-portal session; open it in the browser. */
+  url: string;
+}
+
 export interface BillingWebhookResponse {
   ok: true;
   processed: boolean;

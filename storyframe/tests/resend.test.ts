@@ -2,8 +2,10 @@ import { describe, expect, it, vi } from "vitest";
 import {
   invitationEmailHtml,
   loadResendSettings,
+  paymentFailedEmailHtml,
   ResendError,
   sendInvitationEmail,
+  sendPaymentFailedEmail,
 } from "../server/resend";
 import { USER_A } from "./fake-supabase";
 import { apiRequest, startTestServer } from "./server-helpers";
@@ -30,6 +32,40 @@ describe("Resend invitation email", () => {
     expect(html).toContain("owner+&lt;script&gt;@example.com");
     expect(html).toContain("invite=a&amp;b");
     expect(html).not.toContain("<script>");
+  });
+
+  it("escapes the plan name and payment link in the dunning email", () => {
+    const html = paymentFailedEmailHtml({
+      planName: "Pro <script>",
+      updateUrl: "https://storyframe.test/app?billing=past_due&from=email",
+    });
+    expect(html).toContain("StoryFrame Pro &lt;script&gt; subscription");
+    expect(html).toContain("billing=past_due&amp;from=email");
+    expect(html).not.toContain("<script>");
+  });
+
+  it("sends the dunning message with a link back to billing", async () => {
+    const fetchImpl = vi.fn(async (_url: string, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body));
+      expect(body).toMatchObject({
+        from: "StoryFrame <billing@example.com>",
+        to: ["owner@example.com"],
+        subject: "Action needed: your StoryFrame payment failed",
+      });
+      expect(body.html).toContain("https://storyframe.test/app?billing=past_due");
+      return new Response(JSON.stringify({ id: "email-dunning" }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    });
+    const result = await sendPaymentFailedEmail({
+      settings: { apiKey: "re_test", from: "StoryFrame <billing@example.com>" },
+      to: "owner@example.com",
+      planName: "Pro",
+      updateUrl: "https://storyframe.test/app?billing=past_due",
+      fetchImpl: fetchImpl as typeof fetch,
+    });
+    expect(result.id).toBe("email-dunning");
   });
 
   it("sends one message and returns the provider id", async () => {

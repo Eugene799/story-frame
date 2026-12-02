@@ -123,6 +123,8 @@ export interface AccountService {
   cleanupWorkspaceLinks(userId: string): Promise<void>;
   /** True only while the auth user still exists. */
   userExists(userId: string): Promise<boolean>;
+  /** The account's verified email, or null when the auth user is gone. */
+  ownerEmail(userId: string): Promise<string | null>;
   deleteAuthUser(userId: string): Promise<void>;
 }
 
@@ -291,6 +293,29 @@ export function createSupabaseAccountService(options: SupabaseAccountOptions): A
         );
       }
       return true;
+    },
+
+    async ownerEmail(userId): Promise<string | null> {
+      let response: Response;
+      try {
+        response = await fetch(`${base}/auth/v1/admin/users/${encodeURIComponent(userId)}`, {
+          headers: authHeaders,
+          signal: AbortSignal.timeout(options.timeoutMs),
+        });
+      } catch {
+        throw new ApiError(503, "ACCOUNT_STORE_UNAVAILABLE", "The account store is unreachable.");
+      }
+      if (response.status === 404) return null;
+      if (!response.ok) {
+        throw new ApiError(
+          503,
+          "ACCOUNT_STORE_UNAVAILABLE",
+          `The account store rejected the request (HTTP ${response.status}).`,
+        );
+      }
+      const body: unknown = await response.json().catch(() => null);
+      const email = isRecord(body) && typeof body.email === "string" ? body.email.trim() : "";
+      return email.includes("@") ? email : null;
     },
 
     async deleteAuthUser(userId): Promise<void> {

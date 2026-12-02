@@ -95,6 +95,15 @@ export interface BillingProvider {
   /** Resolves the hosted checkout URL for a replay, including a provider read. */
   checkoutUrl(checkout: BillingProviderCheckoutRef): Promise<string>;
   /**
+   * Creates a single-use customer-portal session for payment-method changes.
+   * Optional: a provider without a portal leaves the account on the in-app
+   * billing panel instead.
+   */
+  createPortalSession?(input: {
+    providerCustomerId: string;
+    returnUrl: string;
+  }): Promise<{ url: string }>;
+  /**
    * Reads authoritative subscription state for a read-only drift check. Null
    * means the provider has no such subscription. Implementations must return
    * `livemode` so test and live objects are never compared as one namespace.

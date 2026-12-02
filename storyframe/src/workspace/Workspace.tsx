@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import type { ProjectRecord, ProjectSummary, ProjectType } from "../../shared/project-contract";
 import { AiRequestError, createProject, getProject, listProjects } from "../api";
 import { BillingPanel } from "./BillingPanel";
+import { PastDueBanner } from "./PastDueBanner";
 import { StudioPanel } from "./StudioPanel";
 import { CatalogPanel } from "./CatalogPanel";
 import { ProjectEditor } from "./ProjectEditor";
@@ -29,7 +30,12 @@ export function Workspace({ getAccessToken, onBusyChange }: WorkspaceProps) {
   const [creating, setCreating] = useState(false);
   const [openingId, setOpeningId] = useState<string | null>(null);
   const [showCatalog, setShowCatalog] = useState(false);
-  const [showBilling, setShowBilling] = useState(false);
+  // The dunning email links back to /?billing=past_due, so the panel opens
+  // directly instead of making the account hunt for it.
+  const [showBilling, setShowBilling] = useState(() => {
+    if (typeof window === "undefined") return false;
+    return new URLSearchParams(window.location.search).has("billing");
+  });
   const [showStudio, setShowStudio] = useState(
     () => {
       if (typeof window === "undefined") return false;
@@ -149,6 +155,7 @@ export function Workspace({ getAccessToken, onBusyChange }: WorkspaceProps) {
   return (
     <div className="workspace">
       <section className="panel dashboard" aria-labelledby="dashboard-heading">
+        <PastDueBanner getAccessToken={getAccessToken} onOpenBilling={() => setShowBilling(true)} />
         <div className="panel-heading">
           <h2 id="dashboard-heading">Dashboard</h2>
           <span className="status status-ok">{projects ? `${projects.length} project${projects.length === 1 ? "" : "s"}` : "Loading"}</span>

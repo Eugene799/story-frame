@@ -26,6 +26,7 @@ import type {
   BillingCancelResponse,
   BillingCheckoutRequest,
   BillingCheckoutResponse,
+  BillingPortalResponse,
   BillingStateResponse,
 } from "../shared/billing-contract";
 import type {
@@ -760,6 +761,12 @@ export async function completeFakeBillingCheckout(
 
 export async function cancelBillingSubscription(accessToken: string): Promise<BillingCancelResponse> {
   return authorizedJson<BillingCancelResponse>("/api/billing/subscription/cancel", accessToken, {
+    method: "POST",
+  });
+}
+
+export async function getBillingPortalUrl(accessToken: string): Promise<BillingPortalResponse> {
+  return authorizedJson<BillingPortalResponse>("/api/billing/portal", accessToken, {
     method: "POST",
   });
 }
