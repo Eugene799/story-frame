@@ -1579,8 +1579,8 @@ for comments and exact-fingerprint approval.
   migration 41–42 readability, and release RPCs before live is enabled.
   No `AIza` key exists, so every card stays demo-labeled.
 
-Migrations 24–34, 41, and 42 (the YouTube quota and account ledgers) remain **local/unapplied**;
-migrations 35–40 are applied. Phase 17
+Migrations 24–34 remain **local/unapplied**; migrations 35–42 are applied. The YouTube
+quota and account ledgers (41–42) were applied through the management API on 2026-12-02. Phase 17
 (launch audit), Phase 22 (measured load/disaster recovery), and D6 (production
 discovery audit) remain real gates: they need hosted journeys, real providers,
 measured load, and an isolated restore environment. A local, fake-backed version of
