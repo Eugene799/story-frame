@@ -5,6 +5,7 @@ import { describe, expect, it } from "vitest";
 import {
   buildPlan,
   isValidTokenKey,
+  missingStripeSecrets,
   normalizeOrigin,
   normalizeTokenKey,
   parseDeployEnv,
@@ -86,7 +87,13 @@ describe("deploy env CLI", () => {
     );
     return spawnSync(process.execPath, ["--import", "tsx", "scripts/sync-deploy-env.ts", ...args], {
       cwd,
-      env: { ...base, RENDER_API_KEY: "", ...env },
+      env: {
+        ...base,
+        RENDER_API_KEY: "",
+        STRIPE_SECRET_KEY: "sk_test_fake",
+        STRIPE_WEBHOOK_SECRET: "whsec_fake",
+        ...env,
+      },
       encoding: "utf8",
     });
   }
@@ -102,6 +109,17 @@ describe("deploy env CLI", () => {
     const noService = run(["--origin", "https://storyframe.test", "--dry-run"]);
     expect(noService.status).toBe(2);
     expect(noService.stderr).toContain("Pass --service");
+  });
+
+  it("refuses a stripe provider without both secrets", () => {
+    const refused = run(["--service", "srv-test", "--origin", "https://storyframe.test", "--dry-run"], {
+      STRIPE_SECRET_KEY: "",
+      STRIPE_WEBHOOK_SECRET: "",
+    });
+    expect(refused.status).toBe(2);
+    expect(refused.stderr).toContain("missing: STRIPE_SECRET_KEY, STRIPE_WEBHOOK_SECRET");
+    expect(refused.stderr).toContain("nothing was written");
+    expect(refused.stdout).not.toContain("PLAN  ");
   });
 
   it("prints the plan and writes nothing on a dry run", () => {
@@ -175,6 +193,24 @@ describe("deploy env CLI", () => {
     ]);
     expect(forceOnly.status).toBe(2);
     expect(forceOnly.stderr).toContain("only apply with --youtube");
+  });
+
+  it("requires both Stripe secrets only when stripe is selected", () => {
+    expect(
+      missingStripeSecrets({ provider: "stripe", secretKey: null, webhookSecret: null }),
+    ).toEqual(["STRIPE_SECRET_KEY", "STRIPE_WEBHOOK_SECRET"]);
+    expect(
+      missingStripeSecrets({ provider: "stripe", secretKey: "sk", webhookSecret: null }),
+    ).toEqual(["STRIPE_WEBHOOK_SECRET"]);
+    expect(
+      missingStripeSecrets({ provider: "stripe", secretKey: "sk", webhookSecret: "whsec" }),
+    ).toEqual([]);
+    expect(
+      missingStripeSecrets({ provider: "fake", secretKey: null, webhookSecret: null }),
+    ).toEqual([]);
+    expect(
+      missingStripeSecrets({ provider: undefined, secretKey: null, webhookSecret: null }),
+    ).toEqual([]);
   });
 
   it("reads only non-empty YOUTUBE_* settings, in key order", () => {

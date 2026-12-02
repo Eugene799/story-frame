@@ -30,6 +30,10 @@ import { fileURLToPath, pathToFileURL } from "node:url";
  * passed. An explicit key in project settings is always written; a 64-hex key is
  * normalized to base64 first.
  *
+ * `BILLING_PROVIDER=stripe` is refused unless both `STRIPE_SECRET_KEY` and
+ * `STRIPE_WEBHOOK_SECRET` are already on the service (or in project settings for
+ * a keyless dry run). The check runs before any write and never prints values.
+ *
  * Exit codes: 0 every value set, 1 a write failed, 2 usage or configuration.
  */
 
@@ -160,6 +164,23 @@ export function planTokenKey(options: {
   if (!options.generate) return { action: "none" };
   if (options.existing && !options.force) return { action: "refuse" };
   return { action: "generate", value: randomBytes(32).toString("base64") };
+}
+
+/**
+ * The Stripe secrets that would make `BILLING_PROVIDER=stripe` undeployable.
+ * Empty when another provider is selected, so unsetting stripe never requires
+ * Stripe credentials.
+ */
+export function missingStripeSecrets(options: {
+  provider: string | undefined;
+  secretKey: string | null;
+  webhookSecret: string | null;
+}): string[] {
+  if (options.provider?.trim().toLowerCase() !== "stripe") return [];
+  const missing: string[] = [];
+  if (!options.secretKey?.trim()) missing.push("STRIPE_SECRET_KEY");
+  if (!options.webhookSecret?.trim()) missing.push("STRIPE_WEBHOOK_SECRET");
+  return missing;
 }
 
 /** One env value from the service, read-only, used to guard token-key rotation. */
@@ -293,6 +314,44 @@ async function main(): Promise<void> {
 
   const yaml = readFileSync(DEPLOY_FILE, "utf8");
   const deploy = parseDeployEnv(yaml);
+
+  // Refuse a stripe plan before the first request that writes. A credential
+  // already on the service wins; a keyless dry run can only inspect project
+  // settings. Values are read but never printed.
+  let stripeGuard: "service" | "project" | null = null;
+  const provider = deploy.values.BILLING_PROVIDER;
+  if (provider?.trim().toLowerCase() === "stripe") {
+    let secretKey: string | null;
+    let webhookSecret: string | null;
+    if (apiKey) {
+      try {
+        [secretKey, webhookSecret] = await Promise.all([
+          serviceEnvValue({ serviceId, key: "STRIPE_SECRET_KEY", apiKey }),
+          serviceEnvValue({ serviceId, key: "STRIPE_WEBHOOK_SECRET", apiKey }),
+        ]);
+      } catch (error) {
+        console.error(
+          `SKIP  ${error instanceof Error ? error.message : "could not read the service env vars"}; nothing was written.`,
+        );
+        process.exitCode = 2;
+        return;
+      }
+      stripeGuard = "service";
+    } else {
+      secretKey = process.env.STRIPE_SECRET_KEY ?? null;
+      webhookSecret = process.env.STRIPE_WEBHOOK_SECRET ?? null;
+      stripeGuard = "project";
+    }
+    const missing = missingStripeSecrets({ provider, secretKey, webhookSecret });
+    if (missing.length > 0) {
+      console.error(
+        `SKIP  BILLING_PROVIDER=stripe requires both Stripe secrets ${stripeGuard === "service" ? "on the service" : "in project settings (keyless dry run)"}; missing: ${missing.join(", ")}; nothing was written.`,
+      );
+      process.exitCode = 2;
+      return;
+    }
+  }
+
   let origin: string;
   try {
     origin = requestedOrigin ? normalizeOrigin(requestedOrigin) : await serviceOrigin({ serviceId, apiKey });
@@ -360,6 +419,11 @@ async function main(): Promise<void> {
 
   console.log(`StoryFrame deploy env for ${serviceId}`);
   console.log(`PASS  ${Object.keys(deploy.values).length} non-secret values from render.yaml; ${deploy.dashboardKeys.length} keys left alone`);
+  if (stripeGuard) {
+    console.log(
+      `PASS  Stripe billing secrets present ${stripeGuard === "service" ? "on the service" : "in project settings"}`,
+    );
+  }
   if (youtube) console.log(`PASS  ${secrets.length} YOUTUBE_* values from project settings (values hidden)`);
   if (dryRun) {
     for (const entry of plan) console.log(`PLAN  ${label(entry, hidden)}`);
