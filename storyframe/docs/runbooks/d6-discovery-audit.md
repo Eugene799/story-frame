@@ -1,16 +1,17 @@
 # D6 — production discovery audit
 
 **Gate status: open.** Discovery currently uses only the deterministic
-fake studio provider. Every idea and evidence row is labeled `demo: true`; no
-live YouTube Data API adapter reads `YOUTUBE_DATA_API_KEY`. Do **not** remove the
-demo labels to make the surface look finished.
+fake studio provider. Every idea and evidence row is labeled `demo: true`; live
+discovery is off, so no live YouTube Data API adapter reads
+`YOUTUBE_DATA_API_KEY`. Do **not** remove the demo labels to make the surface
+look finished.
 
-> **Credential label (2026-12-01):** the hosted settings store the Google OAuth
-> client secret under `YOUTUBE_DATA_API_KEY`. Rename that value to
-> `YOUTUBE_DATA_CLIENT_SECRET` before this gate; the Data API key this runbook
-> needs does not exist yet. `YOUTUBE_DATA_CLIENT_ID` is the Google OAuth Web
-> client ID. A YouTube account is connected to Freebuff integrations, but that
-> connection gives the server no credential and no token.
+> **Credential status (2026-12-02):** `YOUTUBE_DATA_API_KEY` now holds a real
+> 39-character `AIza` Data API key, not the OAuth client secret. The client secret
+> is correctly named `YOUTUBE_DATA_CLIENT_SECRET`; `YOUTUBE_DATA_CLIENT_ID` is the
+> Google OAuth Web client ID. Live discovery is still off because
+> `YOUTUBE_DISCOVERY_MODE` is unset. A YouTube account is connected to Freebuff
+> integrations, but that connection gives the server no credential and no token.
 
 ## 0. Implemented locally, disabled by default
 
@@ -35,8 +36,8 @@ provider and every card stays demo-labeled.
   also gets four new batches/day, one refresh/day, ten minutes between batches,
   and one search in flight.
 - `server/youtube-data.ts` — injected `search.list`/`videos.list` client. It refuses
-  any value that is not a 39-character `AIza` Data API key, so the OAuth secret
-  currently stored under `YOUTUBE_DATA_API_KEY` cannot be sent to Google.
+  any value that is not a 39-character `AIza` Data API key, so the OAuth client
+  secret in `YOUTUBE_DATA_CLIENT_SECRET` cannot be sent to Google.
 - `server/discovery-youtube.ts` — maps public videos to evidence with observed
   metrics, `demo: false`, and a 30-day expiry. It reserves quota before every call
   and never downloads media, transcripts, or comments.

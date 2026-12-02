@@ -1,3 +1,4 @@
+import { randomBytes } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { loadEnvFile } from "node:process";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -18,6 +19,16 @@ import { fileURLToPath, pathToFileURL } from "node:url";
  * in for `--service`. Each key is written with PUT /env-vars/{key}, which adds or
  * updates that key alone, so a credential already on the service is untouched.
  * Render does not deploy env changes by itself: run a deploy afterwards.
+ *
+ * `--youtube` also copies every non-empty `YOUTUBE_*` value from project settings
+ * (the shell, or `.env`) to the service. Those values are credentials, so they are
+ * never printed: the plan shows `<hidden>` and a write prints only the key name.
+ * `--generate-token-key` creates `YOUTUBE_TOKEN_ENCRYPTION_KEY` (base64 of 32
+ * random bytes) when project settings do not have one; the value goes straight to
+ * Render and is never written here or shown. A generated key never replaces one
+ * already on Render: the run stops before writing anything unless `--force` is
+ * passed. An explicit key in project settings is always written; a 64-hex key is
+ * normalized to base64 first.
  *
  * Exit codes: 0 every value set, 1 a write failed, 2 usage or configuration.
  */
@@ -96,6 +107,88 @@ export function buildPlan(values: Record<string, string>, appOrigin: string): { 
   return [...plan.filter((entry) => entry.key !== "APP_ORIGIN"), { key: "APP_ORIGIN", value: origin }];
 }
 
+/** Every non-empty `YOUTUBE_*` value in project settings, in key order. */
+export function youtubeEntries(env: NodeJS.ProcessEnv): { key: string; value: string }[] {
+  return Object.entries(env)
+    .filter(
+      (entry): entry is [string, string] =>
+        entry[0].startsWith("YOUTUBE_") && typeof entry[1] === "string" && entry[1].trim().length > 0,
+    )
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(([key, value]) => ({ key, value: value.trim() }));
+}
+
+/** Marks a plan entry whose value is a credential and must never be printed. */
+function label(entry: { key: string; value: string }, hidden: ReadonlySet<string>): string {
+  return hidden.has(entry.key) ? `${entry.key}=<hidden>` : `${entry.key}=${entry.value}`;
+}
+
+/** A key may be base64 of 32 bytes, or the same key written as 64 hex characters. */
+export function normalizeTokenKey(raw: string): string {
+  const value = raw.trim();
+  return /^[0-9a-f]{64}$/i.test(value) ? Buffer.from(value, "hex").toString("base64") : value;
+}
+
+/** The app's loader requires exactly 32 bytes after base64 decoding. */
+export function isValidTokenKey(raw: string): boolean {
+  return Buffer.from(normalizeTokenKey(raw), "base64").length === 32;
+}
+
+export type TokenKeyPlan =
+  | { action: "none" }
+  | { action: "keep"; value: string }
+  | { action: "generate"; value: string }
+  | { action: "invalid" }
+  | { action: "refuse" };
+
+/**
+ * Decides what to write for `YOUTUBE_TOKEN_ENCRYPTION_KEY`. An explicit key in
+ * project settings is an intentional update and is always kept (64 hex is
+ * normalized). Only a generated key is refused when one already exists on Render
+ * and `--force` is absent: that is the path that would replace a key the user
+ * cannot see.
+ */
+export function planTokenKey(options: {
+  project: string;
+  existing: string | null;
+  generate: boolean;
+  force: boolean;
+}): TokenKeyPlan {
+  const projectKey = normalizeTokenKey(options.project);
+  if (projectKey && !isValidTokenKey(projectKey)) return { action: "invalid" };
+  if (projectKey) return { action: "keep", value: projectKey };
+  if (!options.generate) return { action: "none" };
+  if (options.existing && !options.force) return { action: "refuse" };
+  return { action: "generate", value: randomBytes(32).toString("base64") };
+}
+
+/** One env value from the service, read-only, used to guard token-key rotation. */
+export async function serviceEnvValue(options: {
+  serviceId: string;
+  key: string;
+  apiKey: string;
+  fetchImpl?: typeof fetch;
+  apiBase?: string;
+}): Promise<string | null> {
+  const fetchImpl = options.fetchImpl ?? fetch;
+  const apiBase = options.apiBase ?? RENDER_API;
+  const response = await fetchImpl(
+    `${apiBase}/services/${encodeURIComponent(options.serviceId)}/env-vars/${encodeURIComponent(options.key)}`,
+    {
+      headers: { authorization: `Bearer ${options.apiKey}` },
+      signal: AbortSignal.timeout(15_000),
+    },
+  );
+  if (response.status === 404) return null;
+  if (!response.ok) {
+    throw new Error(
+      `Render returned ${response.status} reading ${options.key} for ${options.serviceId}`,
+    );
+  }
+  const body = (await response.json()) as { value?: string; envVar?: { value?: string } };
+  return body.value ?? body.envVar?.value ?? null;
+}
+
 /** Adds or updates each key on its own, so no existing credential is replaced. */
 export async function syncEnvVars(options: {
   serviceId: string;
@@ -171,14 +264,24 @@ async function main(): Promise<void> {
   }
 
   if (process.argv.includes("--help") || process.argv.includes("-h")) {
-    console.log("usage: npm run deploy:env -- --service <srv-id> [--origin https://<host>] [--dry-run]");
+    console.log(
+      "usage: npm run deploy:env -- --service <srv-id> [--origin https://<host>] [--youtube [--generate-token-key] [--force]] [--dry-run]",
+    );
     return;
   }
 
   const serviceId = arg("service") ?? process.env.RENDER_SERVICE_ID?.trim() ?? "";
   const apiKey = process.env.RENDER_API_KEY?.trim() ?? "";
   const dryRun = process.argv.includes("--dry-run");
+  const youtube = process.argv.includes("--youtube");
+  const generateTokenKey = process.argv.includes("--generate-token-key");
+  const force = process.argv.includes("--force");
   const requestedOrigin = arg("origin");
+  if ((generateTokenKey || force) && !youtube) {
+    console.error("SKIP  --generate-token-key and --force only apply with --youtube; nothing was written.");
+    process.exitCode = 2;
+    return;
+  }
   // A dry run with an explicit origin needs no key: it prints the plan and writes nothing.
   if (!serviceId || (!apiKey && !(dryRun && requestedOrigin))) {
     console.error(
@@ -198,22 +301,85 @@ async function main(): Promise<void> {
     process.exitCode = 2;
     return;
   }
-  const plan = buildPlan(deploy.values, origin);
+  // Read only the token key before planning a write. A generated key must never
+  // replace one already on Render without --force; an explicit project-settings
+  // key is an intentional update. A keyless dry run cannot compare values.
+  let existingTokenKey: string | null = null;
+  if (youtube && apiKey) {
+    try {
+      existingTokenKey = await serviceEnvValue({
+        serviceId,
+        key: "YOUTUBE_TOKEN_ENCRYPTION_KEY",
+        apiKey,
+      });
+    } catch (error) {
+      console.error(
+        `SKIP  ${error instanceof Error ? error.message : "could not read the service env vars"}; nothing was written.`,
+      );
+      process.exitCode = 2;
+      return;
+    }
+  }
+  const tokenPlan = youtube
+    ? planTokenKey({
+        project: process.env.YOUTUBE_TOKEN_ENCRYPTION_KEY ?? "",
+        existing: existingTokenKey,
+        generate: generateTokenKey,
+        force,
+      })
+    : ({ action: "none" } as const);
+  if (tokenPlan.action === "invalid") {
+    console.error(
+      "SKIP  YOUTUBE_TOKEN_ENCRYPTION_KEY must decode to exactly 32 bytes (base64, or 64 hex characters); nothing was written.",
+    );
+    process.exitCode = 2;
+    return;
+  }
+  if (tokenPlan.action === "refuse") {
+    console.error(
+      "SKIP  YOUTUBE_TOKEN_ENCRYPTION_KEY already exists on Render; refusing to generate a replacement without --force. Keep the deployed key and update project settings to match, or pass --force to rotate it.",
+    );
+    process.exitCode = 2;
+    return;
+  }
+  if (youtube && !apiKey && generateTokenKey && !process.env.YOUTUBE_TOKEN_ENCRYPTION_KEY?.trim()) {
+    console.log("CHECK existing token key not read (dry run without RENDER_API_KEY).");
+  }
+  const secrets = youtube
+    ? youtubeEntries(process.env).filter((entry) => entry.key !== "YOUTUBE_TOKEN_ENCRYPTION_KEY")
+    : [];
+  const hidden = new Set(secrets.map((entry) => entry.key));
+  if (tokenPlan.action === "keep" || tokenPlan.action === "generate") {
+    secrets.push({ key: "YOUTUBE_TOKEN_ENCRYPTION_KEY", value: tokenPlan.value });
+    hidden.add("YOUTUBE_TOKEN_ENCRYPTION_KEY");
+    if (tokenPlan.action === "generate") {
+      console.log("GEN   YOUTUBE_TOKEN_ENCRYPTION_KEY (32 random bytes; value hidden)");
+    }
+  }
+  const plan = [...buildPlan(deploy.values, origin), ...secrets];
 
   console.log(`StoryFrame deploy env for ${serviceId}`);
-  console.log(`PASS  ${plan.length} non-secret values from render.yaml; ${deploy.dashboardKeys.length} keys left alone`);
+  console.log(`PASS  ${Object.keys(deploy.values).length} non-secret values from render.yaml; ${deploy.dashboardKeys.length} keys left alone`);
+  if (youtube) console.log(`PASS  ${secrets.length} YOUTUBE_* values from project settings (values hidden)`);
   if (dryRun) {
-    for (const { key, value } of plan) console.log(`PLAN  ${key}=${value}`);
+    for (const entry of plan) console.log(`PLAN  ${label(entry, hidden)}`);
     return;
   }
 
   const results = await syncEnvVars({ serviceId, apiKey, entries: plan });
   for (const result of results) {
     const printed = plan.find((entry) => entry.key === result.key)?.value ?? "";
+    // A provider error body can echo the submitted value, so a credential's
+    // response detail is never printed.
+    const detail = hidden.has(result.key)
+      ? "response body hidden for a credential"
+      : (result.detail ?? "request failed");
     console.log(
       result.ok
-        ? `SET   ${result.key}=${printed}`
-        : `FAIL  ${result.key}  (${result.status ? `status=${result.status} ` : ""}${result.detail ?? "request failed"})`,
+        ? hidden.has(result.key)
+          ? `SET   ${result.key}`
+          : `SET   ${result.key}=${printed}`
+        : `FAIL  ${result.key}  (${result.status ? `status=${result.status} ` : ""}${detail})`,
     );
   }
 

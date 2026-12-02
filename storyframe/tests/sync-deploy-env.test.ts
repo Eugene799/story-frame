@@ -4,10 +4,15 @@ import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import {
   buildPlan,
+  isValidTokenKey,
   normalizeOrigin,
+  normalizeTokenKey,
   parseDeployEnv,
+  planTokenKey,
+  serviceEnvValue,
   serviceOrigin,
   syncEnvVars,
+  youtubeEntries,
 } from "../scripts/sync-deploy-env";
 
 // Pure: reads the deploy file, plans a request, and runs a fake fetch.
@@ -74,9 +79,14 @@ describe("deploy env CLI", () => {
   const cwd = fileURLToPath(new URL("..", import.meta.url));
 
   function run(args: string[], env: Record<string, string> = {}): ReturnType<typeof spawnSync> {
+    // The test runner may itself inherit project settings; strip them so each
+    // case sees only the values it supplies and never a real credential.
+    const base = Object.fromEntries(
+      Object.entries(process.env).filter(([key]) => !key.startsWith("YOUTUBE_")),
+    );
     return spawnSync(process.execPath, ["--import", "tsx", "scripts/sync-deploy-env.ts", ...args], {
       cwd,
-      env: { ...process.env, RENDER_API_KEY: "", ...env },
+      env: { ...base, RENDER_API_KEY: "", ...env },
       encoding: "utf8",
     });
   }
@@ -104,8 +114,160 @@ describe("deploy env CLI", () => {
     ]);
     expect(dryRun.status).toBe(0);
     expect(dryRun.stdout).toContain("PLAN  APP_ORIGIN=https://storyframe.test");
+    expect(dryRun.stdout).toContain("PASS  6 non-secret values from render.yaml");
     expect(dryRun.stdout).toContain("22 keys left alone");
     expect(dryRun.stdout).not.toContain("SET  ");
+    expect(dryRun.stdout).not.toContain("undefined");
+  });
+
+  it("adds every YOUTUBE_* setting to the plan without printing its value", () => {
+    const dryRun = run(
+      ["--service", "srv-test", "--origin", "https://storyframe.test", "--dry-run", "--youtube"],
+      {
+        YOUTUBE_DATA_CLIENT_ID: "client-id.apps.googleusercontent.com",
+        YOUTUBE_DATA_CLIENT_SECRET: "GOCSPX-test-secret",
+        YOUTUBE_UNRELATED: "",
+      },
+    );
+    expect(dryRun.status).toBe(0);
+    expect(dryRun.stdout).toContain("2 YOUTUBE_* values from project settings (values hidden)");
+    expect(dryRun.stdout).toContain("PLAN  YOUTUBE_DATA_CLIENT_ID=<hidden>");
+    expect(dryRun.stdout).toContain("PLAN  YOUTUBE_DATA_CLIENT_SECRET=<hidden>");
+    expect(dryRun.stdout).not.toContain("GOCSPX-test-secret");
+    expect(dryRun.stdout).not.toContain("client-id.apps.googleusercontent.com");
+  });
+
+  it("generates a token key only when asked, and never displays it", () => {
+    const dryRun = run(
+      [
+        "--service",
+        "srv-test",
+        "--origin",
+        "https://storyframe.test",
+        "--dry-run",
+        "--youtube",
+        "--generate-token-key",
+      ],
+      { YOUTUBE_DATA_CLIENT_ID: "client-id.apps.googleusercontent.com" },
+    );
+    expect(dryRun.status).toBe(0);
+    expect(dryRun.stdout).toContain("GEN   YOUTUBE_TOKEN_ENCRYPTION_KEY");
+    expect(dryRun.stdout).toContain("PLAN  YOUTUBE_TOKEN_ENCRYPTION_KEY=<hidden>");
+
+    const withoutYouTube = run([
+      "--service",
+      "srv-test",
+      "--origin",
+      "https://storyframe.test",
+      "--dry-run",
+      "--generate-token-key",
+    ]);
+    expect(withoutYouTube.status).toBe(2);
+    expect(withoutYouTube.stderr).toContain("only apply with --youtube");
+
+    const forceOnly = run([
+      "--service",
+      "srv-test",
+      "--origin",
+      "https://storyframe.test",
+      "--dry-run",
+      "--force",
+    ]);
+    expect(forceOnly.status).toBe(2);
+    expect(forceOnly.stderr).toContain("only apply with --youtube");
+  });
+
+  it("reads only non-empty YOUTUBE_* settings, in key order", () => {
+    expect(
+      youtubeEntries({
+        YOUTUBE_DATA_CLIENT_SECRET: "  secret  ",
+        YOUTUBE_DATA_CLIENT_ID: "client-id",
+        YOUTUBE_DISCOVERY_MODE: "   ",
+        APP_ORIGIN: "https://storyframe.test",
+        PATH: "/usr/bin",
+      }),
+    ).toEqual([
+      { key: "YOUTUBE_DATA_CLIENT_ID", value: "client-id" },
+      { key: "YOUTUBE_DATA_CLIENT_SECRET", value: "secret" },
+    ]);
+  });
+
+  it("normalizes a 64-hex token key and validates 32 decoded bytes", () => {
+    const hex = "ab".repeat(32);
+    const base64 = Buffer.from(hex, "hex").toString("base64");
+    expect(normalizeTokenKey(hex)).toBe(base64);
+    expect(normalizeTokenKey(`  ${base64}  `)).toBe(base64);
+    expect(isValidTokenKey(hex)).toBe(true);
+    expect(isValidTokenKey(base64)).toBe(true);
+    expect(isValidTokenKey("short")).toBe(false);
+  });
+
+  it("plans an explicit key, a generated key, or a refusal", () => {
+    const hex = "ab".repeat(32);
+    const base64 = Buffer.from(hex, "hex").toString("base64");
+    expect(planTokenKey({ project: hex, existing: "old", generate: false, force: false })).toEqual({
+      action: "keep",
+      value: base64,
+    });
+    expect(
+      planTokenKey({ project: "short", existing: null, generate: false, force: false }),
+    ).toEqual({ action: "invalid" });
+    expect(planTokenKey({ project: "", existing: null, generate: false, force: false })).toEqual({
+      action: "none",
+    });
+    const generated = planTokenKey({ project: "", existing: null, generate: true, force: false });
+    expect(generated.action).toBe("generate");
+    if (generated.action === "generate") {
+      expect(Buffer.from(generated.value, "base64")).toHaveLength(32);
+    }
+    expect(planTokenKey({ project: "", existing: "old", generate: true, force: false })).toEqual({
+      action: "refuse",
+    });
+    expect(planTokenKey({ project: "", existing: "old", generate: true, force: true }).action).toBe(
+      "generate",
+    );
+  });
+
+  it("reads one service env value without writing it", async () => {
+    const key = "test-token-key";
+    const { calls, fetchImpl } = fetchRecorder(
+      () => new Response(JSON.stringify({ key, value: "stored-key" }), { status: 200 }),
+    );
+    expect(
+      await serviceEnvValue({
+        serviceId: "srv-test",
+        key,
+        apiKey: "render-key",
+        fetchImpl,
+        apiBase: "https://api.test/v1",
+      }),
+    ).toBe("stored-key");
+    expect(calls[0]?.url).toBe("https://api.test/v1/services/srv-test/env-vars/test-token-key");
+    expect((calls[0]?.init.headers as Record<string, string>).authorization).toBe(
+      "Bearer render-key",
+    );
+
+    const missing = fetchRecorder(() => new Response("not found", { status: 404 }));
+    expect(
+      await serviceEnvValue({
+        serviceId: "srv-test",
+        key,
+        apiKey: "render-key",
+        fetchImpl: missing.fetchImpl,
+        apiBase: "https://api.test/v1",
+      }),
+    ).toBeNull();
+
+    const denied = fetchRecorder(() => new Response("unauthorized", { status: 401 }));
+    await expect(
+      serviceEnvValue({
+        serviceId: "srv-test",
+        key,
+        apiKey: "render-key",
+        fetchImpl: denied.fetchImpl,
+        apiBase: "https://api.test/v1",
+      }),
+    ).rejects.toThrow(/401/);
   });
 });
 
