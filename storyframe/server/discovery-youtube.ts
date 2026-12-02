@@ -14,6 +14,7 @@
 
 import { randomUUID } from "node:crypto";
 import type {
+  DiscoveryAccountView,
   DiscoveryEvidence,
   DiscoveryPreferences,
   DiscoveryQuotaBucketView,
@@ -33,9 +34,11 @@ import type { YouTubeDataClient, YouTubeVideo } from "./youtube-data";
 
 /** D6 allows no more than 30 days of stored evidence. */
 export const DISCOVERY_EVIDENCE_TTL_MS = 30 * 24 * 60 * 60 * 1000;
-/** `search.list` costs 100 quota units. */
-const DISCOVERY_SEARCH_UNITS = 100;
-/** One `videos.list` call costs 1 unit regardless of how many ids it carries. */
+/**
+ * `search.list` has its own 100-call/day bucket and costs one point there; it
+ * does not draw from the 10,000-unit data pool. A new batch's data-pool cost is
+ * therefore only its `videos.list` call.
+ */
 const DISCOVERY_VIDEOS_UNITS = 1;
 /** One idea batch holds six cards, so one search page is enough. */
 const DISCOVERY_MAX_EVIDENCE = 6;
@@ -43,7 +46,7 @@ const DISCOVERY_MAX_EVIDENCE = 6;
 /** What one new evidence batch reserves: one search and one videos.list call. */
 const DISCOVERY_BATCH_COST = {
   search: 1,
-  units: DISCOVERY_SEARCH_UNITS + DISCOVERY_VIDEOS_UNITS,
+  units: DISCOVERY_VIDEOS_UNITS,
 } as const;
 /** A saved-id refresh reuses the batch's ids, so it spends no search call. */
 const DISCOVERY_REFRESH_COST = {
@@ -67,6 +70,8 @@ export interface DiscoveryEvidenceProvider {
   ): Promise<DiscoveryEvidence[]>;
   /** Read-only global usage for the current Pacific day; no ledger row is created. */
   quota(now: number): Promise<DiscoveryQuotaView>;
+  /** Read-only per-account caps for the current Pacific day. */
+  accountUsage(ownerId: string, now: number): Promise<DiscoveryAccountView | null>;
 }
 
 export interface YouTubeDiscoveryEvidenceOptions {
@@ -150,6 +155,23 @@ function accountRefusal(
   return new DiscoveryQuotaError("DISCOVERY_ACCOUNT_LIMIT", message);
 }
 
+function accountView(
+  usage: { batches: number; refreshes: number; lastBatchAt: number | null; searchInFlight: boolean },
+  now: number,
+): DiscoveryAccountView {
+  const limits = DEFAULT_DISCOVERY_ACCOUNT_LIMITS;
+  const nextBatchAt =
+    usage.lastBatchAt === null ? null : usage.lastBatchAt + limits.minBatchGapMs;
+  return {
+    batchesUsed: usage.batches,
+    batchesLimit: limits.batchesPerDay,
+    refreshesUsed: usage.refreshes,
+    refreshesLimit: limits.refreshesPerDay,
+    nextBatchAt: nextBatchAt !== null && nextBatchAt > now ? new Date(nextBatchAt).toISOString() : null,
+    searchInFlight: usage.searchInFlight,
+  };
+}
+
 function bucketView(
   bucket: DiscoveryQuotaBucket,
   used: number,
@@ -184,17 +206,11 @@ export function createYouTubeDiscoveryEvidence(
       if (!account.ok) throw accountRefusal(account.reason);
 
       try {
-        // Search first: if the much smaller search bucket refuses, only one
-        // call could have been wasted; reserving data units first would waste
-        // 100 units. The account batch slot is already counted for this attempt.
+        // Search first: search.list has its own 100/day bucket, so a refusal
+        // there has no data-pool cost to unwind. The account batch slot is
+        // already counted for this attempt.
         await reserve(options.ledger, day, "search", 1, limits.search);
-        await reserve(
-          options.ledger,
-          day,
-          "units",
-          DISCOVERY_SEARCH_UNITS + DISCOVERY_VIDEOS_UNITS,
-          limits.units,
-        );
+        await reserve(options.ledger, day, "units", DISCOVERY_BATCH_COST.units, limits.units);
 
         const ids = await options.client.search({
           query,
@@ -244,6 +260,11 @@ export function createYouTubeDiscoveryEvidence(
         language: preferences.language,
       });
       return videoById(unique, videos).map((video) => toEvidence(video, preferences, now));
+    },
+
+    async accountUsage(ownerId, now) {
+      const usage = await options.account.usage({ ownerId, day: pacificDay(now) });
+      return accountView(usage, now);
     },
 
     async quota(now) {

@@ -6,10 +6,10 @@ import type {
   ApiKeyView,
   BackupBundle,
   BrandRecipe,
+  DiscoveryAccountView,
   DiscoveryFormat,
   DiscoveryIdea,
   DiscoveryPreferences,
-  DiscoveryQuotaView,
   DiscoveryStateResponse,
   FormatPlan,
   LanguageVariant,
@@ -91,7 +91,36 @@ function toError(cause: unknown): AiRequestError {
   );
 }
 
-function quotaText(quota: DiscoveryQuotaView, savedBatch: boolean): string {
+function refreshBlocked(discovery: DiscoveryStateResponse): boolean {
+  if (!discovery.quota) return false;
+  if (discovery.savedBatch) {
+    return (
+      !discovery.quota.canRefreshSaved ||
+      (discovery.account !== null && discovery.account.refreshesUsed >= discovery.account.refreshesLimit)
+    );
+  }
+  if (!discovery.quota.canRefresh) return true;
+  if (discovery.account === null) return false;
+  if (
+    discovery.account.batchesUsed >= discovery.account.batchesLimit ||
+    discovery.account.searchInFlight
+  ) {
+    return true;
+  }
+  return discovery.account.nextBatchAt !== null && Date.parse(discovery.account.nextBatchAt) > Date.now();
+}
+
+function accountText(account: DiscoveryAccountView): string {
+  const next =
+    account.nextBatchAt === null
+      ? ""
+      : ` Next batch at ${new Date(account.nextBatchAt).toLocaleString()}.`;
+  const inFlight = account.searchInFlight ? " A discovery search is in flight." : "";
+  return ` Account today: ${account.batchesUsed}/${account.batchesLimit} batches, ${account.refreshesUsed}/${account.refreshesLimit} refreshes.${next}${inFlight}`;
+}
+
+function quotaText(discovery: DiscoveryStateResponse): string {
+  const quota = discovery.quota;
   if (quota.status === "demo") return "Demo discovery: live YouTube quota is not used.";
   if (quota.status === "unavailable") {
     return "YouTube quota status is unavailable; refresh is disabled until it can be read.";
@@ -100,13 +129,13 @@ function quotaText(quota: DiscoveryQuotaView, savedBatch: boolean): string {
     .map((bucket) => `${bucket.bucket === "search" ? "searches" : "units"} ${bucket.used}/${bucket.limit}`)
     .join(", ");
   const base = `YouTube quota today (Pacific): ${usage}.`;
-  const canRefresh = savedBatch ? quota.canRefreshSaved : quota.canRefresh;
-  if (canRefresh) return base;
-  const cost = savedBatch ? quota.refreshCost : quota.batchCost;
-  const costText = savedBatch
+  const account = discovery.account === null ? "" : accountText(discovery.account);
+  if (!refreshBlocked(discovery)) return `${base}${account}`;
+  const cost = discovery.savedBatch ? quota.refreshCost : quota.batchCost;
+  const costText = discovery.savedBatch
     ? `A saved-evidence refresh needs ${cost.units} data unit`
     : `The next batch needs ${cost.search} search and ${cost.units} units`;
-  return `${base} ${costText}, so refresh will be refused until the Pacific-Time reset.`;
+  return `${base}${account} ${costText}, so refresh will be refused until the limit resets.`;
 }
 
 function seconds(idea: DiscoveryIdea): string {
@@ -730,14 +759,7 @@ export function StudioPanel({ getAccessToken, onBusyChange, onProjectCreated }: 
                 type="button"
                 className="button-secondary button-small"
                 onClick={() => void refreshCards()}
-                disabled={
-                  busy ||
-                  (discovery?.quota
-                    ? discovery.savedBatch
-                      ? !discovery.quota.canRefreshSaved
-                      : !discovery.quota.canRefresh
-                    : false)
-                }
+                disabled={busy || (discovery ? refreshBlocked(discovery) : false)}
               >
                 Generate new ideas
               </button>
@@ -750,16 +772,12 @@ export function StudioPanel({ getAccessToken, onBusyChange, onProjectCreated }: 
           {discovery?.quota && (
             <p
               className={
-                discovery.quota.status === "unavailable" ||
-                (discovery.quota.status === "ok" &&
-                  (discovery.savedBatch
-                    ? !discovery.quota.canRefreshSaved
-                    : !discovery.quota.canRefresh))
+                discovery.quota.status === "unavailable" || refreshBlocked(discovery)
                   ? "status status-warn"
                   : "hint"
               }
             >
-              {quotaText(discovery.quota, discovery.savedBatch)}
+              {quotaText(discovery)}
             </p>
           )}
 

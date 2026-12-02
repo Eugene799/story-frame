@@ -16,6 +16,7 @@ import type {
   DiscoveryIdea,
   DiscoveryPreferences,
   DiscoveryQuotaView,
+  DiscoveryAccountView,
   DiscoveryStateResponse,
   FormatPlan,
   LanguageVariant,
@@ -49,7 +50,7 @@ import {
 } from "./longform";
 import type { StudioKind, StudioRow, StudioStore } from "./studio-store";
 import type { ProjectAccessContext, ProjectAccessResolver } from "./project-access";
-import type { IdeaDraft, StudioProviders } from "./fake-studio";
+import type { IdeaDraft, StudioEvidenceMode, StudioProviders } from "./fake-studio";
 
 const SUPPORTED_LANGUAGES = ["es", "fr", "de", "ja"] as const;
 const TEAM_ROLES: TeamRole[] = ["admin", "editor", "reviewer"];
@@ -379,12 +380,20 @@ export function createStudioService(input: {
         status: "unavailable",
         day: null,
         buckets: [],
-        batchCost: { search: 1, units: 101 },
+        batchCost: { search: 1, units: 1 },
         refreshCost: { search: 0, units: 1 },
         canRefresh: false,
         canRefreshSaved: false,
         reason: "ledger-unavailable",
       };
+    }
+  }
+
+  async function accountView(ownerId: string): Promise<DiscoveryAccountView | null> {
+    try {
+      return await input.providers.discoveryAccount(ownerId, now());
+    } catch {
+      return null;
     }
   }
 
@@ -443,6 +452,26 @@ export function createStudioService(input: {
           evidenceIsFresh(row, at),
       )
       .map(evidenceFrom);
+  }
+
+  async function storedEvidenceMode(
+    ownerId: string,
+    ids: string[],
+  ): Promise<StudioEvidenceMode | null> {
+    const wanted = new Set(ids);
+    const rows = (await list(ownerId, "evidence")).filter((row) =>
+      wanted.has(typeof row.data.id === "string" ? row.data.id : row.id),
+    );
+    if (rows.length === 0) return null;
+    const modes = rows.map((row) => (row.data.demo === false ? "youtube" : "demo"));
+    return modes.every((mode) => mode === modes[0]) ? modes[0]! : null;
+  }
+
+  function evidenceModeOf(evidence: DiscoveryEvidence[]): StudioEvidenceMode | null {
+    if (evidence.length === 0) return null;
+    if (evidence.every((item) => item.demo)) return "demo";
+    if (evidence.every((item) => !item.demo)) return "youtube";
+    return null;
   }
 
   async function storeIdeas(
@@ -506,6 +535,13 @@ export function createStudioService(input: {
     format: DiscoveryFormat,
     evidence: DiscoveryEvidence[],
   ): Promise<{ ideas: DiscoveryIdea[]; evidence: DiscoveryEvidence[] }> {
+    if (evidence.length === 0) {
+      throw new ApiError(
+        503,
+        "DISCOVERY_EVIDENCE_EMPTY",
+        "No usable evidence was returned, so no idea batch was created. Try again later.",
+      );
+    }
     const preferencesFingerprint = fingerprint(preferences);
     const batchId = randomUUID();
     const drafts = await input.providers.ideas({
@@ -563,6 +599,7 @@ export function createStudioService(input: {
         needsBatch: false,
         savedBatch: false,
         staleBatch: false,
+        account: await accountView(ownerId),
         quota: await quotaView(),
       };
     }
@@ -580,7 +617,11 @@ export function createStudioService(input: {
       const batchId = typeof current.data.id === "string" ? current.data.id : current.id;
       const ideas = await ideasFor(ownerId, batchId);
       const citedIds = [...new Set(ideas.flatMap((idea) => idea.evidenceIds))];
-      savedBatch = ideas.length > 0 && citedIds.length > 0;
+      const storedMode = await storedEvidenceMode(ownerId, citedIds);
+      savedBatch =
+        ideas.length > 0 &&
+        citedIds.length > 0 &&
+        storedMode === input.providers.evidenceMode;
       const evidence = await evidenceFor(ownerId, citedIds);
       // A valid current batch returns its cards. Expired or missing evidence
       // makes the GET report needsBatch; it never regenerates or retires rows.
@@ -596,6 +637,7 @@ export function createStudioService(input: {
           needsBatch: false,
           savedBatch: true,
           staleBatch: false,
+          account: await accountView(ownerId),
           quota: await quotaView(),
         };
       }
@@ -613,6 +655,7 @@ export function createStudioService(input: {
       needsBatch: true,
       savedBatch,
       staleBatch: Boolean(current) || batches.some((row) => row.data.stale === true),
+      account: await accountView(ownerId),
       quota: await quotaView(),
     };
   }
@@ -629,30 +672,40 @@ export function createStudioService(input: {
       const batchId = typeof current.data.id === "string" ? current.data.id : current.id;
       const ideas = await ideasFor(ownerId, batchId);
       const ids = [...new Set(ideas.flatMap((idea) => idea.evidenceIds))];
-      if (ideas.length > 0 && ids.length > 0) {
+      const storedMode = await storedEvidenceMode(ownerId, ids);
+      const canReuseSaved =
+        ideas.length > 0 &&
+        ids.length > 0 &&
+        storedMode === input.providers.evidenceMode;
+      if (canReuseSaved) {
         const at = now();
         const evidenceDrafts = await input.providers.refreshEvidence(ownerId, ids, preferences, at);
         const evidence = await storeEvidence(ownerId, evidenceDrafts, at, true);
-        generated = await createIdeaBatch(ownerId, preferences, format, evidence);
-        // Keep the old cards saved but stop presenting their batch as current.
-        // A concurrent refresh may already have done this; either way the new
-        // batch is the newest record and becomes current.
-        await input.store
-          .update(ownerId, "idea_batch", current.id, { ...current.data, stale: true }, current.version)
-          .catch(() => undefined);
-        return {
-          ok: true,
-          demo: isDemoBatch(generated.ideas, generated.evidence),
-          preferences,
-          format,
-          ideas: generated.ideas,
-          evidence: generated.evidence,
-          needsPreferences: false,
-          needsBatch: false,
-          savedBatch: generated.evidence.length > 0,
-          staleBatch: true,
-          quota: await quotaView(),
-        };
+        if (evidence.length > 0) {
+          generated = await createIdeaBatch(ownerId, preferences, format, evidence);
+          // Keep the old cards saved but stop presenting their batch as current.
+          // A concurrent refresh may already have done this; either way the new
+          // batch is the newest record and becomes current.
+          await input.store
+            .update(ownerId, "idea_batch", current.id, { ...current.data, stale: true }, current.version)
+            .catch(() => undefined);
+          return {
+            ok: true,
+            demo: isDemoBatch(generated.ideas, generated.evidence),
+            preferences,
+            format,
+            ideas: generated.ideas,
+            evidence: generated.evidence,
+            needsPreferences: false,
+            needsBatch: false,
+            savedBatch: evidenceModeOf(generated.evidence) === input.providers.evidenceMode,
+            staleBatch: true,
+            account: await accountView(ownerId),
+            quota: await quotaView(),
+          };
+        }
+        // The saved videos are gone or private. Fall through to a new search
+        // rather than persisting an empty evidence batch.
       }
     }
 
@@ -673,8 +726,9 @@ export function createStudioService(input: {
       evidence: generated.evidence,
       needsPreferences: false,
       needsBatch: false,
-      savedBatch: generated.evidence.length > 0,
+      savedBatch: evidenceModeOf(generated.evidence) === input.providers.evidenceMode,
       staleBatch: true,
+      account: await accountView(ownerId),
       quota: await quotaView(),
     };
   }

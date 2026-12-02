@@ -22,24 +22,25 @@ provider and every card stays demo-labeled.
 
 - `server/studio-providers.ts` — the disabled-by-default seam. A `live` request
   without a usable key or ledger stays on the fake bundle, records a reason, and
-  logs one reason-only startup warning; a missing migration 41 fails closed at the
-  first reservation.
+  logs one reason-only startup warning; a missing migration 41 or 42 fails closed
+  at the first reservation.
 - `GET /api/studio/discover` is read-only. An absent or expired current batch
   returns `needsBatch: true` with no cards; saving preferences reloads this GET
   and never creates a batch. `POST /api/studio/discover/refresh` creates the
   first batch with one search, but a refresh of an existing batch reuses its
   saved video ids through one `videos.list` call (one data unit, no search).
-  User traffic is capped at 80 searches and 9,500 units, holding 20 searches and
-  500 units back for QA, retries, and this audit; each account also gets four
-  new batches/day, one refresh/day, ten minutes between batches, and one search
-  in flight.
+  User traffic is capped at 80 searches in Google's separate 100/day bucket and
+  9,500 data-pool units, holding 20 searches and 500 units back for QA, retries,
+  and this audit. Search calls do not spend the data-pool reserve; each account
+  also gets four new batches/day, one refresh/day, ten minutes between batches,
+  and one search in flight.
 - `server/youtube-data.ts` — injected `search.list`/`videos.list` client. It refuses
   any value that is not a 39-character `AIza` Data API key, so the OAuth secret
   currently stored under `YOUTUBE_DATA_API_KEY` cannot be sent to Google.
 - `server/discovery-youtube.ts` — maps public videos to evidence with observed
   metrics, `demo: false`, and a 30-day expiry. It reserves quota before every call
   and never downloads media, transcripts, or comments.
-- `server/discovery-quota.ts` plus migration 41 — Pacific-Time daily `search` and
+- `server/discovery-quota.ts` plus migrations 41–42 — Pacific-Time daily `search` and
   `units` buckets, reserved atomically by one SQL statement so two instances cannot
   both take the last unit, plus the per-account batch/refresh counters and search
   lease. Discovery responses include read-only usage for both buckets, the next
@@ -48,7 +49,7 @@ provider and every card stays demo-labeled.
   refuse it. Per-account caps are enforced by the ledger when the action runs.
 
 Wiring requires all of: `YOUTUBE_DISCOVERY_MODE=live`, an `AIza` Data API key,
-migration 41 applied to the target schema, and a recorded product decision. Until
+migrations 41–42 applied to the target schema, and a recorded product decision. Until
 then the adapter is inert and the seam reports a demo reason.
 
 ## 1. Current local evidence

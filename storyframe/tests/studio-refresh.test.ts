@@ -61,6 +61,108 @@ describe("discovery refresh", () => {
     expect(second.ideas).toHaveLength(6);
   });
 
+  it("does not reuse saved ids across a provider mode change", async () => {
+    await app.close();
+    const demo = createFakeStudioProviders();
+    const demoApp = await startTestServer({ studioProviders: demo });
+    app = demoApp;
+
+    await apiRequest(demoApp.url, "/api/studio/preferences", {
+      method: "PUT",
+      body: JSON.stringify(PREFERENCES),
+    });
+    expect((await apiRequest(demoApp.url, "/api/studio/discover/refresh", { method: "POST" })).status).toBe(200);
+
+    const evidence = vi.fn(demo.evidence);
+    const refreshEvidence = vi.fn(demo.refreshEvidence);
+    const changed: StudioProviders = {
+      ...demo,
+      evidenceMode: "youtube",
+      evidence,
+      refreshEvidence,
+    };
+    const changedApp = await startTestServer({
+      shared: { supabase: demoApp.supabase, r2: demoApp.r2 },
+      studioProviders: changed,
+    });
+
+    try {
+      const response = await apiRequest(changedApp.url, "/api/studio/discover/refresh", { method: "POST" });
+      expect(response.status).toBe(200);
+      expect(refreshEvidence).not.toHaveBeenCalled();
+      expect(evidence).toHaveBeenCalledTimes(1);
+
+      const state = (await response.json()) as DiscoveryStateResponse;
+      expect(state.evidence.length).toBeGreaterThan(0);
+      expect(state.savedBatch).toBe(false);
+      const batches = demoApp.supabase.studioRecords.filter((row) => row.kind === "idea_batch");
+      expect(batches).toHaveLength(2);
+    } finally {
+      await changedApp.close();
+    }
+  });
+
+  it("falls back to a new search when saved videos disappear", async () => {
+    await app.close();
+    const demo = createFakeStudioProviders();
+    const evidence = vi.fn(demo.evidence);
+    const providers: StudioProviders = {
+      ...demo,
+      evidence,
+      refreshEvidence: vi.fn(async () => []),
+    };
+    const testApp = await startTestServer({ studioProviders: providers });
+    app = testApp;
+
+    await apiRequest(testApp.url, "/api/studio/preferences", {
+      method: "PUT",
+      body: JSON.stringify(PREFERENCES),
+    });
+    expect((await apiRequest(testApp.url, "/api/studio/discover/refresh", { method: "POST" })).status).toBe(200);
+
+    const response = await apiRequest(testApp.url, "/api/studio/discover/refresh", { method: "POST" });
+    expect(response.status).toBe(200);
+    expect(providers.refreshEvidence).toHaveBeenCalledTimes(1);
+    expect(evidence).toHaveBeenCalledTimes(2);
+    const state = (await response.json()) as DiscoveryStateResponse;
+    expect(state.evidence.length).toBeGreaterThan(0);
+    expect(testApp.supabase.studioRecords.filter((row) => row.kind === "idea_batch")).toHaveLength(2);
+  });
+
+  it("returns 503 without creating a batch when refresh and fallback evidence are empty", async () => {
+    await app.close();
+    const demo = createFakeStudioProviders();
+    const seedApp = await startTestServer({ studioProviders: demo });
+    app = seedApp;
+
+    await apiRequest(seedApp.url, "/api/studio/preferences", {
+      method: "PUT",
+      body: JSON.stringify(PREFERENCES),
+    });
+    expect((await apiRequest(seedApp.url, "/api/studio/discover/refresh", { method: "POST" })).status).toBe(200);
+    const before = seedApp.supabase.studioRecords.filter((row) => row.kind === "idea_batch").length;
+
+    const empty: StudioProviders = {
+      ...demo,
+      evidence: vi.fn(async () => []),
+      refreshEvidence: vi.fn(async () => []),
+    };
+    const emptyApp = await startTestServer({
+      shared: { supabase: seedApp.supabase, r2: seedApp.r2 },
+      studioProviders: empty,
+    });
+    try {
+      const response = await apiRequest(emptyApp.url, "/api/studio/discover/refresh", { method: "POST" });
+      expect(response.status).toBe(503);
+      expect(((await response.json()) as { error: { code: string } }).error.code).toBe(
+        "DISCOVERY_EVIDENCE_EMPTY",
+      );
+      expect(seedApp.supabase.studioRecords.filter((row) => row.kind === "idea_batch")).toHaveLength(before);
+    } finally {
+      await emptyApp.close();
+    }
+  });
+
   it("returns 429 when a saved refresh is refused by the account cap", async () => {
     const base = createFakeStudioProviders();
     const providers: StudioProviders = {

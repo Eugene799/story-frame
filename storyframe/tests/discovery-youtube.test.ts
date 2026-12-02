@@ -119,8 +119,9 @@ describe("YouTube discovery evidence", () => {
     expect(calls.videos).toEqual([
       { ids: ["video-1", "video-2"], regionCode: "US", language: "en" },
     ]);
+    // search.list uses its own bucket; only videos.list spends a data unit.
     expect(memory.used(DAY, "search")).toBe(1);
-    expect(memory.used(DAY, "units")).toBe(101);
+    expect(memory.used(DAY, "units")).toBe(1);
   });
 
   it("keeps search relevance order and drops ids videos.list did not return", async () => {
@@ -169,8 +170,8 @@ describe("YouTube discovery evidence", () => {
 
     expect(memory.used(DAY, "search")).toBe(1);
     expect(memory.used("2026-12-02", "search")).toBe(1);
-    expect(memory.used(DAY, "units")).toBe(101);
-    expect(memory.used("2026-12-02", "units")).toBe(101);
+    expect(memory.used(DAY, "units")).toBe(1);
+    expect(memory.used("2026-12-02", "units")).toBe(1);
   });
 
   it("refuses before any provider call when the search bucket is exhausted", async () => {
@@ -193,7 +194,7 @@ describe("YouTube discovery evidence", () => {
 
   it("refuses before any provider call when the data-unit bucket is exhausted", async () => {
     const { client, calls } = fakeClient({ videos: [video("video-1")] });
-    const memory = createMemoryDiscoveryQuotaLedger({ [`${DAY}:units`]: 9_950 });
+    const memory = createMemoryDiscoveryQuotaLedger({ [`${DAY}:units`]: 9_500 });
     const provider = createYouTubeDiscoveryEvidence({
       client,
       ledger: memory.ledger,
@@ -205,10 +206,10 @@ describe("YouTube discovery evidence", () => {
     });
     expect(calls.search).toHaveLength(0);
     // The search reservation is deliberately taken first, so it is spent even
-    // though the units reservation refused. Losing one call is cheaper than
-    // losing the 100 units a search costs.
+    // though the units reservation refused. Search uses its own bucket, so only
+    // the tiny videos.list reservation could have been saved by reordering.
     expect(memory.used(DAY, "search")).toBe(1);
-    expect(memory.used(DAY, "units")).toBe(9_950);
+    expect(memory.used(DAY, "units")).toBe(9_500);
   });
 
   it("surfaces a provider quota refusal without inventing evidence", async () => {
@@ -227,7 +228,7 @@ describe("YouTube discovery evidence", () => {
     });
     // A refused provider call still consumed its reserved quota.
     expect(memory.used(DAY, "search")).toBe(1);
-    expect(memory.used(DAY, "units")).toBe(101);
+    expect(memory.used(DAY, "units")).toBe(1);
   });
 
   it("does not reserve quota without a usable niche", async () => {
@@ -248,7 +249,7 @@ describe("YouTube discovery evidence", () => {
   it("reports usage and a refusal before the next batch would fail", async () => {
     const memory = createMemoryDiscoveryQuotaLedger({
       [`${DAY}:search`]: 79,
-      [`${DAY}:units`]: 9_499,
+      [`${DAY}:units`]: 9_500,
     });
     const provider = createYouTubeDiscoveryEvidence({
       client: fakeClient().client,
@@ -262,13 +263,13 @@ describe("YouTube discovery evidence", () => {
       day: DAY,
       canRefresh: false,
       reason: "insufficient-units",
-      batchCost: { search: 1, units: 101 },
+      batchCost: { search: 1, units: 1 },
       refreshCost: { search: 0, units: 1 },
-      canRefreshSaved: true,
+      canRefreshSaved: false,
     });
     expect(quota.buckets).toEqual([
       { bucket: "search", used: 79, limit: 80, remaining: 1, exhausted: false },
-      { bucket: "units", used: 9_499, limit: 9_500, remaining: 1, exhausted: false },
+      { bucket: "units", used: 9_500, limit: 9_500, remaining: 0, exhausted: true },
     ]);
   });
 
@@ -299,6 +300,14 @@ describe("YouTube discovery evidence", () => {
     expect(memory.used(DAY, "search")).toBe(0);
     expect(memory.used(DAY, "units")).toBe(1);
     expect(account.used(OWNER, DAY).refreshes).toBe(1);
+    expect(await provider.accountUsage(OWNER, NOW)).toMatchObject({
+      batchesUsed: 0,
+      batchesLimit: 4,
+      refreshesUsed: 1,
+      refreshesLimit: 1,
+      nextBatchAt: null,
+      searchInFlight: false,
+    });
   });
 
   it("refuses a second refresh for the account without another videos.list call", async () => {
@@ -379,7 +388,7 @@ describe("YouTube discovery evidence", () => {
 
     const exact = createMemoryDiscoveryQuotaLedger({
       [`${DAY}:search`]: 79,
-      [`${DAY}:units`]: 9_399,
+      [`${DAY}:units`]: 9_499,
     });
     const enough = createYouTubeDiscoveryEvidence({
       client: fakeClient().client,

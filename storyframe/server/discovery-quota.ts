@@ -19,7 +19,7 @@ export type DiscoveryQuotaBucket = "search" | "units";
 export interface DiscoveryQuotaLimits {
   /** `search.list` calls; Google gives this a separate 100/day bucket. */
   search: number;
-  /** Quota units shared by every Data API method. */
+  /** Quota units shared by data-pool methods; search and upload use separate buckets. */
   units: number;
 }
 
@@ -29,15 +29,20 @@ export const GOOGLE_DISCOVERY_QUOTA_LIMITS: DiscoveryQuotaLimits = {
   units: 10_000,
 };
 
-/** Reserved for QA, retries, and the D6 audit; never available to user traffic. */
+/**
+ * Reserved for QA, retries, and the D6 audit; never available to user traffic.
+ * The 20 searches use Google's separate 100/day search bucket, so they do not
+ * spend these 500 data-pool units.
+ */
 export const DISCOVERY_QUOTA_RESERVE: DiscoveryQuotaLimits = {
   search: 20,
   units: 500,
 };
 
 export const DEFAULT_DISCOVERY_QUOTA_LIMITS: DiscoveryQuotaLimits = {
-  // Hold back 20 search calls and 500 units from user traffic for QA, retries,
-  // and the D6 audit. The project's Google buckets remain 100 / 10,000.
+  // Hold back 20 search-bucket calls and 500 data-pool units from user traffic
+  // for QA, retries, and the D6 audit. Search has its own 100/day bucket, so
+  // the two reserves are independent; the project buckets remain 100 / 10,000.
   search: GOOGLE_DISCOVERY_QUOTA_LIMITS.search - DISCOVERY_QUOTA_RESERVE.search,
   units: GOOGLE_DISCOVERY_QUOTA_LIMITS.units - DISCOVERY_QUOTA_RESERVE.units,
 };
@@ -109,6 +114,13 @@ export type DiscoveryAccountReservation =
   | { ok: true }
   | { ok: false; reason: DiscoveryAccountRefusalReason };
 
+export interface DiscoveryAccountUsage {
+  batches: number;
+  refreshes: number;
+  lastBatchAt: number | null;
+  searchInFlight: boolean;
+}
+
 export interface DiscoveryAccountLedger {
   /** Atomically counts a new batch, enforces the gap, and claims the search lock. */
   reserveBatch(input: {
@@ -129,6 +141,8 @@ export interface DiscoveryAccountLedger {
   }): Promise<DiscoveryAccountReservation>;
   /** Releases only the caller's search lock. */
   releaseSearch(input: { ownerId: string; day: string; holder: string }): Promise<void>;
+  /** Read-only usage for account quota display; never creates a row. */
+  usage(input: { ownerId: string; day: string }): Promise<DiscoveryAccountUsage>;
 }
 
 export interface SupabaseDiscoveryQuotaOptions {
@@ -258,6 +272,7 @@ export function createSupabaseDiscoveryQuotaLedger(
 const ACCOUNT_BATCH_RPC = "reserve_youtube_discovery_batch";
 const ACCOUNT_REFRESH_RPC = "reserve_youtube_discovery_refresh";
 const ACCOUNT_RELEASE_RPC = "release_youtube_discovery_search";
+const ACCOUNT_TABLE = "youtube_discovery_account_ledger";
 
 function accountInputError(message: string): DiscoveryQuotaError {
   return new DiscoveryQuotaError("DISCOVERY_LEDGER_UNAVAILABLE", message);
@@ -374,6 +389,55 @@ export function createSupabaseDiscoveryAccountLedger(
           }),
         },
       );
+    },
+
+    async usage(input) {
+      if (input.ownerId.trim().length === 0 || !DAY_PATTERN.test(input.day)) {
+        throw accountInputError("A discovery account usage read needs an owner and Pacific day.");
+      }
+      const query = new URLSearchParams({
+        select: "batches,refreshes,last_batch_at,search_holder,search_expires_at",
+        owner_id: `eq.${input.ownerId}`,
+        day: `eq.${input.day}`,
+        limit: "1",
+      });
+      const payload = await request(`${base}/rest/v1/${ACCOUNT_TABLE}?${query}`, { method: "GET" });
+      if (!Array.isArray(payload)) {
+        throw accountInputError("The discovery account ledger returned unreadable usage.");
+      }
+      const raw = payload[0];
+      if (raw === undefined) {
+        return { batches: 0, refreshes: 0, lastBatchAt: null, searchInFlight: false };
+      }
+      if (typeof raw !== "object" || raw === null) {
+        throw accountInputError("The discovery account ledger returned malformed usage.");
+      }
+      const row = raw as Record<string, unknown>;
+      const batches = row.batches;
+      const refreshes = row.refreshes;
+      const lastBatchAt = row.last_batch_at;
+      const searchHolder = row.search_holder;
+      const searchExpiresAt = row.search_expires_at;
+      const lastBatch = lastBatchAt === null ? null : typeof lastBatchAt === "string" ? Date.parse(lastBatchAt) : NaN;
+      const searchExpires = searchExpiresAt === null ? null : typeof searchExpiresAt === "string" ? Date.parse(searchExpiresAt) : NaN;
+      if (
+        typeof batches !== "number" || !Number.isSafeInteger(batches) || batches < 0 ||
+        typeof refreshes !== "number" || !Number.isSafeInteger(refreshes) || refreshes < 0 ||
+        (lastBatch !== null && !Number.isFinite(lastBatch)) ||
+        !(searchHolder === null || typeof searchHolder === "string") ||
+        (searchExpires !== null && !Number.isFinite(searchExpires))
+      ) {
+        throw accountInputError("The discovery account ledger returned malformed usage.");
+      }
+      return {
+        batches,
+        refreshes,
+        lastBatchAt: lastBatch,
+        searchInFlight:
+          searchHolder !== null &&
+          searchExpires !== null &&
+          searchExpires > Date.now(),
+      };
     },
   };
 }

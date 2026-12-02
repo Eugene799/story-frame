@@ -167,11 +167,12 @@ const DISCOVERY: DiscoveryStateResponse = {
   needsBatch: false,
   savedBatch: true,
   staleBatch: false,
+  account: null,
   quota: {
     status: "demo",
     day: null,
     buckets: [],
-    batchCost: { search: 1, units: 101 },
+    batchCost: { search: 1, units: 1 },
     refreshCost: { search: 0, units: 1 },
     canRefresh: true,
     canRefreshSaved: true,
@@ -219,6 +220,7 @@ const NEEDS_BATCH: DiscoveryStateResponse = {
   needsBatch: true,
   savedBatch: false,
   staleBatch: true,
+  account: null,
   ideas: [],
 };
 
@@ -289,6 +291,31 @@ describe("StudioPanel fake expansion", () => {
       screen.getByText("No batch is ready. Use Generate new ideas when you are ready to spend quota."),
     ).toBeTruthy();
     expect(screen.getByRole("button", { name: "Generate new ideas" })).toBeTruthy();
+  });
+
+  it("disables generation when the account refresh cap is exhausted", async () => {
+    apiMocks.getDiscovery.mockResolvedValue({
+      ...DISCOVERY,
+      account: {
+        batchesUsed: 0,
+        batchesLimit: 4,
+        refreshesUsed: 1,
+        refreshesLimit: 1,
+        nextBatchAt: null,
+        searchInFlight: false,
+      },
+      quota: {
+        ...DISCOVERY.quota,
+        status: "ok" as const,
+        day: "2026-12-01",
+        reason: null,
+      },
+    });
+    render(<StudioPanel getAccessToken={async () => "token"} />);
+
+    await screen.findByText("The three-minute coffee ritual");
+    expect(screen.getByRole("button", { name: "Generate new ideas" })).toBeDisabled();
+    expect(screen.getByText(/Account today: 0\/4 batches, 1\/1 refreshes/)).toBeTruthy();
   });
 
   it("loads brands when the brands tab opens", async () => {

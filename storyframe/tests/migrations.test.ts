@@ -12,6 +12,7 @@ const BILLING_ORPHANED_MIGRATION =
   "20261130120000_create_billing_orphaned_subscriptions.sql";
 const BILLING_LIVEMODE_MIGRATION = "20261130130000_add_billing_livemode.sql";
 const YOUTUBE_QUOTA_MIGRATION = "20261201120000_add_youtube_quota_ledger.sql";
+const YOUTUBE_ACCOUNT_MIGRATION = "20261201130000_add_youtube_account_ledger.sql";
 
 const USER_A = "11111111-1111-4111-8111-111111111111";
 const USER_B = "22222222-2222-4222-8222-222222222222";
@@ -113,7 +114,7 @@ describe("migration discovery", () => {
 
 describe("studio migration upgrade path", () => {
   it(
-    "applies migrations 36 through 41 over rows seeded at migration 35",
+    "applies migrations 36 through 42 over rows seeded at migration 35",
     async () => {
       const migrations = listMigrations();
       const studioAt = migrations.indexOf(STUDIO_MIGRATION);
@@ -367,9 +368,15 @@ describe("studio migration upgrade path", () => {
           ),
         ).toBe("42501");
 
-        // Migration 41 also adds the per-account fairness ledger. The batch
-        // function must atomically enforce the gap, the daily cap, and the one
-        // search-in-flight holder; refresh has its own daily counter.
+        // Migration 42 adds the per-account fairness ledger separately, so an
+        // environment that already applied the global ledger migration can roll
+        // forward without rewriting it. The batch function must atomically
+        // enforce the gap, the daily cap, and the one search-in-flight holder;
+        // refresh has its own daily counter.
+        expect(await tableExists(db, "public.youtube_discovery_account_ledger")).toBe(false);
+        const accountMigration = upgradeMigrations.shift()!;
+        await db.exec(readFileSync(join(MIGRATIONS_DIR, accountMigration), "utf8"));
+        expect(accountMigration).toBe(YOUTUBE_ACCOUNT_MIGRATION);
         expect(await tableExists(db, "public.youtube_discovery_account_ledger")).toBe(true);
         const HOLDER_1 = "33333333-3333-4333-8333-333333333333";
         const HOLDER_2 = "44444444-4444-4444-8444-444444444444";

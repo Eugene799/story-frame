@@ -129,6 +129,17 @@ describe("selectStudioProviders", () => {
         if (url.pathname === "/rest/v1/rpc/reserve_youtube_discovery_batch") return json(true);
         if (url.pathname === "/rest/v1/rpc/reserve_youtube_discovery_refresh") return json(true);
         if (url.pathname === "/rest/v1/rpc/release_youtube_discovery_search") return json(null);
+        if (url.pathname === "/rest/v1/youtube_discovery_account_ledger") {
+          return json([
+            {
+              batches: 1,
+              refreshes: 0,
+              last_batch_at: "2026-12-01T11:55:00Z",
+              search_holder: null,
+              search_expires_at: null,
+            },
+          ]);
+        }
         if (url.pathname === "/rest/v1/rpc/reserve_youtube_quota") return json(1);
         if (url.pathname === "/rest/v1/youtube_quota_ledger") return json([{ used: 0 }]);
         if (url.pathname === "/youtube/v3/search") {
@@ -180,7 +191,7 @@ describe("selectStudioProviders", () => {
       day: "2026-12-01",
       canRefresh: true,
       reason: null,
-      batchCost: { search: 1, units: 101 },
+      batchCost: { search: 1, units: 1 },
       refreshCost: { search: 0, units: 1 },
       canRefreshSaved: true,
     });
@@ -196,6 +207,14 @@ describe("selectStudioProviders", () => {
     expect(refreshed.map((item) => item.id)).toEqual(["youtube-live-1"]);
     expect(calls).toContain("POST /rest/v1/rpc/reserve_youtube_discovery_refresh");
     expect(calls.filter((call) => call === "GET /youtube/v3/search")).toHaveLength(1);
+    expect(await selection.providers.discoveryAccount(OWNER, NOW)).toMatchObject({
+      batchesUsed: 1,
+      batchesLimit: 4,
+      refreshesUsed: 0,
+      refreshesLimit: 1,
+      nextBatchAt: "2026-12-01T12:05:00.000Z",
+      searchInFlight: false,
+    });
 
     // Live evidence does not make the generated ideas live.
     const ideas = await selection.providers.ideas({

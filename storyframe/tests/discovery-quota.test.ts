@@ -224,6 +224,26 @@ describe("Supabase discovery account ledger", () => {
     });
   });
 
+  it("reads per-account usage for quota display", async () => {
+    const { ledger } = accountLedgerWith(() =>
+      new Response(
+        '[{"batches":2,"refreshes":1,"last_batch_at":"2026-12-01T11:00:00Z","search_holder":"22222222-2222-4222-8222-222222222222","search_expires_at":"2099-12-01T12:02:00Z"}]',
+        { status: 200 },
+      ),
+    );
+    expect(
+      await ledger.usage({
+        ownerId: "11111111-1111-4111-8111-111111111111",
+        day: "2026-12-01",
+      }),
+    ).toEqual({
+      batches: 2,
+      refreshes: 1,
+      lastBatchAt: Date.parse("2026-12-01T11:00:00Z"),
+      searchInFlight: true,
+    });
+  });
+
   it("reports a refused refresh and releases only through the holder RPC", async () => {
     const refused = accountLedgerWith(() => new Response("false", { status: 200 }));
     expect(

@@ -1,13 +1,11 @@
-import type { DiscoveryAccountLedger } from "../server/discovery-quota";
-
-interface MemoryAccountUsage {
-  batches: number;
-  refreshes: number;
-}
+import type {
+  DiscoveryAccountLedger,
+  DiscoveryAccountUsage,
+} from "../server/discovery-quota";
 
 export interface MemoryDiscoveryAccountLedger {
   ledger: DiscoveryAccountLedger;
-  used(ownerId: string, day: string): MemoryAccountUsage;
+  used(ownerId: string, day: string): DiscoveryAccountUsage;
 }
 
 interface AccountDay {
@@ -46,7 +44,12 @@ export function createMemoryDiscoveryAccountLedger(): MemoryDiscoveryAccountLedg
   return {
     used(ownerId, day) {
       const entry = dayFor(ownerId, day);
-      return { batches: entry.batches, refreshes: entry.refreshes };
+      return {
+        batches: entry.batches,
+        refreshes: entry.refreshes,
+        lastBatchAt: entry.lastBatchAt,
+        searchInFlight: entry.holder !== null && entry.expiresAt > Date.now(),
+      };
     },
     ledger: {
       async reserveBatch(input) {
@@ -75,6 +78,15 @@ export function createMemoryDiscoveryAccountLedger(): MemoryDiscoveryAccountLedg
         if (!entry || entry.holder !== input.holder) return;
         entry.holder = null;
         entry.expiresAt = 0;
+      },
+      async usage(input) {
+        const entry = dayFor(input.ownerId, input.day);
+        return {
+          batches: entry.batches,
+          refreshes: entry.refreshes,
+          lastBatchAt: entry.lastBatchAt,
+          searchInFlight: entry.holder !== null && entry.expiresAt > Date.now(),
+        };
       },
     },
   };

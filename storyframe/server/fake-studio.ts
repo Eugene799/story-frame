@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import type {
+  DiscoveryAccountView,
   DiscoveryEvidence,
   DiscoveryFormat,
   DiscoveryPreferences,
@@ -23,9 +24,13 @@ export interface IdeaDraft {
   limitations: string[];
 }
 
+export type StudioEvidenceMode = "demo" | "youtube";
+
 export interface StudioProviders {
   readonly name: "fake";
   readonly translator: "fake";
+  /** Which evidence source this bundle can safely refresh from. */
+  readonly evidenceMode: StudioEvidenceMode;
   evidence(ownerId: string, preferences: DiscoveryPreferences, now: number): Promise<DiscoveryEvidence[]>;
   refreshEvidence(
     ownerId: string,
@@ -34,6 +39,7 @@ export interface StudioProviders {
     now: number,
   ): Promise<DiscoveryEvidence[]>;
   discoveryQuota(now: number): Promise<DiscoveryQuotaView>;
+  discoveryAccount(ownerId: string, now: number): Promise<DiscoveryAccountView | null>;
   ideas(input: {
     preferences: DiscoveryPreferences;
     evidence: DiscoveryEvidence[];
@@ -117,6 +123,7 @@ export function createFakeStudioProviders(): StudioProviders {
   return {
     name: "fake",
     translator: "fake",
+    evidenceMode: "demo",
 
     async evidence(_ownerId, preferences, now) {
       return fakeEvidence(preferences, now);
@@ -130,12 +137,16 @@ export function createFakeStudioProviders(): StudioProviders {
       return fakeEvidence(preferences, now).filter((item) => wanted.has(item.id));
     },
 
+    async discoveryAccount() {
+      return null;
+    },
+
     async discoveryQuota() {
       return {
         status: "demo",
         day: null,
         buckets: [],
-        batchCost: { search: 1, units: 101 },
+        batchCost: { search: 1, units: 1 },
         refreshCost: { search: 0, units: 1 },
         canRefresh: true,
         canRefreshSaved: true,

@@ -4,15 +4,15 @@
  * D1-D5 live evidence is opt-in and off by default. The returned bundle always
  * keeps the deterministic fake idea, translation, publishing, and analytics
  * providers, so those paths stay demo-labeled. Only `evidence`, its saved-id
- * refresh, and its quota read are replaced, and only when every prerequisite
- * exists:
+ * refresh, and its quota/account reads are replaced, and only when every
+ * prerequisite exists:
  *
  *   1. `YOUTUBE_DISCOVERY_MODE=live`
  *   2. `YOUTUBE_DATA_API_KEY` is a real Data API key (`AIza...`)
- *   3. the Supabase URL and service-role key that hold quota ledger migration 41
+ *   3. the Supabase URL and service-role key that hold quota ledger migrations 41–42
  *
  * Anything else returns the fake bundle with a reason, and makes no network
- * call. Enabling `live` is an operator assertion that migration 41 is applied;
+ * call. Enabling `live` is an operator assertion that migrations 41–42 are applied;
  * a missing ledger fails closed at the first reservation instead of silently
  * falling back to demo evidence.
  */
@@ -91,9 +91,11 @@ export function selectStudioProviders(
   return {
     providers: {
       ...fake,
+      evidenceMode: "youtube",
       evidence: evidence.evidence,
       refreshEvidence: evidence.refreshEvidence,
       discoveryQuota: evidence.quota,
+      discoveryAccount: evidence.accountUsage,
     },
     discovery: { mode: "youtube" },
   };

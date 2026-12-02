@@ -40,7 +40,7 @@ evidence of a live provider, hosted migration, or production capacity check.
 | 20 | Fake-backed | Account connection, exact draft preview, confirmation, stale refusal, demo analytics with definitions/windows. **Publishing** tab lists drafts, loads demo analytics, and has real YouTube connect/status/disconnect controls. OAuth callback, signed state, PKCE, encrypted token storage, refresh, and revoke are implemented and tested against local doubles; `npm run verify:youtube-gate` checks the gate. | Live OAuth client/channel verification, real publishing/analytics adapters, and the Cloud quota/audit gate. Manual/export is the default unless every gate input is green and Data Access is approved. |
 | 21 | Fake-backed | Hashed API keys, scoped public project/job routes, quotas, sanitized templates, and durable signed webhook delivery with HTTPS/SSRF destination checks pinned to the validated address, idempotency, exponential retries, keyset-paginated lease-backed sweeps, and persisted failure records. **Developer** Studio tab added. | Live endpoint acceptance, key rotation policy, and external-client acceptance tests. The public job result itself remains explicitly fake. |
 | 22 | **Open gate** | Local concurrent-read smoke, backup restore into a fresh fake instance, and a read-only `npm run verify:load` harness with p50/p95/p99, status counts, and thresholds. | Measured hosted load, multi-instance behavior, isolated disaster-recovery restore, and documented RPO/RTO. |
-| D1–D5 | Fake-backed | Preferences, demo evidence cards, save/dismiss/replace/feedback, refresh, conversion with provenance. A read-only YouTube adapter with an injected Data API client and a Pacific-Time quota ledger is implemented and fake-backed tested, with a disabled-by-default `selectStudioProviders` seam; every card stays demo-labeled. | Set `YOUTUBE_DISCOVERY_MODE=live` with a real `AIza` Data API key and apply migration 41; then verify real evidence, metrics, and the D1–D5 quota budget. SerpApi Google Trends is deferred unless search-interest is in launch scope. Production discovery policy remains. |
+| D1–D5 | Fake-backed | Preferences, demo evidence cards, save/dismiss/replace/feedback, refresh, conversion with provenance. A read-only YouTube adapter with an injected Data API client and a Pacific-Time quota ledger is implemented and fake-backed tested, with a disabled-by-default `selectStudioProviders` seam; every card stays demo-labeled. | Set `YOUTUBE_DISCOVERY_MODE=live` with a real `AIza` Data API key and apply migrations 41–42; then verify real evidence, metrics, and the D1–D5 quota budget. SerpApi Google Trends is deferred unless search-interest is in launch scope. Production discovery policy remains. |
 | D6 | **Open gate** | Local discovery audit checks every idea/evidence item is demo-labeled and conversion provenance is retained. | Production provider audit, metric definitions, source licensing, and claim review. |
 
 ## Minimum-launch scope and checklist
@@ -72,7 +72,7 @@ read them yet.
 
 ### Required order
 
-- [ ] **0. Hosted foundation** — apply migrations 24–34 and 41 in filename order; they remain
+- [ ] **0. Hosted foundation** — apply migrations 24–34, 41, and 42 in filename order; they remain
   local/unapplied, and the spend, footage, edit-plan, credit, discovery-quota, and related
   routes fail until they exist. Migrations 35–40 (billing, studio records, YouTube OAuth kind,
   orphan tombstones, and billing livemode) are applied. Required existing values:
@@ -94,7 +94,7 @@ read them yet.
   wrong label, so no Data API key exists and the adapter stays unwired;
   YouTube Data API v3 enabled, key restricted to that API. A read-only adapter with an
   injected client and a Pacific-Time quota ledger exists (`server/youtube-data.ts`,
-  `server/discovery-youtube.ts`, `server/discovery-quota.ts`, migration 41) and selected
+  `server/discovery-youtube.ts`, `server/discovery-quota.ts`, migrations 41–42) and selected
   by `server/studio-providers.ts` only when `YOUTUBE_DISCOVERY_MODE=live` plus the key
   and ledger exist; the default is demo, so discovery stays demo-labeled. Default quota is 100
   `search.list` calls/day plus 10,000 units/day for other endpoints; use `videos.list` /
@@ -189,12 +189,12 @@ Prepared 2026-11-29 as a planning budget, not a measured result. It assumes the 
 buckets above and the request shape below; the real adapter must enforce the budget
 server-side. The project's Cloud Console quota page stays authoritative.
 
-*Request shape for one discovery batch (top 25 results):*
+*Request shape for one discovery batch (up to 6 results):*
 
 | Step | Call | Cost | Notes |
 | --- | --- | --- | --- |
-| 1 | `search.list` with `q`, `type=video`, `maxResults=25` | 1 search-bucket call | The only D1–D5 call that consumes the 100/day bucket. One page only; a second page is another call. |
-| 2 | `videos.list` with `part=snippet,statistics,contentDetails` | 1 unit | One call for up to 25 video ids; the snippet already carries the channel id and title. |
+| 1 | `search.list` with `q`, `type=video`, `maxResults=6` | 1 search-bucket call | The only D1–D5 call that consumes the separate 100/day search bucket. It costs 1 point in that bucket and does not draw from the 10,000-unit data pool. One page only; a second page is another call. |
+| 2 | `videos.list` with `part=snippet,statistics,contentDetails` | 1 unit | One call for up to 6 video ids; the snippet already carries the channel id and title. |
 | 3 | `playlistItems.list` or `channels.list` | 0 units | Not needed by the current D1–D5 card fields. A channel-stats or uploads lens adds 1 unit per 50 ids. |
 
 *D1–D5 consumption:*
@@ -209,20 +209,26 @@ server-side. The project's Cloud Console quota page stays authoritative.
 
 *Launch envelope.* Assumptions: 40 daily discovery accounts, 2 new batches and 1 refresh
 each, plus Phase 20 on the same project (2 uploads, 10 publish-status polls, and 5 Analytics
-queries per day). That is 80 batches and 80 search calls, so the envelope fits the 80-call
-operational cap without assuming any cache hit rate; the remaining 20 calls in the 100/day
-bucket are held for QA and retries. A shared query cache may lower usage, but the budget does
-not depend on it.
+queries per day). The account cap is 4 batches/day and 1 refresh/day; this envelope assumes
+the lower 2-batch planning rate. That is 80 batches and 80 search calls, so the envelope fits
+the 80-call operational cap without assuming any cache hit rate; the remaining 20 calls in
+the 100/day bucket are held for QA and retries. A shared query cache may lower usage, but the
+budget does not depend on it.
+
+Google's granular quota (June 2026) puts `search.list` and `videos.insert` in separate
+100-call/day buckets at 1 point per call. Search does not consume the 10,000-unit data
+pool, so the 20-search and 500-unit reserves are independent.
 
 | Bucket or line | Requests/day | Cost/day | Share of default |
 | --- | --- | --- | --- |
-| `search.list` | 80 batch requests | 80 calls (cap) | 80% of 100/day; 20 held in reserve |
+| `search.list` | 80 batch requests | 80 calls (search bucket) | 80% of separate 100/day; 20 held in reserve |
 | `videos.list` for new batches | 80 | 80 units | |
 | `videos.list` for refreshes | 40 | 40 units | |
 | `videos.list` for publish status | 10 | 10 units | |
-| Data-pool reserve: QA, D6 audit, retries, manual checks | not user traffic | 500 units | |
-| **Data API other endpoints** | | **630 units** | **6.3% of 10,000/day** |
-| `videos.insert` | 2 uploads | 2 upload-bucket calls | 2% of 100/day |
+| **Data API other endpoints (user traffic)** | | **130 units** | **1.3% of 10,000/day** |
+| Data-pool reserve: QA, D6 audit, retries, manual checks | not user traffic | 500 units | 5.0% of 10,000/day |
+| **Data API other endpoints plus reserve** | | **630 units** | **6.3% of 10,000/day** |
+| `videos.insert` | 2 uploads | 2 upload-bucket calls | 1 point each; 2% of separate 100/day bucket |
 | Analytics `reports.query` | 5 | 5 Analytics units | 1 unit per request; the daily limit is only in the console |
 
 A custom thumbnail adds 50 units per upload (`thumbnails.set`); a metadata edit after publish
@@ -250,7 +256,8 @@ an audit request, not a reason to add a project or key.
   fail closed with `429 YOUTUBE_QUOTA_EXHAUSTED`; never call Google and then decide.
 - Per-account caps: 4 new batches/day, 1 refresh/day, 1 search in flight, and at least 10
   minutes between batches. Show the Pacific-midnight reset time when refusing.
-- Hold 20 search calls and 500 units back from user traffic. A `403 quotaExceeded` marks that
+- Hold 20 search-bucket calls and 500 data-pool units back from user traffic. Search has
+  its own bucket, so the two reserves do not overlap. A `403 quotaExceeded` marks that
   bucket exhausted for the day: no retry, no key rotation, and no second project.
 - Validate input locally before every call: invalid requests still cost at least one unit.
 - Cache video statistics for 24 hours. Set each evidence row's `expiresAt` to no more than 30
@@ -486,7 +493,7 @@ binds `0.0.0.0:3000`) and the API at `http://127.0.0.1:8787`. `APP_ORIGIN` must 
 browser origin exactly, with no path or trailing slash; `localhost` and `127.0.0.1` are
 different origins. These are the defaults from `vite.config.ts` and `server/index.ts`.
 
-### 1. Schema gate — migrations 35–40 applied; 24–34 and 41 pending
+### 1. Schema gate — migrations 35–40 applied; 24–34, 41, and 42 pending
 
 Migrations 35–40, the Phase 15/launch additions below, were applied through the Supabase
 management API on 2026-11-30 and verified. Migration 40 was applied after 35–39, and a catalog

@@ -74,6 +74,16 @@ export type DiscoveryQuotaReason =
   | "insufficient-units"
   | "ledger-unavailable";
 
+export interface DiscoveryAccountView {
+  batchesUsed: number;
+  batchesLimit: number;
+  refreshesUsed: number;
+  refreshesLimit: number;
+  /** ISO timestamp when another new batch may start, or null when ready. */
+  nextBatchAt: string | null;
+  searchInFlight: boolean;
+}
+
 export interface DiscoveryQuotaView {
   status: "demo" | "ok" | "unavailable";
   day: string | null;
@@ -101,6 +111,8 @@ export interface DiscoveryStateResponse {
   /** True when refresh can reuse saved evidence ids instead of searching. */
   savedBatch: boolean;
   staleBatch: boolean;
+  /** Per-account caps when a live ledger is active; null in demo mode. */
+  account: DiscoveryAccountView | null;
   quota: DiscoveryQuotaView;
 }
 
