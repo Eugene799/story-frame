@@ -17,7 +17,8 @@ implemented locally and covered by the offline checks. Phase 18's fake long-form
 slice (persisted chapter outline, approval, per-chapter generation, continuity
 notes, a fake assembly manifest, backup/import, and project-delete cleanup) is also local. Phases 15, 16, 19, 20, 21,
 and D1–D5 have local fake slices with no real providers connected. Migrations
-through 37 are still documented as unapplied to the hosted project, and no live
+through 42 are applied to the hosted project (24–34 and 41–42 on 2026-12-02;
+35–40 on 2026-11-30), and no live
 Deepgram/JSON2Video/Ollama, payment, translation, publishing, or long-form run
 has been claimed. Phase 17 (launch audit), Phase 22 (measured load/disaster
 recovery), and D6 (production discovery audit) remain gates that require real

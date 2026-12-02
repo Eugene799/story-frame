@@ -144,7 +144,7 @@ and makes no provider call. Add `--approve` only after reviewing that output; th
 movie, polls it to `ready`/`failed`, then creates and applies one narration-only edit plan. The edit-plan apply is also the transaction test: project version and the
 single appended revision must advance together, and a replay must return `409`.
 
-The deployed target must have migrations 29–34 applied, `JSON2VIDEO_API_KEY` and the R2 credentials configured, and
+The deployed target now has migrations 29–34 applied, `JSON2VIDEO_API_KEY` and the R2 credentials configured, and
 enough remaining daily video credits for the printed estimate. The dry-run checks the Phase 12–14 tables and columns;
 the `apply_edit_plan` function itself is exercised only on the approved apply. The local shell needs:
 
@@ -332,10 +332,10 @@ NODE_ENV=production PORT=8788 HOST=0.0.0.0 \
 APP_ORIGIN=http://127.0.0.1:8788 npm run preflight:deploy -- http://127.0.0.1:8788
 ```
 
-Exit `0` with 23/23 means the probe itself works — the client and its bundle are served, `/api/health` is ready, an
+Exit `0` with 33/33 means the probe itself works — the client and its bundle are served, `/api/health` is ready, an
 unknown `/api` path is the JSON `404`, and the video-export, footage, transcript, and clip-proposal schema columns plus
 all seven spend/R2/credit views are readable.
-The schema checks fail, and the command exits `1`, until migrations 24, 25, 27, 28, and 31 are applied. The startup line already
+The schema checks pass now that migrations 24–34 are applied to the hosted project. The startup line already
 shows the three caps, so the evidence you will rely on in step 4 has been seen once before it matters. This step cannot speak for the host: `dist/` here is built by the
 command above, and every value it checks comes from this shell or this `.env`. Stop the server (`Ctrl-C`, or kill its
 PID) before moving on.
@@ -475,7 +475,7 @@ that applies the new plan. Add the paid provider keys only once the instance is 
 report `serviceDetails.plan: "starter"`. *Build Pipeline* has its own Starter tier and can read Starter while the
 instance is still `free`. Wait for the deploy the switch triggers to reach `live`; its startup line must show the same
 three caps as `render.yaml` (`video.maxBytes=67108864`, `lipsync.maxInputBytes=16777216`,
-`lipsync.maxOutputBytes=67108864`). Re-run step 4 unchanged: 23/23 `PASS`, exit `0`, then `/api/health` `200` with
+`lipsync.maxOutputBytes=67108864`). Re-run step 4 unchanged: 33/33 `PASS`, exit `0`, then `/api/health` `200` with
 `auth`, `ledger`, and `storage` true. To prove the instance stays awake, note the time of a successful health request,
 leave the service idle for at least 20 minutes, and request `/api/health` again: it should answer without the ~1 minute
 boot, the logs should show no new startup banner, and *Events* should show no spin-down. A pending image or render
@@ -621,32 +621,26 @@ Afterwards, check the running server rather than assuming the schema is ready:
 3. Run `npm run smoke:live` (five billable calls, described under Tests). It creates and deletes
    its own disposable Supabase user; no pre-existing session token is used.
 
-**The migrations through `20261127120000_create_product_ad_concepts.sql` are applied to the configured project
-(`myrohtkfsuppcabedwmn`): the sixth on 2026-11-24, the seventh and eighth (Phase 5) on 2026-11-25, the ninth through
+**All forty-two migrations are applied to the configured project
+(`myrohtkfsuppcabedwmn`):** the sixth on 2026-11-24, the seventh and eighth (Phase 5) on 2026-11-25, the ninth through
 seventeenth (Phases 6–8) on 2026-11-25, and the eighteenth through twenty-first (Phase 9) through the management API,
 the last on 2026-11-26. The twenty-second and twenty-third (Phase 11) followed through the same API on 2026-11-27; a
 direct probe confirmed all three tables, their select-own policies, an anon request refused with `42501`, and a
 service-role read of `product_ad_concepts` returning `200 []`. The twenty-fourth,
-`20261127130000_allow_ad_concept_variants.sql`, is **not applied**: a PostgREST read of
-`render_snapshots.variant_index` returns `400` with code `42703`. Apply it before deploying this code; until then a
-deployment running it answers `503 VIDEO_SCHEMA_OUTDATED` for every new video export, and `npm run preflight:deploy`
-fails its column checks plus its seven spend/R2/credit view checks. The twenty-fifth,
-`20261128090000_create_project_spend_views.sql`, is also **not applied**; until it is,
-`GET /api/projects/:id/spend` answers `503 SPEND_UNAVAILABLE`, while existing paid routes are unaffected. The
-twenty-sixth, `20261128091000_preserve_image_usage_on_project_delete.sql`, is **not applied** either; until it is,
-deleting a project still deletes its image cost rows. The twenty-seventh,
-`20261128100000_add_provider_rate_card_and_spend_provenance.sql`, is **not applied**; until it is, the spend route
-cannot read `project_spend_breakdown` and the preflight breakdown check fails. The twenty-eighth,
-`20261128110000_add_project_r2_accounting.sql`, is also **not applied**; until it is, the spend route cannot read
-`project_r2_storage` or `project_r2_operations`, so R2 accounting fails the request and the two R2 preflight checks
-fail. Media upload and playback keep working because their R2 ledger writes are best-effort. The twenty-ninth,
-`20261128120000_add_footage_sources.sql`, is also **not applied**; until it is, footage ingest answers
-`503 FOOTAGE_STORE_UNAVAILABLE` while the existing media routes are unaffected. The thirtieth,
-`20261128130000_add_footage_transcripts.sql`, is **not applied**; until it is, transcript reads/transcription/corrections
-answer `503 TRANSCRIPT_STORE_UNAVAILABLE`, while 12A footage ingest and playback remain unaffected. The thirty-first,
-`20261128140000_add_footage_clip_proposals.sql`, is also **not applied**; until it is, proposal reads/generation answer
-`503 CLIP_PROPOSAL_STORE_UNAVAILABLE`, while transcript routes remain unaffected. `npm run verify:sql` proves all
-forty-two files locally; the 12B prerequisite checks cover the migration boundary, additive channel column, nullable legacy state, zero/over-limit rejection, immutable revisions, replay/key-reuse behavior, and the pending-attempt guard. The 12C checks cover the revision-pinned row, exact range, warning-array, authenticated-read denial, and append-only grants. The 12D/12E checks cover the new kinds, one-pending-per-proposal rule, 90-second range cap, required manifest, and service-only grants. The Phase 13 checks cover base-version/fingerprint validation, cascade cleanup, browser denial, and the atomic apply function: one revision, applied status at the returned version, stale-project rollback, double-apply refusal, expiry, and missing-plan/browser denials. The credit checks cover the separate customer/promotional/provider-unit totals, reconciliation counts, idempotency, zero rejection, browser denial, and project-delete preservation. The Phase 15 checks cover one subscription per owner, unique provider ids and checkout idempotency keys, unique provider event ids, and browser denial for all three billing tables. The thirty-fifth migration, `20261128180000_create_billing.sql`, and the thirty-sixth through thirty-eighth (`20261128190000_create_studio_records.sql`, `20261128200000_add_long_form_studio_kind.sql`, `20261129210000_add_youtube_oauth_kind.sql`) were applied through the management API on 2026-11-30. A direct probe confirmed the three billing tables and `studio_records`, RLS enabled with no browser policies, anonymous REST reads refused with `42501`, service-role reads returning `200 []`, the expected unique indexes, and the long-form project-delete trigger. The studio checks cover owner/kind/key uniqueness, the kind allowlist (including `long_form`), global API-key and invitation digest uniqueness, and browser denial. Migrations 24–34 remain unapplied, so the spend, footage, edit-plan, credit, and other routes described above still fail until they are applied. The thirty-ninth migration, `20261130120000_create_billing_orphaned_subscriptions.sql`, was applied through the management API on 2026-11-30: a direct probe confirmed the table, its composite primary key and checks, RLS enabled, an anonymous request refused with `42501`, and a service-role read returning `200 []`. It is independent of migrations 24–34, which remain unapplied. The fortieth migration, `20261130130000_add_billing_livemode.sql`, adds mode tags to subscriptions and checkout sessions; it was applied through the management API on 2026-11-30, and a catalog query plus service-role PostgREST reads confirmed both columns. After applying the first two Phase 9 migrations a PostgREST probe returned `200` for
+`20261127130000_allow_ad_concept_variants.sql`, is applied: `render_snapshots.variant_index` and
+`provider_jobs.variant_index` are readable, and `npm run preflight:deploy` passes its column and view checks. The twenty-fifth,
+`20261128090000_create_project_spend_views.sql`, is also applied; `GET /api/projects/:id/spend` can read its views. The
+twenty-sixth, `20261128091000_preserve_image_usage_on_project_delete.sql`, is applied; deleting a project preserves
+its image cost rows with a null project reference. The twenty-seventh,
+`20261128100000_add_provider_rate_card_and_spend_provenance.sql`, is applied; the spend route can read
+`project_spend_breakdown`. The twenty-eighth,
+`20261128110000_add_project_r2_accounting.sql`, is also applied; the spend route can read `project_r2_storage` and
+`project_r2_operations`, so R2 accounting is available. Media upload and playback keep their best-effort R2 ledger writes. The twenty-ninth,
+`20261128120000_add_footage_sources.sql`, is also applied; footage ingest has its hosted source table. The thirtieth,
+`20261128130000_add_footage_transcripts.sql`, is applied; transcript reads, transcription, and corrections have their
+hosted tables. The thirty-first,
+`20261128140000_add_footage_clip_proposals.sql`, is also applied; proposal reads and generation have their hosted table. `npm run verify:sql` proves all
+forty-two files locally; the 12B prerequisite checks cover the migration boundary, additive channel column, nullable legacy state, zero/over-limit rejection, immutable revisions, replay/key-reuse behavior, and the pending-attempt guard. The 12C checks cover the revision-pinned row, exact range, warning-array, authenticated-read denial, and append-only grants. The 12D/12E checks cover the new kinds, one-pending-per-proposal rule, 90-second range cap, required manifest, and service-only grants. The Phase 13 checks cover base-version/fingerprint validation, cascade cleanup, browser denial, and the atomic apply function: one revision, applied status at the returned version, stale-project rollback, double-apply refusal, expiry, and missing-plan/browser denials. The credit checks cover the separate customer/promotional/provider-unit totals, reconciliation counts, idempotency, zero rejection, browser denial, and project-delete preservation. The Phase 15 checks cover one subscription per owner, unique provider ids and checkout idempotency keys, unique provider event ids, and browser denial for all three billing tables. The thirty-fifth migration, `20261128180000_create_billing.sql`, and the thirty-sixth through thirty-eighth (`20261128190000_create_studio_records.sql`, `20261128200000_add_long_form_studio_kind.sql`, `20261129210000_add_youtube_oauth_kind.sql`) were applied through the management API on 2026-11-30. A direct probe confirmed the three billing tables and `studio_records`, RLS enabled with no browser policies, anonymous REST reads refused with `42501`, service-role reads returning `200 []`, the expected unique indexes, and the long-form project-delete trigger. The studio checks cover owner/kind/key uniqueness, the kind allowlist (including `long_form`), global API-key and invitation digest uniqueness, and browser denial. Migrations 24–34 were applied through the management API on 2026-12-02, so the spend, footage, edit-plan, credit, and other routes described above have their hosted schema. The thirty-ninth migration, `20261130120000_create_billing_orphaned_subscriptions.sql`, was applied through the management API on 2026-11-30: a direct probe confirmed the table, its composite primary key and checks, RLS enabled, an anonymous request refused with `42501`, and a service-role read returning `200 []`. It is independent of migrations 24–34, which are applied. The fortieth migration, `20261130130000_add_billing_livemode.sql`, adds mode tags to subscriptions and checkout sessions; it was applied through the management API on 2026-11-30, and a catalog query plus service-role PostgREST reads confirmed both columns. After applying the first two Phase 9 migrations a PostgREST probe returned `200` for
 `render_snapshots.kind`, `render_snapshots.media_id`, and `video_usage`.** The Phase 6 catalog was
 checked directly after applying it: `media_metadata.provenance` and its object constraint exist,
 `media_metadata_ready_stock_import_key` is a partial unique index on the owner, project, provider, asset id, and
@@ -1148,7 +1142,7 @@ cue `1.250`; **Mark in** `1.250`; **Jump to time** `1.800`; **Mark out** `1.800`
 project and account were deleted, and the project/media row counts were zero afterward. The object cleanup went through
 the project-delete path; the bucket was not listed independently for this run.
 
-**Scope of this check.** The hosted database does not have `public.footage_sources` (migration 29 is not applied), so
+**Scope of this check.** The hosted database now has `public.footage_sources` (migration 29 is applied), but
 the real Footage tab/API was not exercised; the harness mounted the actual player component. The harness origin is not
 listed in `cors.json`, and the `<video>` element loaded the URL as a no-CORS media request. This proves live R2
 playback and seeking, not a CORS-gated `fetch` or browser upload. The jsdom test above still covers the signed-route
@@ -1218,7 +1212,7 @@ alignment removed, replays the same correction key after the head advanced witho
 reused key with a different body, and refuses a stale base revision. It also refuses a second key while the source
 is pending and records no provider call. `tests/footage-panel.test.tsx` covers the review controls. This is
 offline evidence only: no Deepgram STT call or hosted transcript row has been made here, and the live R2-presign browser
-path remains **UNVERIFIED**. Migration 30 is local/unapplied, so the route is unavailable on the current hosted schema.
+path remains **UNVERIFIED**. Migration 30 is applied; the hosted transcript route still needs a live acceptance run.
 
 **Live acceptance harness (prepared, not run).** The opt-in command is
 `npm run verify:transcription-live -- --source /absolute/path/to/real.mp4` (or `.mov`). The default is a read-only
@@ -1280,7 +1274,7 @@ range still belong to the revision it cites. The **Footage** tab renders the exa
 warning list with an explicit “review suggestions, not edits” note.
 
 `footage_clip_proposals` is append-only from the service role, has no browser grants, and is pinned by a composite
-foreign key to `footage_transcript_revisions (transcript_id, revision)`. Migration 31 is **local/unapplied**. This is
+foreign key to `footage_transcript_revisions (transcript_id, revision)`. Migration 31 is applied. This is
 offline evidence only: no live Ollama call, hosted clip-proposal row, or hosted Footage-tab generation was exercised.
 
 ### Clip export and batch (Phase 12D–12E)
@@ -1301,8 +1295,8 @@ Exports reuse `render_snapshots`/`provider_jobs`/`video_usage` with kind `footag
 window and the durable sweep. One pending export per proposal is allowed; a failed row may be retried with a new
 idempotency key. A batch is capped at three proposals and submits sequentially, so one failure does not hide the
 successful clips. Framing maps to provider presets (`vertical` → story, `square` → squared, `horizontal`/`source` →
-horizontal full-HD) without stretching. Migration 32 is **local/unapplied**; a real render and caption check remain
-blocked on applying migrations 29–32 and approving a live source.
+horizontal full-HD) without stretching. Migration 32 is applied; a real render and caption check remain
+blocked on approving a live source.
 
 ### Scoped edit plans (Phase 13)
 
@@ -1318,7 +1312,7 @@ locks the plan, rechecks its base version/fingerprint and expiry, updates the pr
 applied in one transaction. It appends exactly one normal project revision, so the prior revision is the bounded undo
 point (the Settings tab's existing restore path); a failure cannot leave the project saved while the plan still looks
 proposed. Plans are stored in `edit_plans`; the browser has no table or function access, and a model may only propose the
-same allowlisted command list—never a SQL or arbitrary document write. Migration 33 is **local/unapplied**. No natural-language edit model was connected in
+same allowlisted command list—never a SQL or arbitrary document write. Migration 33 is applied. No natural-language edit model was connected in
 this pass; the API and UI accept validated structured commands.
 
 ### Credit accounting (Phase 14 remainder)
@@ -1331,7 +1325,7 @@ USD, unconverted provider-credit units, adjustments, and unreconciled/reconciled
 event counts. A project delete clears the ledger's project link but preserves the
 credit history; a user delete removes it. Provider units are never converted to
 dollars without a verified rate. Payment-provider grants and spend-against-credit
-remain Phase 15 work and are not faked here. Migration 34 is **local/unapplied**.
+remain Phase 15 work and are not faked here. Migration 34 is applied.
 
 ### Subscriptions and billing (Phase 15)
 
@@ -1580,7 +1574,7 @@ for comments and exact-fingerprint approval.
   migration 41–42 readability, and release RPCs before live is enabled.
   No `AIza` key exists, so every card stays demo-labeled.
 
-Migrations 24–34 remain **local/unapplied**; migrations 35–42 are applied. The YouTube
+Migrations 24–42 are applied. Migrations 24–34 were applied through the management API on 2026-12-02; migrations 35–40 were applied on 2026-11-30. The YouTube
 quota and account ledgers (41–42) were applied through the management API on 2026-12-02. Phase 17
 (launch audit), Phase 22 (measured load/disaster recovery), and D6 (production
 discovery audit) remain real gates: they need hosted journeys, real providers,

@@ -40,22 +40,14 @@ are not mistaken for completed work.
 
 ## Merge and deployment gates
 
-These are ordered; the branch can merge as code before every hosted check, but
-it is not safely deployable until the migration gate passes.
+These are ordered; the branch can merge as code before every hosted check. The
+migration gate has passed; the remaining checks still gate release.
 
-1. **Apply hosted migrations 24–37 in filename order.** They are currently
-   documented as unapplied. Migration 26 changes project deletion from
-   cascade-delete to `on delete set null`; until it runs, hosted project
-   deletion still erases image cost rows. Migration 27 creates the rate card and
-   the breakdown view the spend route reads; migration 28 adds the R2 ledger and
-   the storage/operation views; migration 29 adds immutable footage sources and
-   their update-refusing trigger; migration 30 adds measured audio channels,
-   transcript revisions, and the transcription ledger; migration 31 adds the
-   revision-pinned clip-proposal table; migration 32 adds clip-export render/job
-   kinds and source-range/caption/manifest columns; migration 33 adds durable
-   validated edit plans with no browser grants; migration 34 adds the separate
-   credit ledger and its read-only summary view; migration 35 adds billing tables,
-   36 adds Studio records, and 37 adds the `long_form` kind.
+1. **Hosted migrations 24–42 are applied.** Migrations 24–34 and 41–42 were
+   applied through the management API on 2026-12-02; 35–40 were applied on
+   2026-11-30. The spend/R2 views, footage/transcript/proposal/export schema,
+   edit plans, credit ledger, and YouTube quota/account ledgers now exist. The
+   deploy preflight against the Render origin passes 33/33 checks.
 2. **Run the deploy preflight and live routes.** At minimum:
    `npm run verify:sql` locally, `npm run preflight:deploy -- <origin>`, and the
    relevant live route checks. The preflight checks the Phase 11 variant columns,
@@ -76,8 +68,8 @@ it is not safely deployable until the migration gate passes.
 | Phase | Status | Next dependency |
 | --- | --- | --- |
 | 0–11 | Implemented | Keep the live acceptance checks green |
-| 12 — footage repurposing | 12A ingest + review player landed; player seek PASS against a live R2 presign (actual Footage tab blocked by unapplied migration 29); 12B transcription/corrections landed locally (offline route tests PASS; live Deepgram/R2 transcription harness prepared but not run because migration 30 is unapplied); 12C clip proposals landed locally (exact cue ranges/quotes and context warnings; live Ollama path UNVERIFIED; migration 31 unapplied); 12D–12E clip export/batch landed locally (migration 32 unapplied; no live JSON2Video render) | Apply migrations 29–32 and approve one real source run |
-| 13 — scoped AI editing | Landed locally | Structured allowlisted commands, persisted plans, lock/timing/provider/cost preview, fingerprint recheck, apply, one-revision undo; migration 33 unapplied |
+| 12 — footage repurposing | 12A ingest + review player landed; player seek PASS against a live R2 presign; 12B transcription/corrections landed locally (offline route tests PASS; live Deepgram/R2 transcription harness prepared but not run); 12C clip proposals landed locally (exact cue ranges/quotes and context warnings; live Ollama path UNVERIFIED); 12D–12E clip export/batch landed locally (no live JSON2Video render); migrations 29–32 are applied | Approve one real source run |
+| 13 — scoped AI editing | Landed locally | Structured allowlisted commands, persisted plans, lock/timing/provider/cost preview, fingerprint recheck, apply, one-revision undo; migration 33 applied |
 | 14 — actual cost ledger | Slices 1–4 landed | Rate card, provider/R2 spend, and separate customer/promotional credit states landed locally; payment-credit writes remain Phase 15 |
 | 15 — subscriptions and payments | Fake local slice | Fake provider purchase, entitlements, webhooks, cancellation, and render guards; real provider/prices pending |
 | 16 — backups, teams, brands, formats | Fake local slice | Versioned media backup/restore, verified-email invitations, roles, comments, approvals, brands, formats; real-export checks pending |
@@ -99,15 +91,16 @@ approved.
 
 Ranked by value per unit of risk, not by phase number.
 
-1. **Close the migration/deploy gate.** Small, critical, and the only item that
-   prevents a silent image-cost loss on the current hosted deployment.
+1. **Run the hosted live-route checks.** The migration gate and deploy preflight
+   are green; exercise the real project, footage, edit-plan, and spend routes
+   against the Render deployment.
 2. **Push and verify CI on the branch.** Small, critical for an evidence-backed
    merge; the workflow already exists.
 3. **Hosted image-history verification.** Medium; proves the migration and
    owner-settled orphan path outside the fake store.
-4. **Apply migrations 29–34 and run the live 12D/13/14 acceptance.** 12D–12E and
-   13 are landed locally, but no real source has been transcribed, clipped, or
-   exported and no hosted edit-plan row exists.
+4. **Run the live 12D/13/14 acceptance.** Migrations 29–34 are applied, but no
+   real source has been transcribed, clipped, or exported and no hosted edit-plan
+   row exists.
 5. **Phase 16A: versioned backup and restore.** High risk reduction; include
    referenced media, not metadata JSON alone.
 6. **Phase 17: launch audit.** Mandatory before any release decision; it is a
@@ -133,8 +126,8 @@ Ranked by value per unit of risk, not by phase number.
   has no impact on listed pricing. The project list returns
   **`mip_opt_out: false`**, so the account remains MIP opt-in; every STT request
   now sends `mip_opt_out=true`, giving request-level opt-out without changing
-  the project setting or price. The live gate is now applying migrations 29–30
-  and approving one real source through the guarded harness.
+  the project setting or price. Migrations 29–30 are applied, so the live gate
+  is now approving one real source through the guarded harness.
 - The 12B audio-channel prerequisite is settled as an **additive migration 30**
   field, not an edit to migration 29. New sources must have a measured 1–32
   count; a legacy null row is accepted for display but refused for transcription
@@ -161,7 +154,7 @@ Ranked by value per unit of risk, not by phase number.
 - The repo README now points at the application README and this roadmap.
 
 Remaining known defects are operational rather than untested local code paths:
-the hosted migrations through 34, the missing remote PR/check run, the lack of a
-post-migration live image-history check, and the unverified live Deepgram STT /
-R2-presign browser path, JSON2Video clip render/caption behavior, and hosted
-edit-plan apply. No local test failure is being hidden.
+the missing remote PR/check run, the lack of a post-migration live image-history
+check, and the unverified live Deepgram STT / R2-presign browser path, JSON2Video
+clip render/caption behavior, and hosted edit-plan apply. No local test failure
+is being hidden.

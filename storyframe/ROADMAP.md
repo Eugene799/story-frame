@@ -29,7 +29,7 @@ evidence of a live provider, hosted migration, or production capacity check.
 | 12A–12E | Implemented | Footage ingest, transcripts/corrections, clip proposals, private clip exports and batches. | Real provider quota/terms review remains part of Phase 17. |
 | 13 | Implemented | Allowlisted scoped edit plans, conflicts, previews, fingerprint recheck, one-revision undo. | — |
 | 14 | Implemented | Provider spend, storage/operation accounting, customer credits, project spend views. | Hosted rate-card review remains part of Phase 17. |
-| 15 | Fake-backed | Fake checkout, subscriptions, cancellation, payload redaction, webhook verification. Stripe adapter exists and passed local test-mode acceptance on 2026-11-30. | Hosted test-mode endpoint and keys, then live keys/webhook; live renewal and allowances. No Stripe Price IDs are needed. Migrations 35–40 are applied; 24–34 remain local/unapplied. |
+| 15 | Fake-backed | Fake checkout, subscriptions, cancellation, payload redaction, webhook verification. Stripe adapter exists and passed local test-mode acceptance on 2026-11-30. | Hosted test-mode endpoint and keys, then live keys/webhook; live renewal and allowances. No Stripe Price IDs are needed. Migrations 24–42 are applied. |
 | 16A | Implemented | Versioned project backup/import with media bytes, checksums, restore remapping. | Large hosted-bundle drill remains part of Phase 22. |
 | 16B | Fake-backed | Invitations, verified-email acceptance, roles, revocation fencing, comments, exact-fingerprint approvals. **Team & review** Studio tab and project **Review** tab added. Resend adapter sends an invitation link and is tested against a local double. | Set `RESEND_FROM_EMAIL` on a verified sending domain, then verify a real invitation. Enterprise SSO is deferred unless launch scope requires it. |
 | 16C | Fake-backed | Reusable brand recipes without private media. | — |
@@ -40,7 +40,7 @@ evidence of a live provider, hosted migration, or production capacity check.
 | 20 | Fake-backed | Account connection, exact draft preview, confirmation, stale refusal, demo analytics with definitions/windows. **Publishing** tab lists drafts, loads demo analytics, and has real YouTube connect/status/disconnect controls. OAuth callback, signed state, PKCE, encrypted token storage, refresh, and revoke are implemented and tested against local doubles; `npm run verify:youtube-gate` checks the gate. | Live OAuth client/channel verification, real publishing/analytics adapters, and the Cloud quota/audit gate. Manual/export is the default unless every gate input is green and Data Access is approved. |
 | 21 | Fake-backed | Hashed API keys, scoped public project/job routes, quotas, sanitized templates, and durable signed webhook delivery with HTTPS/SSRF destination checks pinned to the validated address, idempotency, exponential retries, keyset-paginated lease-backed sweeps, and persisted failure records. **Developer** Studio tab added. | Live endpoint acceptance, key rotation policy, and external-client acceptance tests. The public job result itself remains explicitly fake. |
 | 22 | **Open gate** | Local concurrent-read smoke, backup restore into a fresh fake instance, and a read-only `npm run verify:load` harness with p50/p95/p99, status counts, and thresholds. | Measured hosted load, multi-instance behavior, isolated disaster-recovery restore, and documented RPO/RTO. |
-| D1–D5 | Fake-backed | Preferences, demo evidence cards, save/dismiss/replace/feedback, refresh, conversion with provenance. A read-only YouTube adapter with an injected Data API client and a Pacific-Time quota ledger is implemented and fake-backed tested, with a disabled-by-default `selectStudioProviders` seam; every card stays demo-labeled. | Set `YOUTUBE_DISCOVERY_MODE=live` with a real `AIza` Data API key and apply migrations 41–42; then verify real evidence, metrics, and the D1–D5 quota budget. SerpApi Google Trends is deferred unless search-interest is in launch scope. Production discovery policy remains. |
+| D1–D5 | Fake-backed | Preferences, demo evidence cards, save/dismiss/replace/feedback, refresh, conversion with provenance. A read-only YouTube adapter with an injected Data API client and a Pacific-Time quota ledger is implemented and fake-backed tested, with a disabled-by-default `selectStudioProviders` seam; every card stays demo-labeled. | Set `YOUTUBE_DISCOVERY_MODE=live` with a real `AIza` Data API key; migrations 41–42 are applied. Then verify real evidence, metrics, and the D1–D5 quota budget. SerpApi Google Trends is deferred unless search-interest is in launch scope. Production discovery policy remains. |
 | D6 | **Open gate** | Local discovery audit checks every idea/evidence item is demo-labeled and conversion provenance is retained. | Production provider audit, metric definitions, source licensing, and claim review. |
 
 ## Minimum-launch scope and checklist
@@ -72,10 +72,9 @@ read them yet.
 
 ### Required order
 
-- [ ] **0. Hosted foundation** — apply migrations 24–34, 41, and 42 in filename order; they remain
-  local/unapplied, and the spend, footage, edit-plan, credit, discovery-quota, and related
-  routes fail until they exist. Migrations 35–40 (billing, studio records, YouTube OAuth kind,
-  orphan tombstones, and billing livemode) are applied. Required existing values:
+- [ ] **0. Hosted foundation** — migrations 24–42 are applied and verified: 24–34 and 41–42
+  through the management API on 2026-12-02, and 35–40 on 2026-11-30. Migrations 35–40 cover
+  billing, studio records, the YouTube OAuth kind, orphan tombstones, and billing livemode. Required existing values:
   `APP_ORIGIN` (exact deployed HTTPS origin, no path or trailing slash), `SUPABASE_URL`,
   `SUPABASE_PUBLISHABLE_KEY` (or `SUPABASE_ANON_KEY`), `SUPABASE_SERVICE_ROLE_KEY`,
   `R2_ENDPOINT`, `R2_BUCKET_NAME`, `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY`, and the
@@ -493,15 +492,15 @@ binds `0.0.0.0:3000`) and the API at `http://127.0.0.1:8787`. `APP_ORIGIN` must 
 browser origin exactly, with no path or trailing slash; `localhost` and `127.0.0.1` are
 different origins. These are the defaults from `vite.config.ts` and `server/index.ts`.
 
-### 1. Schema gate — migrations 35–40 applied; 24–34, 41, and 42 pending
+### 1. Schema gate — migrations 24–42 applied
 
-Migrations 35–40, the Phase 15/launch additions below, were applied through the Supabase
-management API on 2026-11-30 and verified. Migration 40 was applied after 35–39, and a catalog
-probe confirmed `livemode boolean not null default false` on both billing tables; migrations
-24–34 and the new 41 remain pending and must be applied in filename order before the spend,
-footage, edit-plan, credit, discovery-quota, and other routes work. Migration 41 adds the
-service-only `youtube_quota_ledger` and its atomic Pacific-Time reservation function; it is
-newer than the hosted schema and has not been applied there. The additions are:
+Migrations 24–42 are applied and verified. Migrations 24–34 were applied through the Supabase
+management API on 2026-12-02, and the deploy preflight passes every schema check for the
+variant, footage/transcript, clip-proposal/export, edit-plan, credit, and spend/R2 views.
+Migrations 35–40, the Phase 15/launch additions below, were applied on 2026-11-30. Migration 40
+was applied after 35–39, and a catalog probe confirmed `livemode boolean not null default false`
+on both billing tables. Migrations 41–42 add the service-only YouTube quota and account ledgers
+and their reservation/release functions; both were applied on 2026-12-02. The additions are:
 
 1. `20261128180000_create_billing.sql` — creates `billing_subscriptions`,
    `billing_checkout_sessions`, and `billing_events`, with RLS and service-role grants.
@@ -518,15 +517,14 @@ newer than the hosted schema and has not been applied there. The additions are:
    subscriptions and checkout sessions. Applied through the management API on 2026-11-30;
    both columns were verified after application.
 
-Apply any remaining migration in filename order, then verify the schema locally without a
-hosted connection:
+Verify the schema locally without a hosted connection:
 
 ```bash
 cd storyframe
 npx vitest run tests/migrations.test.ts
 ```
 
-The test applies migrations through 35, seeds billing rows, then applies 36 through 40 in order.
+The test applies migrations through 35, seeds billing rows, then applies 36 through 42 in order.
 Verify the hosted schema:
 
 ```sql
