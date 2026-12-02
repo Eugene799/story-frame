@@ -107,10 +107,11 @@ Other commands:
 
 ```bash
 npm run check             # TypeScript type-check (app, server, scripts, tests)
-npm test                  # Vitest (102 files / 962 tests; mocked providers + fake Supabase)
+npm test                  # Vitest (103 files / 971 tests; mocked providers + fake Supabase)
 npm run verify:local-gates # local fake-backed checks for Phase 17/22/D6 gates
 npm run verify:load -- --help # Phase 22 read-only load harness; --approve sends requests
 npm run verify:youtube-gate # YouTube OAuth preflight; --technical stays local, --discovery checks live migrations 41–42 and ledger reads
+npm run monitor:discovery-quota # read-only discovery ledger usage; 70/90% alerts by default (--json, --warning, --critical)
 npm run build             # type-check + production frontend build
 npm run smoke:live        # opt-in: five real requests + ledger check (see Tests)
 npm run verify:live-routes # provider-free two-user live route + ledger checks

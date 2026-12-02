@@ -71,6 +71,13 @@ evidence ids resolve, limitations are present, and converting an idea retains
 the project provenance. That is a local fake-backed check, not production
 provider evidence.
 
+Between audits, run `npm run monitor:discovery-quota` to read both ledgers for
+the current Pacific day without writing anything. It warns at 70% and turns
+critical at 90% of each user cap, reports any reserve or account-cap breach, and
+shows the day's batches, refreshes, and in-flight searches. Exit codes are
+0 clear, 1 warning, 2 critical, 3 unavailable/configuration, and 4 invalid
+usage.
+
 ## 2. What must exist before the audit
 
 - [ ] A server-side YouTube Data API adapter reads `YOUTUBE_DATA_API_KEY` with a

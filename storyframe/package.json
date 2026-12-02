@@ -36,6 +36,7 @@
     "e2e:account": "node scripts/e2e-account.mjs",
     "verify:sql": "tsx scripts/verify-sql.ts",
     "verify:youtube-gate": "tsx scripts/verify-youtube-gate.ts",
+    "monitor:discovery-quota": "tsx scripts/monitor-discovery-quota.ts",
     "verify:local-gates": "vitest run tests/local-gates.test.ts",
     "verify:load": "tsx scripts/verify-load.ts",
     "audit:media": "tsx scripts/audit-media.ts",
