@@ -7,9 +7,13 @@ are not mistaken for completed work.
 ## Current state
 
 - Branch: `phase-11-fixes`
-- Last commit: `e89581e` — project-attributable R2 storage and operation accounting.
-- Branch position: 9 commits ahead of `phase-10-11`, 0 behind; no open PR or issue
+- Last commit: `b7c27f4` — records hosted migrations 24–42 as applied in the docs;
+  the last code change is `ea2f079` (paginated read-only discovery quota monitoring).
+- Branch position: 81 commits ahead of `phase-10-11`, 0 behind, and 80 commits
+  ahead of the deployed `961f26c` (`Merge pull request #4`); no open PR or issue
   is visible on the connected repository.
+- Deployment: Render `storyframe` still runs `961f26c` (2026-11-27) on the free
+  plan with one instance; the candidate branch is not deployed.
 - CI: [`.github/workflows/ci.yml`](.github/workflows/ci.yml) runs the offline
   checks (`check`, `test`, `build`, `verify:sql`) from `storyframe/`.
 - Implemented: Phases 1–11, Phase 12A (immutable footage ingest with measured
@@ -47,14 +51,16 @@ migration gate has passed; the remaining checks still gate release.
    applied through the management API on 2026-12-02; 35–40 were applied on
    2026-11-30. The spend/R2 views, footage/transcript/proposal/export schema,
    edit plans, credit ledger, and YouTube quota/account ledgers now exist. The
-   deploy preflight against the Render origin passes 33/33 checks.
+   last deploy preflight against the Render origin passed 33/33 checks, but that
+   service still runs `961f26c`; re-run it after deploying the candidate.
 2. **Run the deploy preflight and live routes.** At minimum:
    `npm run verify:sql` locally, `npm run preflight:deploy -- <origin>`, and the
    relevant live route checks. The preflight checks the Phase 11 variant columns,
    the 12B footage/transcript columns, and all six Phase 14 spend/R2 views.
 3. **Push the branch and open the PR.** No PR exists yet, so GitHub CI has not
    run against these commits. The local checks are green, but that is not the
-   same as a green remote check run.
+   same as a green remote check run. Render auto-deploys `story-frame` after
+   checks pass, so merge and deploy deliberately.
 4. **Exercise the image-history path against the migrated hosted schema.** The
    local `verify:sql` check proves the FK and view behavior; one live project
    deletion should confirm an image row survives with a null project and remains
@@ -91,9 +97,10 @@ approved.
 
 Ranked by value per unit of risk, not by phase number.
 
-1. **Run the hosted live-route checks.** The migration gate and deploy preflight
-   are green; exercise the real project, footage, edit-plan, and spend routes
-   against the Render deployment.
+1. **Deploy the candidate and run the hosted live-route checks.** The migration
+   gate and deploy preflight are green, but Render still runs `961f26c`; deploy
+   the current branch, then exercise the real project, footage, edit-plan, and
+   spend routes against it.
 2. **Push and verify CI on the branch.** Small, critical for an evidence-backed
    merge; the workflow already exists.
 3. **Hosted image-history verification.** Medium; proves the migration and
