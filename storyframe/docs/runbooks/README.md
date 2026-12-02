@@ -13,6 +13,15 @@ result, and a checked box here is not evidence that a hosted step ran.
 | Phase 22 | [Load and disaster recovery](phase-22-load-and-dr.md) | Measured staged load, a restore into an isolated target, and documented RPO/RTO. |
 | D6 | [Discovery audit](d6-discovery-audit.md) | Real provider evidence, metric/source review, and demo labels removed only where the data is live. |
 
+## Release
+
+[Release runbook](release.md) is the routine promotion path: push to
+`story-frame`, wait for the CI check `Typecheck, unit tests, build, SQL`, verify
+the Render deploy and `/api/version`, then roll back if needed. A green CI run
+also triggers `.github/workflows/deploy-preflight.yml`, which waits for the
+public origin to report the pushed commit and probes the live app. It is not a
+launch gate and does not close Phase 17, 22, or D6.
+
 ## Rules
 
 - Use a staging origin and disposable accounts. Do not point a load run or a

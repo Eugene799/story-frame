@@ -21,12 +21,27 @@ jobs:
         working-directory: storyframe
     steps:
       - uses: actions/checkout@v4
+        with:
+          # The migration guard diffs the pushed commit against its base, so the
+          # job needs the commit history rather than the default single commit.
+          fetch-depth: 0
       - uses: actions/setup-node@v4
         with:
           node-version: 26
           cache: npm
           cache-dependency-path: storyframe/package-lock.json
       - run: npm ci --no-audit --no-fund
+      # Migrations already present on the base commit are applied and
+      # forward-only. New files pass; edits, deletions, and renames fail.
+      - name: Migration immutability (forward-only)
+        env:
+          MIGRATION_BASE_REF: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          if [ -z "$MIGRATION_BASE_REF" ] || [ "$MIGRATION_BASE_REF" = "0000000000000000000000000000000000000000" ]; then
+            echo "No base commit for this event (new branch); skipping the forward-only diff."
+            exit 0
+          fi
+          npm run check:migrations -- --base "$MIGRATION_BASE_REF"
       - run: npm run check
       - run: npm test
       - run: npm run build

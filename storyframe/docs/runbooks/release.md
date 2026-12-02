@@ -1,0 +1,273 @@
+# Release runbook — promoting a commit to Render
+
+**Scope.** This is the routine promotion path for the hosted service: commit on
+`story-frame` → GitHub Actions → Render → verification → rollback. It does not
+cover credential activation (see [Phase 17](phase-17-launch-audit.md)), schema
+changes beyond the forward-only rule, or DNS cutover.
+
+**Do not use this runbook to make a change the owner has not authorized.** Every
+command below that writes (push, revert, rollback) is a release action.
+
+## Hosted settings a push cannot change
+
+These are dashboard or Blueprint settings, not repository content. Verify them
+before a release; a push does not update them, and a `render.yaml` change only
+applies on a Blueprint sync.
+
+| Setting | Value verified read-only on 2026-12-02 |
+| --- | --- |
+| Service | `srv-dc3vnonf3r2c739s443g`, `https://storyframe-nse9.onrender.com` |
+| Repository | `https://github.com/Eugene799/story-frame`, linked through GitHub |
+| Branch | `story-frame` |
+| Root directory | `storyframe` |
+| Auto-deploy | on, trigger **After CI Checks Pass** (`checksPass`) |
+| Runtime plan | `free` |
+| Build plan | `starter` |
+| Deployed commit | `961f26c08e52190881602a17588c492a7ecb21ce` |
+| Last deploy | `dep-dc4ton8ae00c73e6uqrg`, created `2026-11-27T19:39:09Z`, live `19:40:10Z` |
+
+Read the live values without changing anything (the key needs service read
+access; never print it):
+
+```bash
+curl -fsS -H "Authorization: Bearer $RENDER_API_KEY" \
+  https://api.render.com/v1/services/srv-dc3vnonf3r2c739s443g \
+  | jq '{branch, autoDeploy, autoDeployTrigger, repo,
+         plan: .serviceDetails.plan, buildPlan: .serviceDetails.buildPlan,
+         suspended}'
+```
+
+Required answers: `branch: "story-frame"`, `autoDeployTrigger: "checksPass"`,
+`repo` naming the repository, `suspended: false`. If the trigger is anything
+else, change it in *Settings → Build & Deploy → Auto-Deploy → After CI Checks
+Pass* before releasing — the API's deprecated `autoDeploy` field cannot express
+`checksPass`.
+
+`render.yaml` declares `plan: starter`, but the running service is on `free`.
+That mismatch is known and is not corrected by a push; a Blueprint sync would
+try to apply `starter`.
+
+## How the gate behaves
+
+- A normal push to `story-frame` creates a GitHub Actions run, and Render starts
+  a deploy only after **all** detected checks for that commit pass.
+- The workflow is `.github/workflows/ci.yml` at the repository root (name `CI`).
+  Its one job is named **`Typecheck, unit tests, build, SQL`**. That job name is
+  the check name to look for in GitHub and in branch-protection rules.
+- Zero checks means no deploy, not an immediate deploy. A commit message with
+  `[skip ci]`, Actions disabled, or a broken workflow file all produce zero
+  checks and leave the old version live.
+- Any failing check means no deploy.
+- A push to any branch other than `story-frame` runs CI but does not deploy.
+- The CI job runs in `storyframe/` on Node 26: `npm ci --no-audit --no-fund`,
+  `npm run check:migrations`, `npm run check`, `npm test`, `npm run build`,
+  `npm run verify:sql`.
+- `story-frame` is currently unprotected with no required checks, so GitHub
+  itself will not block a bad merge; Render's `checksPass` is the gate.
+
+## 1. Cut and check the candidate locally
+
+```bash
+cd storyframe
+git fetch origin
+git switch story-frame      # or: git switch -c story-frame --track origin/story-frame
+git pull --ff-only origin story-frame
+git status --short          # must print nothing
+git rev-parse HEAD          # record this as CANDIDATE
+```
+
+If the work is on another branch, fast-forward `story-frame` to it; do not
+force-push and do not merge a commit that has not passed CI:
+
+```bash
+git merge --ff-only <candidate-branch>
+```
+
+Run exactly what CI runs:
+
+```bash
+npm ci --no-audit --no-fund
+npm run check
+npm test
+npm run build
+npm run verify:sql
+```
+
+`npm run build` also runs `postbuild`, which writes `dist/version.json` with the
+current commit. If the shell exports `NODE_ENV=production`, use
+`npm ci --include=dev` or the type packages will be skipped.
+
+Probe the currently deployed origin from a shell that holds the deploy values
+(provider `WARN` lines are expected while optional keys are unset):
+
+```bash
+npm run preflight:deploy -- https://storyframe-nse9.onrender.com
+```
+
+Stop before pushing if any local check fails, `git status` is dirty, or the
+preflight reports a `FAIL`. A preflight run against the old deploy proves the
+old deploy is healthy; it is a baseline, not evidence for the new commit. On
+the current `961f26c` baseline, the `/api/version` check fails because that
+endpoint is not live yet; that single expected failure disappears after the
+first release that includes it.
+
+## 2. Push and watch CI
+
+```bash
+git push origin HEAD:story-frame
+```
+
+Resolve any non-fast-forward by fetching and merging normally. Never
+`git push --force` a shared branch.
+
+Find the run for the pushed commit and wait for it:
+
+```bash
+gh run list --workflow CI --branch story-frame --limit 3
+gh run watch <run-id> --exit-status
+```
+
+Confirm the check by name on the exact commit:
+
+```bash
+gh api "repos/Eugene799/story-frame/commits/$(git rev-parse HEAD)/check-runs" \
+  --jq '.check_runs[] | {name, status, conclusion}'
+```
+
+Expected: exactly one check named `Typecheck, unit tests, build, SQL`, with
+`status: "completed"` and `conclusion: "success"`. The audited run #100 on
+`961f26c` took 37 seconds from creation to success, so a normal run is short; a
+queued or cancelled run is not a pass. A newer push
+cancels the older run because of the workflow's `concurrency` group, so watch
+the run for the current HEAD.
+
+## 3. Confirm Render started after CI
+
+```bash
+curl -fsS -H "Authorization: Bearer $RENDER_API_KEY" \
+  "https://api.render.com/v1/services/srv-dc3vnonf3r2c739s443g/deploys?limit=5" \
+  | jq '.[] | {id: .deploy.id, status: .deploy.status,
+                commit: .deploy.commit.id,
+                createdAt: .deploy.createdAt,
+                finishedAt: .deploy.finishedAt}'
+```
+
+Expected: a deploy whose `commit` equals `$(git rev-parse HEAD)`, whose
+`createdAt` is after the CI success time, ending `status: "live"`. A deploy that
+appears before CI finishes, or for a different commit, means the trigger or
+branch is wrong — stop and inspect, do not trigger a manual deploy.
+
+If no deploy appears within a few minutes of a green run, check the trigger,
+the branch, and that the workflow actually ran on that commit. A manual deploy
+bypasses `checksPass`, so use one only after recording why the gate did not
+fire.
+
+## 4. Verify what is live
+
+`.github/workflows/deploy-preflight.yml` runs automatically after the `CI`
+workflow succeeds on a push to `story-frame`. It waits up to 15 minutes for
+`/api/version` on the public origin to report the pushed commit, then runs the
+deploy preflight with `EXPECTED_COMMIT` set, so a stale or mismatched deploy
+fails the job and the log is uploaded as an artifact. It probes the public
+origin only; the env and schema portions of the preflight need deploy values
+and stay manual. `workflow_run` fires only when the workflow file exists on the
+repository's default branch; until then, dispatch it by hand:
+
+```bash
+gh workflow run "Deploy preflight" -f commit="$(git rev-parse HEAD)"
+```
+
+The same checks run manually:
+
+```bash
+curl -fsS https://storyframe-nse9.onrender.com/api/version | jq .
+curl -fsS https://storyframe-nse9.onrender.com/api/health | jq .
+EXPECTED_COMMIT=$(git rev-parse HEAD) npm run preflight:deploy -- https://storyframe-nse9.onrender.com
+```
+
+Accept the release only when all of these hold:
+
+- `/api/version` returns `{"commit": "<HEAD>", "builtAt": "<ISO time>"}` with the
+  full commit id equal to `git rev-parse HEAD`. The endpoint is `no-store`, so a
+  CDN or proxy cannot hide an old build.
+- `/api/health` returns `200` with
+  `{"ok": true, "ready": {"auth": true, "ledger": true, "storage": true}}`.
+  `503` means a required deploy value is missing or the process did not start.
+- `preflight:deploy` exits `0`. Without deploy values the public-origin part is
+  7/7: the built client, its referenced asset, `/privacy`, `/terms`,
+  `/api/health`, `/api/version` (commit match), and the unknown-`/api` JSON 404.
+  With the deploy env loaded the whole run is 34/34, and optional-provider
+  `WARN` lines are not failures.
+- The Render deploy record for that commit is `live`.
+
+`/api/version` ships with this candidate and is absent from the currently
+deployed `961f26c`. Until a build that includes `server/version.ts` is live, the
+route returns the JSON `404`; then verify identity from the Render deploy
+record's commit id and use `/api/health` plus preflight for readiness.
+
+## 5. Roll back
+
+Roll back on any of: `/api/health` non-200 or `ok: false`, `/api/version`
+commit mismatch, sustained 5xx, or a broken sign-in/upload path. Choose the path
+by urgency.
+
+**Immediate — redeploy the last known-good deploy (no CI wait):**
+
+1. Render dashboard → the service → **Deploys**.
+2. Find the last deploy that was `live` before this release.
+3. **Rollback** to that deploy and confirm.
+
+Render rebuilds and serves that commit immediately; `checksPass` applies to new
+commits, not to an explicit rollback. Verify with `/api/version` (it must name
+the older commit) and `/api/health`; `builtAt` changes because the build is new.
+
+**Auditable — revert the commit and go through CI again:**
+
+```bash
+git fetch origin
+git switch story-frame
+git pull --ff-only origin story-frame
+git revert --no-edit <bad-commit>
+git push origin HEAD:story-frame
+```
+
+CI runs on the revert commit, and Render deploys it only if it passes. This
+leaves a reviewable trail and is the right path when there is time.
+
+**Schema rule.** Migrations are applied out of band and are forward-only;
+[`supabase/migrations/README.md`](../../supabase/migrations/README.md) is the
+policy. CI's **Migration immutability (forward-only)** step diffs the migration
+directory from the merge base and fails on a modified, deleted, renamed, or
+retyped file that already existed there; a new timestamped file is the only
+accepted change. Rolling back application code does not roll back the database.
+If the release applied a migration, do not revert the migration file or restore
+the database as part of a routine rollback: the old code must remain compatible
+with the new schema, or ship a forward migration. A restore is a Phase 22
+decision.
+
+**Configuration rule.** Render snapshots environment variables when a deploy
+starts, and an env edit does not redeploy by itself. If the failure is a missing
+or wrong value, fix it and then create a deploy; do not assume the running
+instance picked it up.
+
+## 6. Record the evidence
+
+Keep, without secrets or signed URLs:
+
+- candidate and released commit SHA;
+- CI run URL, check name `Typecheck, unit tests, build, SQL`, conclusion, start
+  and end time;
+- Render deploy id, commit, `createdAt`/`finishedAt`, final status;
+- `/api/version` and `/api/health` output, and the preflight summary line;
+- any rollback: the deploy or revert commit used and the reason.
+
+Add the release row to the evidence table in
+[Phase 17](phase-17-launch-audit.md). A green CI run and a `live` deploy are not
+a substitute for the hosted journey checks in that runbook.
+
+## Current candidate state (2026-12-02)
+
+`phase-11-fixes` is a descendant of the deployed `961f26c`. The version
+endpoint, launch check, post-deploy workflow, security-header work, and CI
+migration check are committed at the tip. Use `git rev-parse HEAD` as the
+candidate; do not deploy an earlier commit that lacks them.

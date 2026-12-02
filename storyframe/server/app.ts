@@ -98,6 +98,8 @@ import {
 } from "./studio-providers";
 import type { StudioProviders } from "./fake-studio";
 import { sendInvitationEmail } from "./resend";
+import { readVersion } from "./version";
+import { buildSecurityHeaders } from "./security-headers";
 import {
   createHttpWebhookTransport,
   createWebhookDispatcher,
@@ -790,7 +792,12 @@ function validateTestBody(body: unknown, config: AppConfig): { modelId: string; 
 }
 
 export function createStoryframeServer(options: ServerOptions = {}): Server {
-  const config = loadConfig(options.env ?? process.env);
+  const env = options.env ?? process.env;
+  const config = loadConfig(env);
+  const responseSecurityHeaders = buildSecurityHeaders({
+    supabaseUrl: config.supabaseUrl,
+    r2Endpoint: config.r2?.endpoint ?? null,
+  });
   const log = options.logger ?? console;
   const now = options.now ?? (() => Date.now());
   const fetchImpl = options.fetchImpl;
@@ -1950,6 +1957,22 @@ export function createStoryframeServer(options: ServerOptions = {}): Server {
     const method = request.method ?? "GET";
     const requestUrl = new URL(request.url ?? "/", "http://localhost");
     const path = requestUrl.pathname;
+
+    // Set before any route writes, so JSON, HTML, static files, and errors all
+    // carry the same policy. A route-specific writeHead keeps these values.
+    for (const [name, value] of Object.entries(responseSecurityHeaders)) {
+      response.setHeader(name, value);
+    }
+
+    // Read-only build identity for deploy verification. It reports the build,
+    // not the request, so nothing here changes between deploys.
+    if (path === "/api/version") {
+      if (method !== "GET" && method !== "HEAD") {
+        throw new HttpError(405, "METHOD_NOT_ALLOWED", "Use GET or HEAD for the version endpoint.");
+      }
+      sendJson(response, 200, readVersion(env));
+      return;
+    }
 
     // The platform health check polls this, so it stays cheap: configuration
     // readiness only, with no provider call and no secret in the reply. A

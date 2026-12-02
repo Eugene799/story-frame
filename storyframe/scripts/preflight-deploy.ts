@@ -1,23 +1,28 @@
 import { loadEnvFile } from "node:process";
 import { fileURLToPath } from "node:url";
+import { classifyVersionProbe } from "./launch-check";
 
 /**
  * One-command check of a deployed StoryFrame instance.
  *
- * It answers three questions that a deploy can get wrong independently:
- * 1. Is the production environment complete? Run from the machine or dashboard
+ * It answers four questions that a deploy can get wrong independently:
+ * 1. Is the deployed commit the one that was pushed? `/api/version` must expose
+ *    a build commit without caching, and it must equal `EXPECTED_COMMIT` when
+ *    that variable is set.
+ * 2. Is the production environment complete? Run from the machine or dashboard
  *    shell that holds the deploy values, it checks the Supabase trio, the R2
  *    quartet, and `APP_ORIGIN`, and warns about provider keys (a missing one
  *    disables that feature rather than breaking the instance).
- * 2. Is the database schema ready? Read-only PostgREST selects check each
+ * 3. Is the database schema ready? Read-only PostgREST selects check each
  *    required column and view, so a missing migration fails here instead of
  *    the first paid call.
- * 3. Does the target origin actually serve the app? It fetches the client shell
+ * 4. Does the target origin actually serve the app? It fetches the client shell
  *    and the asset it references, `/api/health` (which answers 503 when auth,
  *    ledger, or storage is unconfigured), and an unknown `/api` path, which must
  *    be the JSON 404 rather than the client.
  *
- * Usage: npm run preflight:deploy -- https://<origin>   (or PREFLIGHT_ORIGIN)
+ * Usage: [EXPECTED_COMMIT=<sha>] npm run preflight:deploy -- https://<origin>
+ *        (or PREFLIGHT_ORIGIN)
  * Exit codes: 0 every check passed, 1 something failed, 2 no usable origin.
  * It prints no secret and never mutates the deployment.
  */
@@ -55,6 +60,13 @@ try {
   console.error(`SKIP  ${error instanceof Error ? error.message : "The origin is not a URL."}`);
   process.exit(2);
 }
+
+const requestedExpected = value("EXPECTED_COMMIT");
+if (requestedExpected !== null && !/^[0-9a-f]{7,40}$/i.test(requestedExpected)) {
+  console.error("SKIP  EXPECTED_COMMIT must be a full or abbreviated hex commit id.");
+  process.exit(2);
+}
+const expectedCommit = requestedExpected?.toLowerCase() ?? null;
 
 const results: { name: string; ok: boolean }[] = [];
 function check(name: string, ok: boolean, detail = ""): void {
@@ -315,6 +327,21 @@ if (root === null) {
     health === null
       ? "the request failed"
       : `status=${health.status} ready=${JSON.stringify(healthBody?.ready ?? null)}`,
+  );
+
+  const versionResponse = await probe("/api/version");
+  const versionBody = (await versionResponse?.json().catch(() => null)) as unknown;
+  const version = classifyVersionProbe({
+    status: versionResponse?.status ?? 0,
+    contentType: versionResponse?.headers.get("content-type") ?? "",
+    cacheControl: versionResponse?.headers.get("cache-control") ?? "",
+    body: versionBody,
+    expectedCommit,
+  });
+  check(
+    "the deployed commit is exposed by /api/version",
+    version.ok,
+    versionResponse === null ? "the request failed" : version.findings.join("; "),
   );
 
   const unknownPath = `/api/preflight-${Math.random().toString(16).slice(2, 10)}`;

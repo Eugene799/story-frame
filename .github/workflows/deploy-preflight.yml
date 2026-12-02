@@ -1,0 +1,79 @@
+name: Deploy preflight
+
+# Runs after the CI workflow for a push to the deploy branch. Render starts a
+# deploy only after those checks pass, so this job waits for the public origin
+# to report the pushed commit and then probes the live service.
+#
+# `workflow_run` only fires when this file is present on the repository's
+# default branch. Until then, use the manual dispatch below.
+on:
+  workflow_run:
+    workflows: ["CI"]
+    types: [completed]
+    branches: [story-frame]
+  workflow_dispatch:
+    inputs:
+      commit:
+        description: Commit SHA the deployment should serve
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-preflight-${{ github.event.workflow_run.head_sha || inputs.commit }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    name: Verify the public origin after deploy
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.event == 'push')
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    defaults:
+      run:
+        working-directory: storyframe
+    env:
+      PREFLIGHT_ORIGIN: ${{ vars.APP_ORIGIN || 'https://storyframe-nse9.onrender.com' }}
+      EXPECTED_COMMIT: ${{ github.event.workflow_run.head_sha || inputs.commit }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.workflow_run.head_sha || inputs.commit }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 26
+          cache: npm
+          cache-dependency-path: storyframe/package-lock.json
+      - run: npm ci --no-audit --no-fund
+      - name: Wait for the deploy to serve the expected commit
+        run: |
+          deadline=$((SECONDS + 900))
+          while true; do
+            live="$(curl -fsS --max-time 20 "$PREFLIGHT_ORIGIN/api/version" 2>/dev/null | jq -r '.commit // empty' 2>/dev/null || true)"
+            if [ "$live" = "$EXPECTED_COMMIT" ]; then
+              echo "The public origin serves $live."
+              exit 0
+            fi
+            if [ "$SECONDS" -ge "$deadline" ]; then
+              echo "::error::Timed out waiting for $PREFLIGHT_ORIGIN to serve $EXPECTED_COMMIT (last: ${live:-unreachable})."
+              exit 1
+            fi
+            sleep 10
+          done
+      - name: Run the deploy preflight
+        run: |
+          set -o pipefail
+          npm run preflight:deploy -- "$PREFLIGHT_ORIGIN" | tee preflight.log
+      - name: Upload the preflight log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: deploy-preflight-${{ github.event.workflow_run.head_sha || inputs.commit }}
+          path: storyframe/preflight.log
+          if-no-files-found: ignore
+          retention-days: 14
