@@ -16,10 +16,11 @@ result, and a checked box here is not evidence that a hosted step ran.
 ## Release
 
 [Release runbook](release.md) is the routine promotion path: push to
-`story-frame`, wait for the CI check `Typecheck, unit tests, build, SQL`, verify
-the Render deploy and `/api/version`, then roll back if needed. A green CI run
-also triggers `.github/workflows/deploy-preflight.yml`, which waits for the
-public origin to report the pushed commit and probes the live app. It is not a
+`story-frame` (Render deploys on the commit), wait for the CI check
+`Typecheck, unit tests, build, SQL`, verify the Render deploy and
+`/api/version`, then roll back if needed. A green CI run also triggers
+`.github/workflows/deploy-preflight.yml`, which waits for the public origin to
+report the pushed commit and probes the live app. It is not a
 launch gate and does not close Phase 17, 22, or D6.
 
 ## Rules

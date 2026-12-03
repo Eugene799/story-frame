@@ -20,7 +20,7 @@ applies on a Blueprint sync.
 | Repository | `https://github.com/Eugene799/story-frame`, linked through GitHub |
 | Branch | `story-frame` |
 | Root directory | `storyframe` |
-| Auto-deploy | on, trigger **After CI Checks Pass** (`checksPass`) |
+| Auto-deploy | on, trigger **On Commit** (`commit`) |
 | Runtime plan | `free` |
 | Build plan | `starter` |
 | Deployed commit | `961f26c08e52190881602a17588c492a7ecb21ce` |
@@ -37,11 +37,13 @@ curl -fsS -H "Authorization: Bearer $RENDER_API_KEY" \
          suspended}'
 ```
 
-Required answers: `branch: "story-frame"`, `autoDeployTrigger: "checksPass"`,
+Required answers: `branch: "story-frame"`, `autoDeployTrigger: "commit"`,
 `repo` naming the repository, `suspended: false`. If the trigger is anything
-else, change it in *Settings → Build & Deploy → Auto-Deploy → After CI Checks
-Pass* before releasing — the API's deprecated `autoDeploy` field cannot express
-`checksPass`.
+else, restore it with `PATCH /v1/services/<id>` and
+`{"autoDeployTrigger":"commit"}` (dashboard: *Settings → Build & Deploy →
+Auto-Deploy → **On Commit***). Never use *After CI Checks Pass*: Render would
+wait for every check on the commit, including the `Deploy preflight` check,
+while that check waits for the commit to be live, so no merge would deploy.
 
 `render.yaml` declares `plan: starter`, but the running service is on `free`.
 That mismatch is known and is not corrected by a push; a Blueprint sync would
@@ -54,21 +56,27 @@ without printing values. Fix the stored env before pushing.
 
 ## How the gate behaves
 
-- A normal push to `story-frame` creates a GitHub Actions run, and Render starts
-  a deploy only after **all** detected checks for that commit pass.
+- Render deploys as soon as a commit lands on `story-frame`
+  (`autoDeployTrigger: commit`). It does not wait for CI: `checksPass` deadlocks
+  against `.github/workflows/deploy-preflight.yml`, because Render would wait
+  for that workflow's check while the check waits for the deployed commit to be
+  live.
 - The workflow is `.github/workflows/ci.yml` at the repository root (name `CI`).
   Its one job is named **`Typecheck, unit tests, build, SQL`**. That job name is
   the check name to look for in GitHub and in branch-protection rules.
-- Zero checks means no deploy, not an immediate deploy. A commit message with
-  `[skip ci]`, Actions disabled, or a broken workflow file all produce zero
-  checks and leave the old version live.
-- Any failing check means no deploy.
-- A push to any branch other than `story-frame` runs CI but does not deploy.
 - The CI job runs in `storyframe/` on Node 26: `npm ci --no-audit --no-fund`,
   `npm run check:migrations`, `npm run check`, `npm test`, `npm run build`,
   `npm run verify:sql`.
-- `story-frame` is currently unprotected with no required checks, so GitHub
-  itself will not block a bad merge; Render's `checksPass` is the gate.
+- After a green `CI` run on a push to `story-frame`,
+  `.github/workflows/deploy-preflight.yml` waits up to 15 minutes for
+  `/api/version` to report that commit, runs `npm run preflight:deploy`, and
+  uploads the log. It verifies the deploy; it cannot gate it.
+- Because Render no longer blocks on checks, the pre-merge gate is the pull
+  request's CI run: do not merge without a green **`Typecheck, unit tests,
+  build, SQL`** check. `story-frame` is currently unprotected, so GitHub does not
+  enforce that yet; enabling branch protection with that required check makes
+  the gate mandatory.
+- A push to any branch other than `story-frame` runs CI but does not deploy.
 
 ## 1. Cut and check the candidate locally
 
@@ -148,7 +156,11 @@ queued or cancelled run is not a pass. A newer push
 cancels the older run because of the workflow's `concurrency` group, so watch
 the run for the current HEAD.
 
-## 3. Confirm Render started after CI
+When CI finishes, the preflight workflow starts and adds a second check,
+`Verify the public origin after deploy`, on the same commit. It verifies the
+live deploy; it is not a deploy gate.
+
+## 3. Confirm Render started on the push
 
 ```bash
 curl -fsS -H "Authorization: Bearer $RENDER_API_KEY" \
@@ -159,14 +171,15 @@ curl -fsS -H "Authorization: Bearer $RENDER_API_KEY" \
                 finishedAt: .deploy.finishedAt}'
 ```
 
-Expected: a deploy whose `commit` equals `$(git rev-parse HEAD)`, whose
-`createdAt` is after the CI success time, ending `status: "live"`. A deploy that
-appears before CI finishes, or for a different commit, means the trigger or
-branch is wrong — stop and inspect, do not trigger a manual deploy.
+Expected: a deploy whose `commit` equals `$(git rev-parse HEAD)`, ending
+`status: "live"`. With the `commit` trigger it normally appears within seconds
+of the push and before CI finishes; that ordering is expected. A deploy for a
+different commit means the branch or trigger is wrong — stop and inspect, do not
+trigger a manual deploy.
 
-If no deploy appears within a few minutes of a green run, check the trigger,
-the branch, and that the workflow actually ran on that commit. A manual deploy
-bypasses `checksPass`, so use one only after recording why the gate did not
+If no deploy appears within a few minutes of the push, check the trigger, the
+branch, and that Render sees the repository through a Git provider. A manual
+deploy bypasses the trigger, so use one only after recording why it did not
 fire.
 
 ## 4. Verify what is live
@@ -224,9 +237,10 @@ by urgency.
 2. Find the last deploy that was `live` before this release.
 3. **Rollback** to that deploy and confirm.
 
-Render rebuilds and serves that commit immediately; `checksPass` applies to new
-commits, not to an explicit rollback. Verify with `/api/version` (it must name
-the older commit) and `/api/health`; `builtAt` changes because the build is new.
+Render rebuilds and serves that commit immediately; the auto-deploy trigger
+applies to new commits, not to an explicit rollback. Verify with `/api/version`
+(it must name the older commit) and `/api/health`; `builtAt` changes because the
+build is new.
 
 **Auditable — revert the commit and go through CI again:**
 
@@ -238,8 +252,9 @@ git revert --no-edit <bad-commit>
 git push origin HEAD:story-frame
 ```
 
-CI runs on the revert commit, and Render deploys it only if it passes. This
-leaves a reviewable trail and is the right path when there is time.
+Render deploys the revert commit on the push, and CI runs on it; the preflight
+then verifies the deployed commit. This leaves a reviewable trail and is the
+right path when there is time.
 
 **Schema rule.** Migrations are applied out of band and are forward-only;
 [`supabase/migrations/README.md`](../../supabase/migrations/README.md) is the
