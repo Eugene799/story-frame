@@ -25,8 +25,9 @@ runbook's recorded baseline with `/api/version`. When a release moves that
 baseline, the workflow rewrites the rows with `--fix`, opens a docs pull request,
 starts that pull request's CI run so the required check runs without an approval
 click, and squash-merges it once that check is green, closing any older baseline
-pull request it supersedes; any other failed step opens an issue for the commit
-instead of failing silently. It is not a launch gate and does not close Phase 17, 22, or
+pull request it supersedes and dispatching the preflight for the merge commit
+(GitHub starts no workflows from a `GITHUB_TOKEN` push); any other failed step
+opens an issue for the commit instead of failing silently. It is not a launch gate and does not close Phase 17, 22, or
 D6.
 
 ## Rules

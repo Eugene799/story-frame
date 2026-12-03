@@ -66,6 +66,13 @@ manual merge. A failing check, or a head that never becomes mergeable, fails the
 step with the pull request number and files the issue, so a person is involved
 only when the automation could not finish.
 
+A merge made with `GITHUB_TOKEN` is a push GitHub starts no workflows from, so
+the workflow dispatches `Deploy preflight` for the merge commit. That run
+verifies the documentation-only deploy the way it verifies any other, and the
+runbook check accepts the two rows it just wrote as ahead of the record. If the
+dispatch fails the step logs a warning rather than failing a release whose
+record is already correct.
+
 GitHub creates the run that a workflow-opened pull request triggers in an
 approval-required state, and that is the run branch protection evaluates. The
 workflow starts it itself with
