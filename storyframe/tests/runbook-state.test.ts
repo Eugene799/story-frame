@@ -28,8 +28,12 @@ const deploy = {
 };
 
 describe("runbook baseline parsing", () => {
-  it("reads the deployed commit and deploy id from the shipped runbook", () => {
-    expect(parseRecordedBaseline(runbook)).toEqual(recorded);
+  it("reads a full commit and a deploy id from the shipped runbook", () => {
+    // The rows move with every code release, so assert their shape rather than
+    // a value that the check itself asks the operator to update.
+    const shipped = parseRecordedBaseline(runbook);
+    expect(shipped.commit).toMatch(/^[0-9a-f]{40}$/);
+    expect(shipped.deployId).toMatch(/^dep-[A-Za-z0-9]+$/);
   });
 
   it("returns nulls when the rows are missing", () => {

@@ -23,8 +23,8 @@ applies on a Blueprint sync.
 | Auto-deploy | on, trigger **On Commit** (`commit`) |
 | Runtime plan | `free` |
 | Build plan | `starter` |
-| Deployed commit | `e22d22f92699a74a6dcc2fc2939a3ca81717c305` |
-| Last deploy | `dep-dc8i6ktg1s2s73e625ng`, created `2026-12-03T08:07:47Z`, live `08:08:58Z` |
+| Deployed commit | `400e234595ef876727fd6ce4abe4a490ffb0bfb5` |
+| Last deploy | `dep-dc8isi40916s73ajp1sg`, created `2026-12-03T08:54:32Z`, live `08:55:46Z` |
 
 The `Deployed commit` and `Last deploy` rows are the **recorded baseline**, not a
 live reading. `npm run check:runbook -- https://storyframe-nse9.onrender.com`
