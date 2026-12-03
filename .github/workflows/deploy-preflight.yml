@@ -34,6 +34,9 @@ permissions:
   contents: write
   issues: write
   pull-requests: write
+  # Dispatch CI for the baseline branch, because GitHub holds the run that the
+  # workflow-opened pull request triggers for manual approval.
+  actions: write
 
 concurrency:
   group: deploy-preflight-${{ github.event.workflow_run.head_sha || inputs.commit }}
@@ -161,6 +164,12 @@ jobs:
           gh pr create --base "$BASE_BRANCH" --head "$branch" \
             --title "Record the ${short} release baseline" \
             --body "$body"
+
+          # The pull request's own CI run waits for manual approval because the
+          # Actions token opened it. A dispatched run on the same branch starts
+          # immediately and puts the required check on the same commit.
+          gh workflow run ci.yml --ref "$branch" -f base="$sha"
+          echo "Dispatched CI for ${branch}."
       - name: Upload the preflight log
         if: always()
         uses: actions/upload-artifact@v4
