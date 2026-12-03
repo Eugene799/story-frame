@@ -14,7 +14,9 @@ name: Deploy preflight
 #
 # A failed verification opens (or comments on) an issue for the commit, because
 # nobody watches the Actions tab for a post-deploy job that no longer gates the
-# deploy.
+# deploy. A stale recorded baseline is the exception: the workflow runs the
+# runbook check with `--fix` and opens the docs pull request itself, so a release
+# does not cost a hand-written second pull request or a hand-closed issue.
 on:
   workflow_run:
     workflows: ["CI"]
@@ -28,8 +30,10 @@ on:
         type: string
 
 permissions:
-  contents: read
+  # Push the baseline branch and open the docs pull request from this workflow.
+  contents: write
   issues: write
+  pull-requests: write
 
 concurrency:
   group: deploy-preflight-${{ github.event.workflow_run.head_sha || inputs.commit }}
@@ -87,6 +91,76 @@ jobs:
       - name: Check the release runbook against the live deploy
         id: runbook
         run: npm run check:runbook -- "$PREFLIGHT_ORIGIN"
+      - name: Record the release baseline and open the docs pull request
+        id: baseline
+        # Only a stale record is automated. A failed probe, or a commit that
+        # never became live, still needs a person, so it keeps the issue below.
+        if: >-
+          failure() &&
+          steps.preflight.outcome == 'success' &&
+          steps.runbook.outcome == 'failure'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RENDER_API_KEY: ${{ secrets.RENDER_API_KEY }}
+          RENDER_SERVICE_ID: ${{ vars.RENDER_SERVICE_ID || 'srv-dc3vnonf3r2c739s443g' }}
+          BASE_BRANCH: story-frame
+        run: |
+          set -euo pipefail
+          sha="${EXPECTED_COMMIT:-unknown}"
+          short="${sha:0:7}"
+          branch="automation/release-baseline-${short}"
+          runbook="docs/runbooks/release.md"
+          run_url="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+
+          # `--fix` can only name the deploy that shipped the commit with the
+          # Render API. Without the key the table would pair a new commit with
+          # the previous deploy, so no pull request is opened.
+          if [ -z "${RENDER_API_KEY:-}" ]; then
+            echo "::error::Set RENDER_API_KEY as a repository secret so the \`Last deploy\` row can be rewritten; no baseline pull request was opened."
+            exit 1
+          fi
+
+          # A re-run of the same commit must not push a second, diverging commit
+          # onto the branch a pull request is already using.
+          already="$(gh pr list --head "$branch" --state open --json number --jq '.[0].number // empty')"
+          if [ -n "$already" ]; then
+            echo "The baseline pull request for ${short} is already open: #${already}"
+            exit 0
+          fi
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git switch --create "$branch"
+
+          deploy_before="$(grep -m1 -E '^\|[[:space:]]*Last deploy' "$runbook" || true)"
+          npm run check:runbook -- "$PREFLIGHT_ORIGIN" --fix
+          deploy_after="$(grep -m1 -E '^\|[[:space:]]*Last deploy' "$runbook" || true)"
+
+          if git diff --quiet -- "$runbook"; then
+            echo "::error::The runbook check failed but --fix rewrote nothing, so the recorded rows are not the cause; fix the cause in the code instead."
+            exit 1
+          fi
+          if [ "$deploy_before" = "$deploy_after" ]; then
+            echo "::error::The \`Last deploy\` row was not rewritten, so RENDER_API_KEY could not read the service's deploys; no baseline pull request was opened."
+            exit 1
+          fi
+
+          git add "$runbook"
+          git commit -m "Record the ${short} release baseline" \
+            -m "The deploy preflight verified ${sha} on ${PREFLIGHT_ORIGIN} and rewrote the hosted-settings rows from the live deploy."
+          git push origin "HEAD:refs/heads/${branch}"
+
+          body="$(printf '%s\n' \
+            "The deploy preflight verified \`${sha}\` on ${PREFLIGHT_ORIGIN}, so the recorded baseline in \`storyframe/docs/runbooks/release.md\` is stale." \
+            "" \
+            "This is the \`--fix\` run: it rewrites only the \`Deployed commit\` and \`Last deploy\` rows. Merge it once the \`Typecheck, unit tests, build, SQL\` check is green. The merge deploys a documentation-only commit, which the runbook check accepts as ahead of the record it just wrote." \
+            "" \
+            "- Verified commit: \`${sha}\`" \
+            "- Preflight run: ${run_url}" \
+            "- Opened by \`.github/workflows/deploy-preflight.yml\`; no row was typed by hand.")"
+          gh pr create --base "$BASE_BRANCH" --head "$branch" \
+            --title "Record the ${short} release baseline" \
+            --body "$body"
       - name: Upload the preflight log
         if: always()
         uses: actions/upload-artifact@v4
@@ -96,7 +170,10 @@ jobs:
           if-no-files-found: ignore
           retention-days: 14
       - name: File an issue instead of failing silently
-        if: failure()
+        # The baseline step turned a stale record into a reviewable pull request;
+        # that pull request is the action a person would take, so it does not
+        # also need an issue that someone has to close by hand.
+        if: failure() && steps.baseline.outcome != 'success'
         env:
           PREFLIGHT_RESULT: ${{ steps.preflight.outcome || 'skipped' }}
           RUNBOOK_RESULT: ${{ steps.runbook.outcome || 'skipped' }}
@@ -116,7 +193,7 @@ jobs:
             "" \
             "The commit is still live: the preflight verifies a deploy, it does not gate one." \
             "" \
-            "If only the recorded baseline is stale, reproduce the check locally and let it rewrite the rows:" \
+            "If only the recorded baseline is stale, the workflow rewrites the rows and opens a \`Record the <short> release baseline\` pull request instead of this issue; when that pull request is missing, reproduce the check locally and let it rewrite the rows:" \
             "" \
             "    export GH_TOKEN=<token with repository read access>  # proves a documentation-only gap" \
             "    export RENDER_API_KEY=<Render key>  # optional: also checks the deploy row" \

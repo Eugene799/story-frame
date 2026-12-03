@@ -46,8 +46,15 @@ require that the recorded deploy id shipped the recorded commit.
 
 `--fix` rewrites the two rows from the live values instead of pasting the output
 by hand; the runbook edit still goes through a pull request. Without Render
-credentials it leaves the `Last deploy` row alone and says so. The post-deploy
-workflow runs the same check without `--fix`.
+credentials it leaves the `Last deploy` row alone and says so.
+
+The post-deploy workflow runs this check on every release. When only the record
+is stale it runs `--fix` itself and opens a pull request titled
+`Record the <short> release baseline`, so the release does not need a second
+hand-written pull request. That needs `RENDER_API_KEY` as a repository secret,
+because the `Last deploy` row can only be written from the service's deploy
+list; `RENDER_SERVICE_ID` defaults to the service in the table. Without the
+secret the workflow files the issue instead of opening the pull request.
 
 Read the live values without changing anything (the key needs service read
 access; never print it):
@@ -275,10 +282,13 @@ Accept the release only when all of these hold:
   With the deploy env loaded the whole run is 34/34, and optional-provider
   `WARN` lines are not failures.
 - The Render deploy record for that commit is `live`.
-- `npm run check:runbook -- https://storyframe-nse9.onrender.com` exits `0`, so
-  the hosted-settings table still names the live baseline (or a commit the live
-  one extends by documentation only). When a release moved the baseline,
-  re-run it with `--fix` and land the rewritten rows through a pull request.
+- The recorded baseline is current. The post-deploy workflow checks it after
+  every release; when a release moved it, the workflow rewrites the two rows and
+  opens a `Record the <short> release baseline` pull request for review. Merge
+  it once CI is green: it deploys a documentation-only commit, which the check
+  accepts as ahead of the row it just wrote. Run
+  `npm run check:runbook -- https://storyframe-nse9.onrender.com --fix` by hand
+  only when that pull request was not opened.
 
 `/api/version` is live on the hosted service, so a JSON `404` from it is a
 failure rather than an expected state: it means the running build does not
@@ -287,11 +297,15 @@ commit id in that case; treat the release as unverified.
 
 A failed step in `.github/workflows/deploy-preflight.yml` opens an issue titled
 `Post-deploy verification failed for <short sha>`, or comments on the open one
-for that commit, with the run URL and which check failed. When the record is the
-stale part, the issue also names the `GH_TOKEN` requirement and the `--fix`
-command that rewrites the rows, so the fix does not start with pasting output by
-hand. This is the notification path: the workflow verifies a deploy and does not
-gate it, so a red run does not stop traffic.
+for that commit, with the run URL and which check failed. **A stale recorded
+baseline alone does not file an issue**: the workflow rewrites the rows and opens
+`Record the <short> release baseline` instead, because that pull request is the
+action a person would take. Every other failure — a failed probe, a commit that
+never became live, a rewrite that could not read the deploys — still files the
+issue, and its body names the `GH_TOKEN` requirement and the `--fix` command, so
+reproducing the record by hand does not start with pasting output. This is the
+notification path: the workflow verifies a deploy and does not gate it, so a red
+run does not stop traffic.
 
 ## 5. Roll back
 
