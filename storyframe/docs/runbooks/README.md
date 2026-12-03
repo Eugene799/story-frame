@@ -21,9 +21,11 @@ result, and a checked box here is not evidence that a hosted step ran.
 `/api/version`, then roll back if needed. A green CI run also triggers
 `.github/workflows/deploy-preflight.yml`, which waits for the public origin to
 report the pushed commit, probes the live app, and compares the release
-runbook's recorded baseline with `/api/version`. A failed step opens an issue
-for the commit instead of failing silently. It is not a launch gate and does not
-close Phase 17, 22, or D6.
+runbook's recorded baseline with `/api/version`. When a release moves that
+baseline, the workflow rewrites the rows with `--fix` and opens a docs pull
+request for review; any other failed step opens an issue for the commit instead
+of failing silently. It is not a launch gate and does not close Phase 17, 22, or
+D6.
 
 ## Rules
 
