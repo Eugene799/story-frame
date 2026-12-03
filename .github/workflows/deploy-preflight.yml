@@ -220,9 +220,18 @@ jobs:
             echo "::error::Baseline pull request #${pr} reported CLEAN but the squash merge failed; merge it in GitHub."
             exit 1
           fi
-          echo "Merged #${pr}; the documentation-only deploy it triggers keeps the record current."
+          merge_sha="$(gh pr view "$pr" --json mergeCommit --jq '.mergeCommit.oid')"
+          echo "Merged #${pr} as ${merge_sha}; the documentation-only deploy it triggers keeps the record current."
           git push origin --delete "$branch" \
             || echo "::warning::Merged #${pr} but could not delete ${branch}."
+
+          # The merge is a push made with GITHUB_TOKEN, and GitHub starts no
+          # workflows from those pushes, so the documentation-only commit would
+          # deploy without a check. Dispatch the verification that push would
+          # have triggered; it passes on the rows this run just wrote.
+          if ! gh workflow run "Deploy preflight" --ref "$BASE_BRANCH" -f commit="$merge_sha"; then
+            echo "::warning::Merged #${pr} but could not dispatch a preflight for ${merge_sha}."
+          fi
 
           # A release that lands while a baseline pull request is still open
           # leaves that older pull request recording a commit the table has
