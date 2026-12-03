@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { getBillingPortalUrl, getBillingState } from "../api";
+import { navigateToBillingPortal } from "./billing-portal";
 
 interface PastDueBannerProps {
   getAccessToken: () => Promise<string>;
@@ -42,7 +43,7 @@ export function PastDueBanner({ getAccessToken, onOpenBilling }: PastDueBannerPr
     setError(null);
     try {
       const portal = await getBillingPortalUrl(await getAccessToken());
-      window.open(portal.url, "_blank", "noopener,noreferrer");
+      navigateToBillingPortal(portal.url);
     } catch {
       // A provider without a customer portal still gets the account to the
       // panel where it can cancel or retry.

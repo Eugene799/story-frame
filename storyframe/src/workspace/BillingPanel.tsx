@@ -11,8 +11,10 @@ import {
   cancelBillingSubscription,
   completeFakeBillingCheckout,
   createBillingCheckout,
+  getBillingPortalUrl,
   getBillingState,
 } from "../api";
+import { navigateToBillingPortal } from "./billing-portal";
 
 interface BillingPanelProps {
   getAccessToken: () => Promise<string>;
@@ -58,6 +60,7 @@ export function BillingPanel({ getAccessToken, onBusyChange }: BillingPanelProps
   const [state, setState] = useState<BillingStateResponse | null>(null);
   const [term, setTerm] = useState<BillingTerm>("month");
   const [busyPlan, setBusyPlan] = useState<BillingPlanId | null>(null);
+  const [portalBusy, setPortalBusy] = useState(false);
   const [checkout, setCheckout] = useState<BillingCheckoutResponse | null>(null);
   const [completing, setCompleting] = useState(false);
   const [error, setError] = useState<AiRequestError | null>(null);
@@ -133,6 +136,23 @@ export function BillingPanel({ getAccessToken, onBusyChange }: BillingPanelProps
     }
   }
 
+  async function openPortal() {
+    if (portalBusy || busyPlan) return;
+    setPortalBusy(true);
+    setError(null);
+    setNotice(null);
+    onBusyChange?.(true);
+    try {
+      const portal = await getBillingPortalUrl(await getAccessToken());
+      navigateToBillingPortal(portal.url);
+    } catch (cause) {
+      setError(toRequestError(cause));
+    } finally {
+      setPortalBusy(false);
+      onBusyChange?.(false);
+    }
+  }
+
   async function cancel() {
     if (busyPlan) return;
     setBusyPlan("creator");
@@ -203,19 +223,31 @@ export function BillingPanel({ getAccessToken, onBusyChange }: BillingPanelProps
                   {new Date(subscription.currentPeriodEnd).toLocaleDateString()}
                 </p>
               </div>
-              {(subscription.status === "past_due" ||
-                (subscription.status === "active" && !subscription.cancelAtPeriodEnd)) && (
+              <div className="button-row">
+                {subscription.status !== "canceled" && (
+                  <button
+                    type="button"
+                    className="button-small"
+                    onClick={() => void openPortal()}
+                    disabled={portalBusy || busyPlan !== null}
+                  >
+                    {portalBusy ? "Opening portal..." : "Update payment method"}
+                  </button>
+                )}
+                {(subscription.status === "past_due" ||
+                  (subscription.status === "active" && !subscription.cancelAtPeriodEnd)) && (
                   <button
                     type="button"
                     className="button-secondary button-small"
                     onClick={() => void cancel()}
-                    disabled={busyPlan !== null}
+                    disabled={busyPlan !== null || portalBusy}
                   >
                     {subscription.status === "past_due"
                       ? "Cancel subscription"
                       : "Cancel at period end"}
                   </button>
                 )}
+              </div>
             </div>
           ) : (
             <p className="empty-state">No subscription. Renders use the existing per-project guards.</p>

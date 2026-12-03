@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import type { BillingStateResponse } from "../shared/billing-contract";
 
@@ -11,6 +11,11 @@ const apiMocks = vi.hoisted(() => ({
 vi.mock("../src/api", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../src/api")>()),
   ...apiMocks,
+}));
+
+const portalMocks = vi.hoisted(() => ({ navigateToBillingPortal: vi.fn() }));
+vi.mock("../src/workspace/billing-portal", () => ({
+  navigateToBillingPortal: portalMocks.navigateToBillingPortal,
 }));
 
 import { PastDueBanner } from "../src/workspace/PastDueBanner";
@@ -38,10 +43,6 @@ function state(status: "active" | "past_due"): BillingStateResponse {
 }
 
 describe("PastDueBanner", () => {
-  beforeEach(() => {
-    vi.spyOn(window, "open").mockReturnValue(null);
-  });
-
   afterEach(() => {
     cleanup();
     vi.restoreAllMocks();
@@ -67,10 +68,8 @@ describe("PastDueBanner", () => {
     fireEvent.click(screen.getByRole("button", { name: "Update payment method" }));
 
     await waitFor(() => expect(apiMocks.getBillingPortalUrl).toHaveBeenCalledWith("token"));
-    expect(window.open).toHaveBeenCalledWith(
+    expect(portalMocks.navigateToBillingPortal).toHaveBeenCalledWith(
       "https://billing.stripe.com/p/session/test",
-      "_blank",
-      "noopener,noreferrer",
     );
   });
 

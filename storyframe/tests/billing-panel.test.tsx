@@ -8,6 +8,12 @@ const apiMocks = vi.hoisted(() => ({
   createBillingCheckout: vi.fn(),
   completeFakeBillingCheckout: vi.fn(),
   cancelBillingSubscription: vi.fn(),
+  getBillingPortalUrl: vi.fn(),
+}));
+
+const portalMocks = vi.hoisted(() => ({ navigateToBillingPortal: vi.fn() }));
+vi.mock("../src/workspace/billing-portal", () => ({
+  navigateToBillingPortal: portalMocks.navigateToBillingPortal,
 }));
 
 vi.mock("../src/api", async (importOriginal) => {
@@ -153,6 +159,37 @@ describe("BillingPanel fake checkout", () => {
     );
     expect(await screen.findByText("Pro", { selector: "strong" })).toBeTruthy();
     expect(screen.getByText(/Test purchase confirmed/)).toBeTruthy();
+  });
+
+  it("opens the customer portal from the past-due billing panel without a popup", async () => {
+    apiMocks.getBillingState.mockResolvedValue(
+      state({
+        fakeProvider: false,
+        subscription: {
+          planId: "pro",
+          planName: "Pro",
+          term: "month",
+          status: "past_due",
+          seats: 1,
+          currentPeriodStart: NOW,
+          currentPeriodEnd: "2026-12-28T12:00:00.000Z",
+          cancelAtPeriodEnd: false,
+          provider: "stripe",
+        },
+      }),
+    );
+    apiMocks.getBillingPortalUrl.mockResolvedValue({
+      ok: true,
+      url: "https://billing.stripe.com/p/session/test",
+    });
+
+    render(<BillingPanel getAccessToken={async () => "token"} />);
+
+    fireEvent.click(await screen.findByRole("button", { name: "Update payment method" }));
+    await waitFor(() => expect(apiMocks.getBillingPortalUrl).toHaveBeenCalledWith("token"));
+    expect(portalMocks.navigateToBillingPortal).toHaveBeenCalledWith(
+      "https://billing.stripe.com/p/session/test",
+    );
   });
 
   it("lets a past-due account cancel the failed subscription instead of hiding the only way forward", async () => {
