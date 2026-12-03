@@ -133,11 +133,11 @@ without printing values. Fix the stored env before pushing.
   `.github/workflows/deploy-preflight.yml` waits up to 15 minutes for
   `/api/version` to report that commit, runs `npm run preflight:deploy`, and
   uploads the log. It verifies the deploy; it cannot gate it. With
-  `RENDER_API_KEY` set the wait also reads the service's deploy list, so a
-  commit with no Render deploy after three minutes fails the run with that
-  cause instead of waiting out the 15 minutes, and a deploy that ends
-  `build_failed`, `update_failed`, `canceled`, or `pre_deploy_failed` fails it
-  at once.
+  `RENDER_API_KEY` set the wait also reads the service's deploy list: a
+  commit with no Render deploy after three minutes gets one started through
+  the API for that commit, so a missed webhook delivery costs no step, and a
+  deploy that ends `build_failed`, `update_failed`, `canceled`, or
+  `pre_deploy_failed` fails the run at once with that cause.
 - Because Render no longer blocks on checks, GitHub is the pre-merge gate.
   `story-frame` is protected: it requires a pull request before merging, requires
   the **`Typecheck, unit tests, build, SQL`** check on the pull request head,
@@ -282,9 +282,11 @@ branch, and that Render sees the repository through a Git provider. A push that
 never reaches Render leaves no deploy row at all: GitHub does not redeliver a
 failed webhook delivery, and Render cannot retry an event it never received
 (the `b2b8815` release on 2026-12-03 needed a manual deploy for this reason).
-The preflight reports that state itself, naming the commit and the manual-deploy
-command, instead of waiting out its timeout. A manual deploy bypasses the
-trigger, so use one only after recording why it did not fire.
+The preflight covers that state itself: after three minutes with no deploy it
+starts one through the Render API for the merge commit and keeps waiting, so a
+missed webhook costs no step. A manual deploy is only the fallback when that
+request fails, and the run names the HTTP status then; it bypasses the trigger,
+so use one only after recording why it did not fire.
 
 ## 4. Verify what is live
 
@@ -294,9 +296,9 @@ workflow succeeds on a push to `story-frame`. It waits up to 15 minutes for
 deploy preflight with `EXPECTED_COMMIT` set, so a stale or mismatched deploy
 fails the job and the log is uploaded as an artifact. With `RENDER_API_KEY` set
 the wait also reads the Render deploy list: no deploy for the commit after
-three minutes, or a deploy that ended `build_failed`, `update_failed`,
-`canceled`, or `pre_deploy_failed`, fails the run with that cause instead of a
-bare timeout. It probes the public origin only; the env and schema portions of
+three minutes is started through the API and then waited on, and a deploy that
+ended `build_failed`, `update_failed`, `canceled`, or `pre_deploy_failed` fails
+the run with that cause instead of a bare timeout. It probes the public origin only; the env and schema portions of
 the preflight need deploy values and stay manual. `workflow_run` fires only when the workflow file exists on the
 repository's default branch; until then, dispatch it by hand:
 
