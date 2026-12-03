@@ -26,6 +26,15 @@ applies on a Blueprint sync.
 | Deployed commit | `e22d22f92699a74a6dcc2fc2939a3ca81717c305` |
 | Last deploy | `dep-dc8i6ktg1s2s73e625ng`, created `2026-12-03T08:07:47Z`, live `08:08:58Z` |
 
+The `Deployed commit` and `Last deploy` rows are the **recorded baseline**, not a
+live reading. `npm run check:runbook -- https://storyframe-nse9.onrender.com`
+compares them with `/api/version` and prints the rows to paste when a code
+release moves the baseline. It passes when the live commit is ahead only by
+documentation commits, so the docs deploy that keeps the table current does not
+invalidate it. Set `RENDER_API_KEY` and `RENDER_SERVICE_ID` to also require that
+the recorded deploy id shipped the recorded commit. The post-deploy workflow
+runs the same check.
+
 Read the live values without changing anything (the key needs service read
 access; never print it):
 
@@ -252,11 +261,20 @@ Accept the release only when all of these hold:
   With the deploy env loaded the whole run is 34/34, and optional-provider
   `WARN` lines are not failures.
 - The Render deploy record for that commit is `live`.
+- `npm run check:runbook -- https://storyframe-nse9.onrender.com` exits `0`, so
+  the hosted-settings table still names the live baseline (or a commit the live
+  one extends by documentation only).
 
 `/api/version` is live on the hosted service, so a JSON `404` from it is a
 failure rather than an expected state: it means the running build does not
 include `server/version.ts`. Do not fall back to the Render deploy record's
 commit id in that case; treat the release as unverified.
+
+A failed step in `.github/workflows/deploy-preflight.yml` opens an issue titled
+`Post-deploy verification failed for <short sha>`, or comments on the open one
+for that commit, with the run URL and which check failed. This is the
+notification path: the workflow verifies a deploy and does not gate it, so a red
+run does not stop traffic.
 
 ## 5. Roll back
 

@@ -35,6 +35,7 @@
     "verify:r2-live": "tsx scripts/verify-r2-live.ts",
     "cors:preview": "tsx scripts/set-preview-cors.ts",
     "preflight:deploy": "tsx scripts/preflight-deploy.ts",
+    "check:runbook": "tsx scripts/check-runbook-state.ts",
     "deploy:env": "tsx scripts/sync-deploy-env.ts",
     "e2e:account": "node scripts/e2e-account.mjs",
     "verify:sql": "tsx scripts/verify-sql.ts",
