@@ -193,11 +193,11 @@ describe("leonardo adapter", () => {
     });
   });
 
-  it("returns a sanitized provider error without the key", async () => {
+  it("names a rejected Leonardo key as an auth error without the key", async () => {
     const error = (await fetchLeonardoGeneration(LEONARDO, "job-1", {
       fetchImpl: async () => jsonResponse({ error: "bad key leo-key" }, 401),
     }).catch((cause: unknown) => cause)) as { code: string; message: string };
-    expect(error.code).toBe("IMAGE_PROVIDER_FAILED");
+    expect(error.code).toBe("IMAGE_PROVIDER_AUTH");
     expect(error.message).not.toContain("leo-key");
   });
 });

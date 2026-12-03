@@ -267,6 +267,21 @@ export async function generateWithCloudflare(
   };
 }
 
+/**
+ * A revoked or wrong key is not a transient provider failure: say so, so the
+ * operator replaces LEONARDO_API_KEY instead of retrying a paid request.
+ */
+function leonardoFailure(status: number, action: "generation" | "status read"): never {
+  if (status === 401 || status === 403) {
+    throw new ApiError(
+      502,
+      "IMAGE_PROVIDER_AUTH",
+      "Leonardo rejected the API key. Replace LEONARDO_API_KEY with a valid key from the Leonardo dashboard.",
+    );
+  }
+  throw new ApiError(502, "IMAGE_PROVIDER_FAILED", `Leonardo rejected the ${action} (HTTP ${status}).`);
+}
+
 export interface LeonardoGenerationStart {
   provider: "leonardo";
   modelKey: string;
@@ -318,13 +333,7 @@ export async function startLeonardoGeneration(
   } catch {
     throw new ApiError(503, "IMAGE_PROVIDER_UNAVAILABLE", "Leonardo is unreachable.");
   }
-  if (!response.ok) {
-    throw new ApiError(
-      502,
-      "IMAGE_PROVIDER_FAILED",
-      `Leonardo rejected the generation (HTTP ${response.status}).`,
-    );
-  }
+  if (!response.ok) leonardoFailure(response.status, "generation");
   const body = (await response.json().catch(() => null)) as
     | { sdGenerationJob?: { generationId?: unknown; apiCreditCost?: unknown }; apiCreditCost?: unknown }
     | null;
@@ -375,13 +384,7 @@ export async function fetchLeonardoGeneration(
   } catch {
     throw new ApiError(503, "IMAGE_PROVIDER_UNAVAILABLE", "Leonardo is unreachable.");
   }
-  if (!response.ok) {
-    throw new ApiError(
-      502,
-      "IMAGE_PROVIDER_FAILED",
-      `Leonardo rejected the status read (HTTP ${response.status}).`,
-    );
-  }
+  if (!response.ok) leonardoFailure(response.status, "status read");
   const body = (await response.json().catch(() => null)) as
     | {
         generations_by_pk?: {

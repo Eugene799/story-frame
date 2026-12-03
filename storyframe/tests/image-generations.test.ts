@@ -31,6 +31,8 @@ interface ProviderState {
   leonardoPending?: boolean;
   /** Polls report FAILED while true. */
   leonardoFailed?: boolean;
+  /** The submit endpoint returns this status instead of a job. */
+  leonardoStatus?: number;
   /** Holds the first status poll, so a refresh can settle the job it is polling. */
   leonardoFirstPollGate?: Promise<void>;
   /** Counts status polls, so a test can prove who called the provider. */
@@ -59,6 +61,9 @@ function providerFetch(state: ProviderState = {}): typeof fetch {
       });
     }
     if (url === "https://cloud.leonardo.ai/api/rest/v1/generations" && init?.method === "POST") {
+      if (state.leonardoStatus && state.leonardoStatus >= 400) {
+        return jsonResponse({ error: "bad key leo-key" }, state.leonardoStatus);
+      }
       return jsonResponse({ sdGenerationJob: { generationId: jobId } });
     }
     if (url.startsWith("https://cloud.leonardo.ai/api/rest/v1/generations/")) {
@@ -373,6 +378,25 @@ describe("image generation", () => {
     });
     expect(app.supabase.media).toHaveLength(0);
     expect(app.r2.puts).toBe(0);
+  });
+
+  it("returns the replace-key guidance when Leonardo rejects the API key", async () => {
+    const app = await startImageApp({ leonardoStatus: 401 });
+    const projectId = await createProject(app);
+    const response = await api(app, USER_A.token, "POST", `/api/projects/${projectId}/image-generations`, {
+      modelKey: "leonardo:phoenix-1.0",
+      prompt: "a lighthouse",
+    });
+
+    expect(response.status).toBe(502);
+    expect(response.body.error.code).toBe("IMAGE_PROVIDER_AUTH");
+    expect(response.body.error.message).toBe(
+      "Leonardo rejected the API key. Replace LEONARDO_API_KEY with a valid key from the Leonardo dashboard.",
+    );
+    expect(app.supabase.imageGenerations[0]).toMatchObject({
+      status: "failed",
+      error_code: "IMAGE_PROVIDER_AUTH",
+    });
   });
 
   it("enforces the per-user image limit before creating a generation", async () => {

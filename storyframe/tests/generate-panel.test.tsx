@@ -502,4 +502,26 @@ describe("GeneratePanel", () => {
     expect(screen.queryByRole("img")).toBeNull();
     expect(screen.queryByRole("button", { name: "Refresh job" })).toBeNull();
   });
+
+  it("shows the replace-key guidance when Leonardo rejects the API key", async () => {
+    installBackend({
+      generationError: {
+        code: "IMAGE_PROVIDER_AUTH",
+        message:
+          "Leonardo rejected the API key. Replace LEONARDO_API_KEY with a valid key from the Leonardo dashboard.",
+      },
+    });
+    renderPanel();
+
+    fireEvent.change(await screen.findByLabelText("Prompt"), { target: { value: "a lighthouse" } });
+    fireEvent.click(screen.getByRole("button", { name: "Generate image" }));
+
+    const alert = await screen.findByRole("alert");
+    expect(within(alert).getByText("IMAGE_PROVIDER_AUTH")).toBeTruthy();
+    expect(
+      within(alert).getByText(
+        "Leonardo rejected the API key. Replace LEONARDO_API_KEY with a valid key from the Leonardo dashboard.",
+      ),
+    ).toBeTruthy();
+  });
 });

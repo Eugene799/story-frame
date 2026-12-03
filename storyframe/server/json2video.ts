@@ -68,6 +68,8 @@ export interface Json2VideoVisualElement {
   seek?: number;
   resize: "cover";
   position: "center-center";
+  /** Subtle Ken Burns zoom (1 = 1.09x) for a still image. */
+  zoom?: number;
   muted?: true;
 }
 
@@ -103,6 +105,8 @@ export interface Json2VideoAudioElement {
   duration: -1 | -2;
   loop?: -1;
   volume: number;
+  /** Seconds of fade-out at the end of a looped music bed. */
+  "fade-out"?: number;
   muted?: true;
 }
 
@@ -115,6 +119,8 @@ export type Json2VideoElement =
 
 export interface Json2VideoScene {
   duration: number;
+  /** The opening fade-in from black; later fades would shorten the cut. */
+  transition?: { style: "fade"; duration: number };
   elements: Json2VideoElement[];
 }
 
@@ -277,6 +283,8 @@ function visualElement(visual: VideoRenderVisual): Json2VideoVisualElement {
     duration: -2,
     resize: "cover",
     position: "center-center",
+    // A still frame gets a subtle Ken Burns move; clips carry their own motion.
+    ...(visual.kind === "image" ? { zoom: 1 } : {}),
     // A clip's own audio must not fight the narration or the music.
     ...(visual.kind === "video" ? { muted: true as const } : {}),
   };
@@ -339,6 +347,8 @@ function audioElement(audio: VideoRenderAudio, loop: boolean): Json2VideoAudioEl
     // Narration plays its natural length; music fills the timeline and loops.
     duration: loop ? -2 : -1,
     ...(loop ? { loop: -1 as const } : {}),
+    // The music bed runs to the end of the cut; fade it out instead of stopping.
+    ...(loop ? { "fade-out": 2 } : {}),
     volume: audio.volume,
     ...(audio.muted ? { muted: true as const } : {}),
   };
@@ -353,7 +363,7 @@ export function buildVideoMovie(input: BuildVideoMovieInput): BuiltVideoMovie {
   const durationSeconds = assertRenderableDocument(input.document, input.maxSeconds);
   let scenesWithoutVisual = 0;
 
-  const scenes = input.document.scenes.map((scene) => {
+  const scenes = input.document.scenes.map((scene, index) => {
     const elements: Json2VideoElement[] = [];
     const visual = input.visuals[scene.id];
     if (visual) {
@@ -375,7 +385,13 @@ export function buildVideoMovie(input: BuildVideoMovieInput): BuiltVideoMovie {
       elements.push({ type: "text", text, x: "center", y: "bottom" });
     }
 
-    return { duration: round3(scene.durationSeconds), elements };
+    return {
+      duration: round3(scene.durationSeconds),
+      // Inter-scene fades overlap and shorten the movie; only the opening
+      // fade-in is free, so the free plan's 60-second cap stays exact.
+      ...(index === 0 ? { transition: { style: "fade" as const, duration: 0.4 } } : {}),
+      elements,
+    };
   });
 
   const movieElements: Json2VideoElement[] = [];

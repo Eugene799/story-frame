@@ -100,6 +100,7 @@ describe("video movie builder", () => {
     expect(result.scenesWithoutVisual).toBe(0);
     expect(result.movie.scenes[0]).toEqual({
       duration: 5,
+      transition: { style: "fade", duration: 0.4 },
       elements: [
         {
           type: "image",
@@ -107,6 +108,7 @@ describe("video movie builder", () => {
           duration: -2,
           resize: "cover",
           position: "center-center",
+          zoom: 1,
         },
         { type: "text", text: "A line", x: "center", y: "bottom" },
       ],
@@ -180,6 +182,7 @@ describe("video movie builder", () => {
         duration: -2,
         resize: "cover",
         position: "center-center",
+        zoom: 1,
       },
     ]);
   });
@@ -208,6 +211,7 @@ describe("video movie builder", () => {
         src: "https://r2.example/media/score.mp3",
         duration: -2,
         loop: -1,
+        "fade-out": 2,
         volume: 0.2,
         muted: true,
       },
@@ -293,6 +297,31 @@ describe("video movie builder", () => {
   it("guards the provider's 2 MB movie body", () => {
     expect(() => assertMovieFits(VIDEO_MOVIE_MAX_BYTES)).not.toThrow();
     expect(codeOf(() => assertMovieFits(VIDEO_MOVIE_MAX_BYTES + 1))).toBe("VIDEO_MOVIE_TOO_LARGE");
+  });
+
+  it("keeps a 10x6s animated build at exactly 60.0s with the fade only on the opening scene", () => {
+    const scenes = Array.from({ length: 10 }, (_, index) =>
+      scene({ id: `scene-${index + 1}`, durationSeconds: 6 }),
+    );
+    const visuals = Object.fromEntries(
+      scenes.map((entry) => [
+        entry.id,
+        { kind: "image" as const, url: `https://r2.example/media/${entry.id}.jpg` },
+      ]),
+    );
+
+    const result = build({ document: document(scenes), visuals, maxSeconds: 60 });
+
+    expect(result.durationSeconds).toBe(60);
+    expect(result.movie.scenes).toHaveLength(10);
+    result.movie.scenes.forEach((entry, index) => {
+      expect(entry.elements[0]).toMatchObject({ type: "image", zoom: 1 });
+      if (index === 0) {
+        expect(entry.transition).toEqual({ style: "fade", duration: 0.4 });
+      } else {
+        expect(entry.transition).toBeUndefined();
+      }
+    });
   });
 });
 
