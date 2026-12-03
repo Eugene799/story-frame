@@ -3,7 +3,9 @@ name: Deploy preflight
 # Runs after the CI workflow for a push to the deploy branch. Render deploys on
 # the commit itself (`autoDeployTrigger: commit`), so this job verifies the
 # deploy that is already running: it waits for the public origin to report the
-# pushed commit and then probes the live service.
+# pushed commit and then probes the live service. A deploy can report `live`
+# while the process still serves the previous build; the wait starts that commit
+# again with the build cache cleared instead of timing out.
 #
 # Do not switch Render back to `checksPass`: it would wait for every check on
 # the commit, including this workflow's check, while this workflow waits for the
@@ -84,8 +86,18 @@ jobs:
           # retries it. Waiting the full fifteen minutes cannot fix that, so
           # with a Render key this step reads the deploy list and starts a
           # deploy through the API for the commit when the push never did, then
-          # fails only when that deploy does not appear either. Without the key
-          # it can only watch /api/version.
+          # fails only when that deploy does not appear either.
+          #
+          # A deploy can also report `live` while the process keeps serving the
+          # previous build (the f5356d88 release on 2026-12-03 did: Render said
+          # live at 19:57:33 and /api/version returned 21227b96 until a
+          # cache-clearing rebuild finished at 20:09:08). `/api/version` is
+          # `no-store`, so that is a stale build, not a cached response. After
+          # three minutes of a live deploy that still does not serve the
+          # commit, this step starts the same commit again with
+          # `clearCache: clear`, which discards the stale build output, instead
+          # of waiting out the timeout. Without the key it can only watch
+          # /api/version.
           deploy_grace=180
           wait_timeout=900
           deadline=$((SECONDS + wait_timeout))
@@ -93,6 +105,11 @@ jobs:
           no_deploy_noted=0
           unreachable_noted=0
           trigger_attempted=0
+          stale_deploy=""
+          stale_since=0
+          rebuild_deploy=""
+          rebuild_live_since=0
+          superseded_noted=0
           while true; do
             live="$(curl -fsS --max-time 20 "$PREFLIGHT_ORIGIN/api/version" 2>/dev/null | jq -r '.commit // empty' 2>/dev/null || true)"
             if [ "$live" = "$EXPECTED_COMMIT" ]; then
@@ -104,9 +121,17 @@ jobs:
                 "https://api.render.com/v1/services/${RENDER_SERVICE_ID}/deploys?limit=20" \
                 -H "accept: application/json" -H "authorization: Bearer ${RENDER_API_KEY}" \
                 2>/dev/null || true)"
+              # The newest deploy overall decides whether rebuilding this
+              # commit could move the service backwards; the newest deploy for
+              # the commit is the one whose status and staleness matter.
               record="$(printf '%s' "$listing" | jq -r --arg sha "$EXPECTED_COMMIT" '
-                ([.[] | .deploy | select(.commit.id | startswith($sha))] | first) as $deploy
-                | if $deploy == null then "none" else "\($deploy.id) \($deploy.status)" end' 2>/dev/null || true)"
+                ([.[] | .deploy] | max_by(.createdAt)) as $newest
+                | ([.[] | .deploy
+                    | select((.commit.id // "") | startswith($sha))]
+                   | max_by(.createdAt)) as $deploy
+                | if $deploy == null then "none"
+                  else "\($deploy.id) \($deploy.status) \(if $newest != null and $newest.id == $deploy.id then "current" else "superseded" end)"
+                  end' 2>/dev/null || true)"
               if [ -z "$record" ]; then
                 # A failed read is not evidence of anything; keep waiting.
                 if [ "$unreachable_noted" -eq 0 ]; then
@@ -142,13 +167,60 @@ jobs:
                   exit 1
                 fi
               else
-                read -r deploy_id deploy_status <<< "$record"
+                read -r deploy_id deploy_status deploy_rank <<< "$record"
                 case "$deploy_status" in
                   build_failed|update_failed|canceled|pre_deploy_failed)
                     echo "::error::Render deploy ${deploy_id} for ${EXPECTED_COMMIT} ended as ${deploy_status}, so ${PREFLIGHT_ORIGIN} will not serve it. Read that deploy's log on Render, fix the cause, and push again."
                     exit 1
                     ;;
                 esac
+                if [ "$deploy_rank" = "superseded" ]; then
+                  # A later deploy ships another commit; rebuilding this one
+                  # would move the service backwards. Keep waiting as before.
+                  if [ "$superseded_noted" -eq 0 ]; then
+                    echo "::warning::Render has a newer deploy than ${deploy_id}, which ships ${EXPECTED_COMMIT}; not rebuilding the older commit."
+                    superseded_noted=1
+                  fi
+                elif [ "$deploy_status" = "live" ] && [ -n "$live" ] && [ "$live" != "$EXPECTED_COMMIT" ]; then
+                  if [ -n "$rebuild_deploy" ]; then
+                    # Give the cache-cleared rebuild the same grace once it is
+                    # the live deploy; a build that still serves the old commit
+                    # after that is stale, not slow.
+                    if [ "$deploy_id" != "$stale_deploy" ]; then
+                      if [ "$rebuild_live_since" -eq 0 ]; then
+                        rebuild_live_since=$SECONDS
+                        echo "Cache-cleared rebuild ${deploy_id} for ${EXPECTED_COMMIT} is live; waiting for ${PREFLIGHT_ORIGIN} to serve it (serving ${live})."
+                      elif [ $((SECONDS - rebuild_live_since)) -ge "$deploy_grace" ]; then
+                        echo "::error::Render deploy ${deploy_id} for ${EXPECTED_COMMIT} is live, but ${PREFLIGHT_ORIGIN} still serves ${live} after a rebuild with the build cache cleared. The build output is still stale; read that deploy's log and push a fix."
+                        exit 1
+                      fi
+                    fi
+                  elif [ -z "$stale_deploy" ] || [ "$deploy_id" != "$stale_deploy" ]; then
+                    stale_deploy=$deploy_id
+                    stale_since=$SECONDS
+                    echo "Render deploy ${deploy_id} for ${EXPECTED_COMMIT} is live; waiting up to $((deploy_grace / 60)) minutes for ${PREFLIGHT_ORIGIN} to serve it (serving ${live})."
+                  elif [ $((SECONDS - stale_since)) -ge "$deploy_grace" ]; then
+                    # A live deploy that still serves the previous build is
+                    # fixed by rebuilding the same commit without the build
+                    # cache: f5356d88 stayed on 21227b96 until one finished.
+                    reply="$(curl -sS --max-time 20 -w $'\n%{http_code}' -X POST \
+                      "https://api.render.com/v1/services/${RENDER_SERVICE_ID}/deploys" \
+                      -H "accept: application/json" -H "content-type: application/json" \
+                      -H "authorization: Bearer ${RENDER_API_KEY}" \
+                      --data "{\"commitId\":\"${EXPECTED_COMMIT}\",\"clearCache\":\"clear\"}" 2>/dev/null || true)"
+                    status_code="${reply##*$'\n'}"
+                    started="$(printf '%s' "${reply%$'\n'*}" | jq -r '.id // empty' 2>/dev/null || true)"
+                    if [ "$status_code" != "201" ] && [ "$status_code" != "202" ]; then
+                      echo "::error::Render deploy ${deploy_id} for ${EXPECTED_COMMIT} is live but ${PREFLIGHT_ORIGIN} serves ${live}, and starting a rebuild with the build cache cleared failed (HTTP ${status_code:-unreachable}). Check the scope of RENDER_API_KEY, then run a manual deploy with \"Clear build cache\" for ${EXPECTED_COMMIT} on Render."
+                      exit 1
+                    fi
+                    echo "Render deploy ${deploy_id} is live but ${PREFLIGHT_ORIGIN} serves ${live}, so the build is stale; started ${started:-a rebuild} for ${EXPECTED_COMMIT} with the build cache cleared."
+                    rebuild_deploy="${started:-unknown}"
+                    # The rebuild is a deploy of its own: one full build plus the
+                    # same grace, still bounded by the job's 25-minute timeout.
+                    deadline=$((SECONDS + deploy_grace * 2))
+                  fi
+                fi
               fi
             fi
             if [ "$SECONDS" -ge "$deadline" ]; then
