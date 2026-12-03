@@ -14,6 +14,10 @@ import type {
 } from "../shared/ai-contract";
 import { loadConfig, type AppConfig } from "./config";
 import {
+  providerReadiness as checkProviderReadiness,
+  type ProviderReadiness,
+} from "./provider-readiness";
+import {
   ACCOUNT_EXPORT_MAX_BYTES,
   createSupabaseAccountService,
   listAccountObjectKeys,
@@ -400,6 +404,8 @@ const ABANDONED_MESSAGE =
 export interface ServerOptions {
   env?: NodeJS.ProcessEnv;
   fetchImpl?: typeof fetch;
+  /** Test seam for provider readiness; production performs the bounded live check. */
+  providerReadiness?: (env: NodeJS.ProcessEnv) => Promise<ProviderReadiness>;
   /** Keep the fake provider out of R2's fetch path in route tests. */
   sttFetchImpl?: typeof fetch;
   now?: () => number;
@@ -793,6 +799,7 @@ function validateTestBody(body: unknown, config: AppConfig): { modelId: string; 
 
 export function createStoryframeServer(options: ServerOptions = {}): Server {
   const env = options.env ?? process.env;
+  const providerCheck = options.providerReadiness ?? checkProviderReadiness;
   const config = loadConfig(env);
   const responseSecurityHeaders = buildSecurityHeaders({
     supabaseUrl: config.supabaseUrl,
@@ -2002,10 +2009,12 @@ export function createStoryframeServer(options: ServerOptions = {}): Server {
       return;
     }
 
-    // The platform health check polls this, so it stays cheap: configuration
-    // readiness only, with no provider call and no secret in the reply. A
-    // missing piece answers 503, so a misconfigured instance is taken out of
-    // rotation instead of serving requests it cannot complete.
+    // The platform health check polls this. Auth, ledger, and storage are local
+    // configuration flags; provider readiness runs bounded, cached account checks
+    // for the providers that have one, so a revoked key is visible as such.
+    // No secret is ever returned. A missing core piece answers 503, so a
+    // misconfigured instance is taken out of rotation instead of serving
+    // requests it cannot complete.
     if (path === "/api/health") {
       if (method !== "GET" && method !== "HEAD") {
         throw new HttpError(405, "METHOD_NOT_ALLOWED", "Use GET or HEAD for the health check.");
@@ -2016,7 +2025,8 @@ export function createStoryframeServer(options: ServerOptions = {}): Server {
         storage: Boolean(config.r2),
       };
       const healthy = ready.auth && ready.ledger && ready.storage;
-      sendJson(response, healthy ? 200 : 503, { ok: healthy, ready });
+      const providers = await providerCheck(env);
+      sendJson(response, healthy ? 200 : 503, { ok: healthy, ready, providers });
       return;
     }
 

@@ -11,6 +11,19 @@ import { startTestServer, type TestApp } from "./server-helpers";
 // the suite does not depend on `npm run build` having run first.
 
 const INDEX_HTML = '<!doctype html><html><body><div id="root"></div></body></html>';
+
+const NO_PROVIDER_KEYS = {
+  ollama: "present",
+  deepgram: "missing",
+  json2video: "missing",
+  leonardo: "missing",
+  cloudflare: "missing",
+  elevenlabs: "missing",
+  resend: "missing",
+  everypixel: "missing",
+  pexels: "missing",
+  pixabay: "missing",
+} as const;
 const SCRIPT = "console.log('storyframe');";
 
 interface StaticApp {
@@ -133,12 +146,13 @@ describe("health route and API fallthrough", () => {
     await server?.close();
   });
 
-  it("reports configuration readiness without a provider call", async () => {
+  it("reports provider presence without a provider call", async () => {
     const response = await fetch(`${server.url}/api/health`);
     expect(response.status).toBe(200);
     expect(await response.json()).toEqual({
       ok: true,
       ready: { auth: true, ledger: true, storage: true },
+      providers: NO_PROVIDER_KEYS,
     });
   });
 
@@ -158,9 +172,68 @@ describe("health route and API fallthrough", () => {
       expect(await response.json()).toEqual({
         ok: false,
         ready: { auth: true, ledger: false, storage: false },
+        providers: NO_PROVIDER_KEYS,
       });
     } finally {
       await unconfigured.close();
+    }
+  });
+
+  it("reports present providers without exposing any key value", async () => {
+    const withProviders = await startTestServer({
+      env: {
+        LEONARDO_API_KEY: "leo-secret-value",
+        DEEPGRAM_API_KEY: "deepgram-secret",
+        CLOUDFLARE_ACCOUNT_ID: "account-id",
+        CF_API_TOKEN: "cf-secret",
+        RESEND_API_KEY: "resend-secret",
+      },
+    });
+    try {
+      const response = await fetch(`${withProviders.url}/api/health`);
+      const body = (await response.json()) as { providers: Record<string, string> };
+      expect(body.providers).toMatchObject({
+        leonardo: "present",
+        deepgram: "present",
+        cloudflare: "present",
+        resend: "present",
+      });
+
+      const serialized = JSON.stringify(body);
+      for (const secret of ["leo-secret-value", "deepgram-secret", "cf-secret", "resend-secret"]) {
+        expect(serialized).not.toContain(secret);
+      }
+    } finally {
+      await withProviders.close();
+    }
+  });
+
+  it("distinguishes working, invalid, and merely present providers", async () => {
+    const withStatus = await startTestServer({
+      providerReadiness: async () => ({
+        ollama: "present",
+        deepgram: "present",
+        json2video: "missing",
+        leonardo: "working",
+        cloudflare: "missing",
+        elevenlabs: "missing",
+        resend: "invalid",
+        everypixel: "missing",
+        pexels: "unknown",
+        pixabay: "missing",
+      }),
+    });
+    try {
+      const response = await fetch(`${withStatus.url}/api/health`);
+      const body = (await response.json()) as { providers: Record<string, string> };
+      expect(body.providers).toMatchObject({
+        ollama: "present",
+        leonardo: "working",
+        resend: "invalid",
+        pexels: "unknown",
+      });
+    } finally {
+      await withStatus.close();
     }
   });
 
