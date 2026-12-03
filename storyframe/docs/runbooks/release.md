@@ -14,7 +14,7 @@ These are dashboard or Blueprint settings, not repository content. Verify them
 before a release; a push does not update them, and a `render.yaml` change only
 applies on a Blueprint sync.
 
-| Setting | Value verified read-only on 2026-12-02 |
+| Setting | Value verified read-only on 2026-12-03 |
 | --- | --- |
 | Service | `srv-dc3vnonf3r2c739s443g`, `https://storyframe-nse9.onrender.com` |
 | Repository | `https://github.com/Eugene799/story-frame`, linked through GitHub |
@@ -23,8 +23,8 @@ applies on a Blueprint sync.
 | Auto-deploy | on, trigger **On Commit** (`commit`) |
 | Runtime plan | `free` |
 | Build plan | `starter` |
-| Deployed commit | `961f26c08e52190881602a17588c492a7ecb21ce` |
-| Last deploy | `dep-dc4ton8ae00c73e6uqrg`, created `2026-11-27T19:39:09Z`, live `19:40:10Z` |
+| Deployed commit | `e22d22f92699a74a6dcc2fc2939a3ca81717c305` |
+| Last deploy | `dep-dc8i6ktg1s2s73e625ng`, created `2026-12-03T08:07:47Z`, live `08:08:58Z` |
 
 Read the live values without changing anything (the key needs service read
 access; never print it):
@@ -116,10 +116,10 @@ npm run preflight:deploy -- https://storyframe-nse9.onrender.com
 
 Stop before pushing if any local check fails, `git status` is dirty, or the
 preflight reports a `FAIL`. A preflight run against the old deploy proves the
-old deploy is healthy; it is a baseline, not evidence for the new commit. On
-the current `961f26c` baseline, the `/api/version` check fails because that
-endpoint is not live yet; that single expected failure disappears after the
-first release that includes it. The free instance may be asleep; the first
+old deploy is healthy; it is a baseline, not evidence for the new commit.
+`/api/version` is live on the hosted service, so the public-origin preflight is
+7/7 against a healthy deploy and a `/api/version` failure there is a real
+failure rather than an expected one. The free instance may be asleep; the first
 request can fail with an origin error. Warm `/api/health` and rerun the
 preflight before treating that as a regression.
 
@@ -234,10 +234,10 @@ Accept the release only when all of these hold:
   `WARN` lines are not failures.
 - The Render deploy record for that commit is `live`.
 
-`/api/version` ships with this candidate and is absent from the currently
-deployed `961f26c`. Until a build that includes `server/version.ts` is live, the
-route returns the JSON `404`; then verify identity from the Render deploy
-record's commit id and use `/api/health` plus preflight for readiness.
+`/api/version` is live on the hosted service, so a JSON `404` from it is a
+failure rather than an expected state: it means the running build does not
+include `server/version.ts`. Do not fall back to the Render deploy record's
+commit id in that case; treat the release as unverified.
 
 ## 5. Roll back
 
@@ -302,9 +302,14 @@ Add the release row to the evidence table in
 [Phase 17](phase-17-launch-audit.md). A green CI run and a `live` deploy are not
 a substitute for the hosted journey checks in that runbook.
 
-## Current candidate state (2026-12-02)
+## Current candidate state (2026-12-03)
 
-`phase-11-fixes` is a descendant of the deployed `961f26c`. The version
-endpoint, launch check, post-deploy workflow, security-header work, and CI
-migration check are committed at the tip. Use `git rev-parse HEAD` as the
-candidate; do not deploy an earlier commit that lacks them.
+`story-frame` is at `e22d22f92699a74a6dcc2fc2939a3ca81717c305`, and that commit is
+live: `/api/version` reports it and the Render deploy record agrees. It carries
+the version endpoint, launch check, post-deploy verification workflow,
+security headers, CI migration check, the `commit` deploy trigger, and the
+branch-protection release path described above.
+
+Treat this as a dated snapshot, not a pin. Read the live commit from
+`/api/version` or the Render deploy list, cut the candidate from
+`origin/story-frame`, and use `git rev-parse HEAD` on that branch as CANDIDATE.
