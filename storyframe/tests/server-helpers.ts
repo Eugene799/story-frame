@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import type { Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { createStoryframeServer, type ServerOptions } from "../server/app";
+import type { ProviderReadiness } from "../server/provider-readiness";
 import {
   PUBLISHABLE_KEY,
   SERVICE_ROLE_KEY,
@@ -26,6 +27,26 @@ export function requestHashFor(modelId: string, prompt: string): string {
 export function nextIdempotencyKey(prefix = "test-idempotency"): string {
   idempotencySequence += 1;
   return `${prefix}-${idempotencySequence}`;
+}
+
+async function testProviderReadiness(env: NodeJS.ProcessEnv): Promise<ProviderReadiness> {
+  const state = (value: string | undefined): "present" | "missing" =>
+    value?.trim() ? "present" : "missing";
+  const both = (left: string | undefined, right: string | undefined): "present" | "missing" =>
+    left?.trim() && right?.trim() ? "present" : "missing";
+
+  return {
+    ollama: state(env.OLLAMA_API_KEY),
+    deepgram: state(env.DEEPGRAM_API_KEY),
+    json2video: state(env.JSON2VIDEO_API_KEY),
+    leonardo: state(env.LEONARDO_API_KEY),
+    cloudflare: both(env.CLOUDFLARE_ACCOUNT_ID, env.CLOUDFLARE_AI_API_TOKEN ?? env.CF_API_TOKEN),
+    elevenlabs: state(env.ELEVENLABS_API_KEY),
+    resend: state(env.RESEND_API_KEY),
+    everypixel: both(env.EVERYPIXEL_CLIENT_ID, env.EVERYPIXEL_SECRET_ID),
+    pexels: state(env.PEXELS_API_KEY),
+    pixabay: state(env.PIXABAY_API_KEY),
+  };
 }
 
 export interface TestApp {
@@ -69,6 +90,7 @@ export async function startTestServer(
       APP_ORIGIN: "https://storyframe.test",
       ...serverOptions.env,
     },
+    providerReadiness: serverOptions.providerReadiness ?? testProviderReadiness,
   });
 
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));

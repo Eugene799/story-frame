@@ -114,7 +114,7 @@ Other commands:
 
 ```bash
 npm run check             # TypeScript type-check (app, server, scripts, tests)
-npm test                  # Vitest (108 files / 1,082 tests; mocked providers + fake Supabase)
+npm test                  # Vitest (109 files / 1,096 tests; mocked providers + fake Supabase)
 npm run verify:local-gates # local fake-backed checks for Phase 17/22/D6 gates
 npm run verify:load -- --help # Phase 22 read-only load harness; --approve sends requests
 npm run verify:youtube-gate # YouTube OAuth preflight; --technical stays local, --discovery checks live migrations 41–42 and ledger reads
@@ -198,11 +198,15 @@ NODE_ENV=production HOST=0.0.0.0 PORT=8080 npm start
   `no-store`, an extension-less path falls back to `index.html`, a missing asset is a `404`, and a path that escapes
   `dist` is never served. `/` boots the public landing page, `/app` boots the workspace, and `/privacy` and `/terms`
   are rendered by the server from the reviewed legal Markdown before the client bundle loads.
-- `GET /api/health` answers `200 { ok: true, ready: { auth, ledger, storage } }` only when Supabase auth, the
-  service-role ledger, and the R2 bucket are all configured. Any missing piece answers `503` with `ok: false` and the
-  same per-piece booleans, so a misconfigured instance fails the platform health check instead of serving a broken app.
-  It makes no provider call and returns no secret, and it does not check that those services are reachable, so an
-  outage at one of them still answers `200`: this is a configuration check, not a dependency probe.
+- `GET /api/health` answers `200 { ok: true, ready: { auth, ledger, storage }, providers: { ... } }` only when Supabase
+  auth, the service-role ledger, and the R2 bucket are all configured. Any missing piece answers `503` with `ok: false`
+  and the same per-piece booleans, so a misconfigured instance fails the platform health check instead of serving a
+  broken app. `providers` maps each provider to `missing`, `present`, `working`, `invalid`, or `unknown`: `present`
+  means the setting exists but has no cheap live check, while Ollama, Deepgram, JSON2Video, Leonardo, Cloudflare,
+  ElevenLabs, Resend, Pexels, and Pixabay are probed against their account endpoints with a short timeout and a brief
+  process cache, so a revoked key shows `invalid` rather than `working`; EveryPixel stays `present`. No key value is
+  returned and provider states do not change the 200/503 result. The core readiness flags do not check that Supabase or
+  R2 is reachable, so an outage at one of them still answers `200`: this is a configuration check, not a dependency probe.
 - `npm run preflight:deploy -- https://<origin>` validates a live deployment in one command. From a shell holding the
   deploy values it checks the Supabase trio, the R2 quartet, and `APP_ORIGIN` (including that it names the origin being
   probed), warning about provider keys whose feature stays disabled; then it fetches `/` and asserts the page references
@@ -396,9 +400,13 @@ created without them brings its first instance up on the code defaults — `256 
 startup line and its loopback warning both show — and only the next deploy runs the values above.
 
 `npm run deploy:env -- --service <srv-id>` writes those non-secret values for you: it reads the literal `value:` entries
-from [`render.yaml`](render.yaml), derives `APP_ORIGIN` from the service's own URL, and PUTs each key separately, so a
-credential already on the service is never replaced. It needs `RENDER_API_KEY` (shell or `.env`), and Render does not
-deploy env changes by itself, so deploy afterwards.
+from [`render.yaml`](render.yaml), derives `APP_ORIGIN` from the service's own URL, and PUTs each key separately. Pass
+`--providers` to also sync provider credentials from project settings: only a key with a successful live check is
+written. Ollama, Deepgram, JSON2Video, Leonardo, Cloudflare (with its account id), ElevenLabs, Resend, Pexels, and
+Pixabay are checked against their account endpoints; a rejected, unreachable, or unvalidated key is skipped (EveryPixel
+has no cheap check), so it cannot replace a working value on Render. Provider values are always hidden. Without
+`--providers`, provider credentials on the service are never touched. It needs `RENDER_API_KEY` (shell or `.env`), and
+Render does not deploy env changes by itself, so deploy afterwards.
 
 Deliberately unset on this pass: `OLLAMA_API_KEY`, `DEEPGRAM_API_KEY`, `JSON2VIDEO_API_KEY`, `EVERYPIXEL_CLIENT_ID`,
 `EVERYPIXEL_SECRET_ID`, `LEONARDO_API_KEY`, `CLOUDFLARE_AI_API_TOKEN`. Those features stay disabled (`…_PROVIDER_DISABLED`)

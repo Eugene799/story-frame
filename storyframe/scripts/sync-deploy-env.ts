@@ -2,6 +2,11 @@ import { randomBytes } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { loadEnvFile } from "node:process";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import {
+  validateProviderKey,
+  type ProviderValidationStatus,
+} from "../server/provider-validation";
+export { validateProviderKey };
 
 /**
  * Push the deploy's non-secret environment onto a Render service.
@@ -30,11 +35,19 @@ import { fileURLToPath, pathToFileURL } from "node:url";
  * passed. An explicit key in project settings is always written; a 64-hex key is
  * normalized to base64 first.
  *
+ * `--providers` also syncs provider credentials from project settings, but only
+ * a key that passes a cheap live account check is written. Ollama, Deepgram,
+ * JSON2Video, Leonardo, Cloudflare (with its account id), ElevenLabs, Resend,
+ * Pexels, and Pixabay are checked; a rejected, unreachable, or unvalidated key
+ * is skipped (EveryPixel has no cheap check), so it cannot replace the working
+ * value already on Render. Provider values are always hidden.
+ *
  * `BILLING_PROVIDER=stripe` is refused unless both `STRIPE_SECRET_KEY` and
  * `STRIPE_WEBHOOK_SECRET` are already on the service (or in project settings for
  * a keyless dry run). The check runs before any write and never prints values.
  *
- * Exit codes: 0 every value set, 1 a write failed, 2 usage or configuration.
+ * Exit codes: 0 every value set, 1 a write failed or a provider key was skipped,
+ * 2 usage or configuration.
  */
 
 const RENDER_API = "https://api.render.com/v1";
@@ -136,6 +149,60 @@ export function normalizeTokenKey(raw: string): string {
 /** The app's loader requires exactly 32 bytes after base64 decoding. */
 export function isValidTokenKey(raw: string): boolean {
   return Buffer.from(normalizeTokenKey(raw), "base64").length === 32;
+}
+
+/** Provider credentials that `--providers` may write, in display order. */
+export const PROVIDER_KEYS = [
+  "OLLAMA_API_KEY",
+  "DEEPGRAM_API_KEY",
+  "JSON2VIDEO_API_KEY",
+  "LEONARDO_API_KEY",
+  "CLOUDFLARE_ACCOUNT_ID",
+  "CLOUDFLARE_AI_API_TOKEN",
+  "EVERYPIXEL_CLIENT_ID",
+  "EVERYPIXEL_SECRET_ID",
+  "PEXELS_API_KEY",
+  "PIXABAY_API_KEY",
+  "RESEND_API_KEY",
+  "ELEVENLABS_API_KEY",
+] as const;
+
+/** The legacy Cloudflare names the app still accepts, mapped to canonical keys. */
+const PROVIDER_ALIASES: Record<string, readonly string[]> = {
+  CLOUDFLARE_AI_API_TOKEN: ["CF_API_TOKEN"],
+};
+
+export type ProviderKeyStatus = ProviderValidationStatus;
+
+/** Every non-empty provider setting, canonicalized and in `PROVIDER_KEYS` order. */
+export function providerEntries(env: NodeJS.ProcessEnv): { key: string; value: string }[] {
+  return PROVIDER_KEYS.flatMap((key) => {
+    const names = [key, ...(PROVIDER_ALIASES[key] ?? [])];
+    const value = names.map((name) => env[name]?.trim()).find((candidate) => Boolean(candidate));
+    return value ? [{ key, value }] : [];
+  });
+}
+
+/**
+ * Splits provider entries into validated writes and keys that must be preserved.
+ * A rejection, timeout, 5xx, network error, or provider without a validator is
+ * skipped, so no unvalidated value can replace a working one.
+ */
+export function partitionProviderEntries(
+  entries: { key: string; value: string }[],
+  statuses: Readonly<Record<string, ProviderKeyStatus>>,
+): {
+  write: { key: string; value: string }[];
+  skipped: { key: string; status: ProviderKeyStatus }[];
+} {
+  const write: { key: string; value: string }[] = [];
+  const skipped: { key: string; status: ProviderKeyStatus }[] = [];
+  for (const entry of entries) {
+    const status = statuses[entry.key] ?? "unverified";
+    if (status === "working") write.push(entry);
+    else skipped.push({ key: entry.key, status });
+  }
+  return { write, skipped };
 }
 
 export type TokenKeyPlan =
@@ -286,7 +353,7 @@ async function main(): Promise<void> {
 
   if (process.argv.includes("--help") || process.argv.includes("-h")) {
     console.log(
-      "usage: npm run deploy:env -- --service <srv-id> [--origin https://<host>] [--youtube [--generate-token-key] [--force]] [--dry-run]",
+      "usage: npm run deploy:env -- --service <srv-id> [--origin https://<host>] [--youtube [--generate-token-key] [--force]] [--providers] [--dry-run]",
     );
     return;
   }
@@ -297,6 +364,7 @@ async function main(): Promise<void> {
   const youtube = process.argv.includes("--youtube");
   const generateTokenKey = process.argv.includes("--generate-token-key");
   const force = process.argv.includes("--force");
+  const providers = process.argv.includes("--providers");
   const requestedOrigin = arg("origin");
   if ((generateTokenKey || force) && !youtube) {
     console.error("SKIP  --generate-token-key and --force only apply with --youtube; nothing was written.");
@@ -415,18 +483,48 @@ async function main(): Promise<void> {
       console.log("GEN   YOUTUBE_TOKEN_ENCRYPTION_KEY (32 random bytes; value hidden)");
     }
   }
-  const plan = [...buildPlan(deploy.values, origin), ...secrets];
+  const providerEntriesToSync = providers ? providerEntries(process.env) : [];
+  const providerStatuses: Record<string, ProviderKeyStatus> = Object.fromEntries(
+    await Promise.all(
+      providerEntriesToSync.map(async (entry) => [
+        entry.key,
+        await validateProviderKey(entry.key, entry.value, { env: process.env }),
+      ] as const),
+    ),
+  );
+  const partitionedProviders = partitionProviderEntries(providerEntriesToSync, providerStatuses);
+  for (const entry of providerEntriesToSync) hidden.add(entry.key);
+  for (const skipped of partitionedProviders.skipped) {
+    const reason =
+      skipped.status === "invalid"
+        ? "provider rejected the key"
+        : skipped.status === "unknown"
+          ? "could not verify the key"
+          : "no live validation is available";
+    console.log(`SKIP  ${skipped.key} (${reason}; existing Render value preserved)`);
+  }
+  const plan = [...buildPlan(deploy.values, origin), ...secrets, ...partitionedProviders.write];
 
+  const providerWriteKeys = new Set(partitionedProviders.write.map((entry) => entry.key));
+  const untouchedDashboardKeys = deploy.dashboardKeys.filter(
+    (key) => !providerWriteKeys.has(key),
+  ).length;
   console.log(`StoryFrame deploy env for ${serviceId}`);
-  console.log(`PASS  ${Object.keys(deploy.values).length} non-secret values from render.yaml; ${deploy.dashboardKeys.length} keys left alone`);
+  console.log(`PASS  ${Object.keys(deploy.values).length} non-secret values from render.yaml; ${untouchedDashboardKeys} keys left alone`);
   if (stripeGuard) {
     console.log(
       `PASS  Stripe billing secrets present ${stripeGuard === "service" ? "on the service" : "in project settings"}`,
     );
   }
   if (youtube) console.log(`PASS  ${secrets.length} YOUTUBE_* values from project settings (values hidden)`);
+  if (providers) {
+    console.log(
+      `PASS  ${partitionedProviders.write.length} provider values validated; ${partitionedProviders.skipped.length} skipped (unvalidated or rejected)`,
+    );
+  }
   if (dryRun) {
     for (const entry of plan) console.log(`PLAN  ${label(entry, hidden)}`);
+    if (partitionedProviders.skipped.length > 0) process.exitCode = 1;
     return;
   }
 
@@ -450,7 +548,7 @@ async function main(): Promise<void> {
   const failed = results.filter((result) => !result.ok).length;
   console.log(`\n${results.length - failed}/${results.length} values synced`);
   console.log("Render does not deploy env changes on its own: deploy the service to apply them.");
-  process.exitCode = failed === 0 ? 0 : 1;
+  process.exitCode = failed === 0 && partitionedProviders.skipped.length === 0 ? 0 : 1;
 }
 
 if (process.argv[1] !== undefined && pathToFileURL(process.argv[1]).href === import.meta.url) {

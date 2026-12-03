@@ -59,6 +59,18 @@ describe("local Phase 17 launch audit", () => {
     expect(JSON.parse(text)).toEqual({
       ok: true,
       ready: { auth: true, ledger: true, storage: true },
+      providers: {
+        ollama: "present",
+        deepgram: "missing",
+        json2video: "missing",
+        leonardo: "missing",
+        cloudflare: "missing",
+        elevenlabs: "missing",
+        resend: "missing",
+        everypixel: "missing",
+        pexels: "missing",
+        pixabay: "missing",
+      },
     });
     expect(text).not.toContain(FAKE_KEY);
     expect(text).not.toContain(SERVICE_ROLE_KEY);

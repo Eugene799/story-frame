@@ -9,10 +9,13 @@ import {
   normalizeOrigin,
   normalizeTokenKey,
   parseDeployEnv,
+  partitionProviderEntries,
   planTokenKey,
+  providerEntries,
   serviceEnvValue,
   serviceOrigin,
   syncEnvVars,
+  validateProviderKey,
   youtubeEntries,
 } from "../scripts/sync-deploy-env";
 
@@ -304,6 +307,272 @@ describe("deploy env CLI", () => {
         apiBase: "https://api.test/v1",
       }),
     ).rejects.toThrow(/401/);
+  });
+});
+
+describe("provider key validation", () => {
+  it("validates Leonardo and treats an unreachable check as unknown", async () => {
+    const valid = fetchRecorder(() => new Response("{}", { status: 200 }));
+    expect(
+      await validateProviderKey("LEONARDO_API_KEY", "leo-secret", {
+        fetchImpl: valid.fetchImpl,
+        apiBase: "https://leonardo.test/v1",
+      }),
+    ).toBe("working");
+    expect(valid.calls[0]?.url).toBe("https://leonardo.test/v1/me");
+    expect(new Headers(valid.calls[0]?.init.headers ?? {}).get("authorization")).toBe(
+      "Bearer leo-secret",
+    );
+
+    const invalid = fetchRecorder(() => new Response("{}", { status: 401 }));
+    expect(
+      await validateProviderKey("LEONARDO_API_KEY", "leo-secret", {
+        fetchImpl: invalid.fetchImpl,
+        apiBase: "https://leonardo.test/v1",
+      }),
+    ).toBe("invalid");
+
+    const unknown = fetchRecorder(() => new Response("{}", { status: 500 }));
+    expect(
+      await validateProviderKey("LEONARDO_API_KEY", "leo-secret", {
+        fetchImpl: unknown.fetchImpl,
+        apiBase: "https://leonardo.test/v1",
+      }),
+    ).toBe("unknown");
+
+    const offline = (async () => {
+      throw new Error("network down");
+    }) as typeof fetch;
+    expect(
+      await validateProviderKey("LEONARDO_API_KEY", "leo-secret", {
+        fetchImpl: offline,
+        apiBase: "https://leonardo.test/v1",
+      }),
+    ).toBe("unknown");
+
+    expect(await validateProviderKey("EVERYPIXEL_CLIENT_ID", "everypixel-id")).toBe(
+      "unverified",
+    );
+    expect(await validateProviderKey("EVERYPIXEL_SECRET_ID", "everypixel-secret")).toBe(
+      "unverified",
+    );
+  });
+
+  it("validates the providers with a cheap account endpoint", async () => {
+    const ok = fetchRecorder(() => new Response("{}", { status: 200 }));
+    const base = "https://provider.test";
+
+    expect(
+      await validateProviderKey("OLLAMA_API_KEY", "ollama-secret", {
+        fetchImpl: ok.fetchImpl,
+        apiBase: base,
+      }),
+    ).toBe("working");
+    expect(ok.calls.at(-1)?.url).toBe(`${base}/api/balance`);
+    expect(new Headers(ok.calls.at(-1)?.init.headers ?? {}).get("authorization")).toBe(
+      "Bearer ollama-secret",
+    );
+
+    expect(
+      await validateProviderKey("DEEPGRAM_API_KEY", "dg-secret", {
+        fetchImpl: ok.fetchImpl,
+        apiBase: base,
+      }),
+    ).toBe("working");
+    expect(ok.calls.at(-1)?.url).toBe(`${base}/v1/auth/token`);
+    expect(new Headers(ok.calls.at(-1)?.init.headers ?? {}).get("authorization")).toBe(
+      "Token dg-secret",
+    );
+
+    const deepgramScoped = fetchRecorder(() => new Response("{}", { status: 403 }));
+    expect(
+      await validateProviderKey("DEEPGRAM_API_KEY", "dg-secret", {
+        fetchImpl: deepgramScoped.fetchImpl,
+        apiBase: base,
+      }),
+    ).toBe("unknown");
+
+    expect(
+      await validateProviderKey("JSON2VIDEO_API_KEY", "j2v-secret", {
+        fetchImpl: ok.fetchImpl,
+        apiBase: base,
+      }),
+    ).toBe("working");
+    expect(ok.calls.at(-1)?.url).toBe(`${base}/v2/movies`);
+
+    const json2VideoQuota = fetchRecorder(() => new Response("{}", { status: 401 }));
+    expect(
+      await validateProviderKey("JSON2VIDEO_API_KEY", "j2v-secret", {
+        fetchImpl: json2VideoQuota.fetchImpl,
+        apiBase: base,
+      }),
+    ).toBe("unknown");
+
+    expect(
+      await validateProviderKey("ELEVENLABS_API_KEY", "el-secret", {
+        fetchImpl: ok.fetchImpl,
+        apiBase: base,
+      }),
+    ).toBe("working");
+    expect(new Headers(ok.calls.at(-1)?.init.headers ?? {}).get("xi-api-key")).toBe(
+      "el-secret",
+    );
+
+    const elevenLabsScoped = fetchRecorder(() => new Response("{}", { status: 403 }));
+    expect(
+      await validateProviderKey("ELEVENLABS_API_KEY", "el-secret", {
+        fetchImpl: elevenLabsScoped.fetchImpl,
+        apiBase: base,
+      }),
+    ).toBe("unknown");
+
+    expect(
+      await validateProviderKey("PEXELS_API_KEY", "px-secret", {
+        fetchImpl: ok.fetchImpl,
+        apiBase: base,
+      }),
+    ).toBe("working");
+    expect(ok.calls.at(-1)?.url).toBe(`${base}/v1/curated?per_page=1`);
+
+    expect(
+      await validateProviderKey("PIXABAY_API_KEY", "pb-secret", {
+        fetchImpl: ok.fetchImpl,
+        apiBase: base,
+      }),
+    ).toBe("working");
+    expect(ok.calls.at(-1)?.url).toBe(`${base}/?key=pb-secret&q=test&per_page=3&safesearch=true`);
+
+    const pixabayRateLimited = fetchRecorder(() => new Response("{}", { status: 429 }));
+    expect(
+      await validateProviderKey("PIXABAY_API_KEY", "pb-secret", {
+        fetchImpl: pixabayRateLimited.fetchImpl,
+        apiBase: base,
+      }),
+    ).toBe("unknown");
+
+    const restricted = fetchRecorder(
+      () => new Response(JSON.stringify({ name: "restricted_api_key" }), { status: 401 }),
+    );
+    expect(
+      await validateProviderKey("RESEND_API_KEY", "rs-secret", {
+        fetchImpl: restricted.fetchImpl,
+        apiBase: base,
+      }),
+    ).toBe("working");
+
+    const rejected = fetchRecorder(() => new Response("{}", { status: 401 }));
+    expect(
+      await validateProviderKey("DEEPGRAM_API_KEY", "dg-secret", {
+        fetchImpl: rejected.fetchImpl,
+        apiBase: base,
+      }),
+    ).toBe("invalid");
+
+    const pixabayRejected = fetchRecorder(() => new Response("{}", { status: 400 }));
+    expect(
+      await validateProviderKey("PIXABAY_API_KEY", "pb-secret", {
+        fetchImpl: pixabayRejected.fetchImpl,
+        apiBase: base,
+      }),
+    ).toBe("invalid");
+  });
+
+  it("validates the Cloudflare token and treats its account id as part of the pair", async () => {
+    const recorder = fetchRecorder(() => new Response("{}", { status: 200 }));
+    expect(
+      await validateProviderKey("CLOUDFLARE_AI_API_TOKEN", "cf-secret", {
+        env: { CLOUDFLARE_ACCOUNT_ID: "acct-1" },
+        fetchImpl: recorder.fetchImpl,
+        apiBase: "https://cf.test",
+      }),
+    ).toBe("working");
+    expect(recorder.calls.map((call) => call.url)).toEqual([
+      "https://cf.test/user/tokens/verify",
+      "https://cf.test/accounts/acct-1/tokens/verify",
+    ]);
+
+    expect(
+      await validateProviderKey("CLOUDFLARE_ACCOUNT_ID", "acct-1", {
+        env: { CLOUDFLARE_AI_API_TOKEN: "cf-secret" },
+        fetchImpl: recorder.fetchImpl,
+        apiBase: "https://cf.test",
+      }),
+    ).toBe("working");
+
+    const userOnly = fetchRecorder((url) =>
+      url.includes("/user/tokens/verify")
+        ? new Response("{}", { status: 200 })
+        : new Response("", { status: 401 }),
+    );
+    expect(
+      await validateProviderKey("CLOUDFLARE_ACCOUNT_ID", "acct-1", {
+        env: { CLOUDFLARE_AI_API_TOKEN: "cf-secret" },
+        fetchImpl: userOnly.fetchImpl,
+        apiBase: "https://cf.test",
+      }),
+    ).toBe("unverified");
+
+    expect(
+      await validateProviderKey("CLOUDFLARE_ACCOUNT_ID", "acct-1", {
+        env: {},
+        fetchImpl: recorder.fetchImpl,
+        apiBase: "https://cf.test",
+      }),
+    ).toBe("unverified");
+  });
+
+  it("writes only a key with a successful live check", () => {
+    expect(
+      partitionProviderEntries(
+        [
+          { key: "LEONARDO_API_KEY", value: "leo" },
+          { key: "DEEPGRAM_API_KEY", value: "dg" },
+          { key: "PEXELS_API_KEY", value: "px" },
+        ],
+        {
+          LEONARDO_API_KEY: "invalid",
+          DEEPGRAM_API_KEY: "unknown",
+          PEXELS_API_KEY: "unverified",
+        },
+      ),
+    ).toEqual({
+      write: [],
+      skipped: [
+        { key: "LEONARDO_API_KEY", status: "invalid" },
+        { key: "DEEPGRAM_API_KEY", status: "unknown" },
+        { key: "PEXELS_API_KEY", status: "unverified" },
+      ],
+    });
+
+    expect(
+      partitionProviderEntries(
+        [
+          { key: "LEONARDO_API_KEY", value: "leo" },
+          { key: "DEEPGRAM_API_KEY", value: "dg" },
+        ],
+        { LEONARDO_API_KEY: "working", DEEPGRAM_API_KEY: "unverified" },
+      ),
+    ).toEqual({
+      write: [{ key: "LEONARDO_API_KEY", value: "leo" }],
+      skipped: [{ key: "DEEPGRAM_API_KEY", status: "unverified" }],
+    });
+  });
+
+  it("canonicalizes provider settings and ignores empty ones", () => {
+    expect(
+      providerEntries({
+        CF_API_TOKEN: "cf-secret",
+        CLOUDFLARE_ACCOUNT_ID: "acct",
+        LEONARDO_API_KEY: "  leo  ",
+        DEEPGRAM_API_KEY: " ",
+        OLLAMA_API_KEY: "ollama",
+      }),
+    ).toEqual([
+      { key: "OLLAMA_API_KEY", value: "ollama" },
+      { key: "LEONARDO_API_KEY", value: "leo" },
+      { key: "CLOUDFLARE_ACCOUNT_ID", value: "acct" },
+      { key: "CLOUDFLARE_AI_API_TOKEN", value: "cf-secret" },
+    ]);
   });
 });
 
