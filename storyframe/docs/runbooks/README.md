@@ -47,4 +47,5 @@ npm test
 npm run verify:local-gates
 npm run verify:load -- --help
 npm run preflight:deploy
+GH_TOKEN=<token> npm run check:runbook -- https://storyframe-nse9.onrender.com
 ```

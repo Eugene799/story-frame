@@ -85,6 +85,55 @@ export function isDocumentationPath(path: string): boolean {
   return /(^|\/)docs\//.test(path) || /\.mdx?$/i.test(path);
 }
 
+/** `git remote get-url origin` -> `owner/repo` for a GitHub remote. */
+export function repoSlugFromUrl(remoteUrl: string): string | null {
+  const match = /github\.com[:/]([^/\s]+)\/([^/\s]+?)(?:\.git)?\/?$/.exec(remoteUrl.trim());
+  return match ? `${match[1]}/${match[2]}` : null;
+}
+
+const COMMIT_LINE = /^\|\s*Deployed commit\s*\|.*\|[ \t]*$/m;
+const DEPLOY_LINE = /^\|\s*Last deploy\s*\|.*\|[ \t]*$/m;
+
+export type RowWrite = {
+  markdown: string;
+  replaced: string[];
+  missing: string[];
+};
+
+/**
+ * Replace the hosted-settings rows with the supplied Markdown rows. Every other
+ * line is left byte-for-byte alone, and a row the document does not contain is
+ * reported instead of inserted, so `--fix` cannot silently reshape the table.
+ */
+export function applySuggestedRows(markdown: string, rows: string[]): RowWrite {
+  let next = markdown;
+  const replaced: string[] = [];
+  const missing: string[] = [];
+
+  const commitRow = rows.find((row) => /^\|\s*Deployed commit\s*\|/.test(row));
+  const deployRow = rows.find((row) => /^\|\s*Last deploy\s*\|/.test(row));
+
+  if (commitRow) {
+    if (COMMIT_LINE.test(next)) {
+      next = next.replace(COMMIT_LINE, () => commitRow);
+      replaced.push("Deployed commit");
+    } else {
+      missing.push("Deployed commit");
+    }
+  }
+
+  if (deployRow) {
+    if (DEPLOY_LINE.test(next)) {
+      next = next.replace(DEPLOY_LINE, () => deployRow);
+      replaced.push("Last deploy");
+    } else {
+      missing.push("Last deploy");
+    }
+  }
+
+  return { markdown: next, replaced, missing };
+}
+
 function isoSeconds(value: string | null): string {
   if (!value) return "unknown";
   const parsed = new Date(value);

@@ -1,9 +1,11 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import {
+  applySuggestedRows,
   compareBaseline,
   isDocumentationPath,
   parseRecordedBaseline,
+  repoSlugFromUrl,
   sameCommit,
   suggestedRows,
   type LiveBaseline,
@@ -176,5 +178,58 @@ describe("suggested rows", () => {
 
   it("omits the deploy row when no deploy is known", () => {
     expect(suggestedRows({ commit: "8442ca6" })).toEqual(["| Deployed commit | `8442ca6` |"]);
+  });
+});
+
+describe("repository slug", () => {
+  it("reads an https remote", () => {
+    expect(repoSlugFromUrl("https://github.com/Eugene799/story-frame.git")).toBe(
+      "Eugene799/story-frame",
+    );
+  });
+
+  it("reads an ssh remote", () => {
+    expect(repoSlugFromUrl("git@github.com:Eugene799/story-frame.git")).toBe(
+      "Eugene799/story-frame",
+    );
+  });
+
+  it("rejects a remote that is not on GitHub", () => {
+    expect(repoSlugFromUrl("https://gitlab.com/Eugene799/story-frame.git")).toBeNull();
+  });
+});
+
+describe("--fix row rewriting", () => {
+  const rows = [
+    "| Deployed commit | `46999994e67dd079a014ab8ee1314086cbcdbdef` |",
+    "| Last deploy | `dep-dc8io4kipgvc73c2lthg`, created `2026-12-03T08:45:06Z`, live `08:46:15Z` |",
+  ];
+
+  it("rewrites both rows and leaves every other line alone", () => {
+    const result = applySuggestedRows(runbook, rows);
+    expect(result.missing).toEqual([]);
+    expect(result.replaced).toEqual(["Deployed commit", "Last deploy"]);
+    expect(result.markdown).toContain(rows[0]);
+    expect(result.markdown).toContain(rows[1]);
+    expect(parseRecordedBaseline(result.markdown)).toEqual({
+      commit: "46999994e67dd079a014ab8ee1314086cbcdbdef",
+      deployId: "dep-dc8io4kipgvc73c2lthg",
+    });
+    // The prose around the table is untouched.
+    expect(result.markdown).toContain("The `Deployed commit` and `Last deploy` rows are the **recorded baseline**");
+    expect(result.markdown.split("\n").length).toBe(runbook.split("\n").length);
+  });
+
+  it("is idempotent", () => {
+    const once = applySuggestedRows(runbook, rows).markdown;
+    expect(applySuggestedRows(once, rows).markdown).toBe(once);
+  });
+
+  it("reports a row the document does not contain instead of inserting it", () => {
+    const withoutDeploy = "| Deployed commit | `8442ca6` |\n";
+    const result = applySuggestedRows(withoutDeploy, rows);
+    expect(result.replaced).toEqual(["Deployed commit"]);
+    expect(result.missing).toEqual(["Last deploy"]);
+    expect(result.markdown).not.toContain("Last deploy");
   });
 });
