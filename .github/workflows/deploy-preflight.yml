@@ -11,6 +11,10 @@ name: Deploy preflight
 #
 # `workflow_run` only fires when this file is present on the repository's
 # default branch. Until then, use the manual dispatch below.
+#
+# A failed verification opens (or comments on) an issue for the commit, because
+# nobody watches the Actions tab for a post-deploy job that no longer gates the
+# deploy.
 on:
   workflow_run:
     workflows: ["CI"]
@@ -25,6 +29,7 @@ on:
 
 permissions:
   contents: read
+  issues: write
 
 concurrency:
   group: deploy-preflight-${{ github.event.workflow_run.head_sha || inputs.commit }}
@@ -45,6 +50,10 @@ jobs:
     env:
       PREFLIGHT_ORIGIN: ${{ vars.APP_ORIGIN || 'https://storyframe-nse9.onrender.com' }}
       EXPECTED_COMMIT: ${{ github.event.workflow_run.head_sha || inputs.commit }}
+      # Lets the runbook check prove that a newer live commit is documentation
+      # only, instead of failing on the docs deploy that keeps the table fresh.
+      GITHUB_TOKEN: ${{ github.token }}
+      GITHUB_REPOSITORY: ${{ github.repository }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -71,9 +80,13 @@ jobs:
             sleep 10
           done
       - name: Run the deploy preflight
+        id: preflight
         run: |
           set -o pipefail
           npm run preflight:deploy -- "$PREFLIGHT_ORIGIN" | tee preflight.log
+      - name: Check the release runbook against the live deploy
+        id: runbook
+        run: npm run check:runbook -- "$PREFLIGHT_ORIGIN"
       - name: Upload the preflight log
         if: always()
         uses: actions/upload-artifact@v4
@@ -82,3 +95,32 @@ jobs:
           path: storyframe/preflight.log
           if-no-files-found: ignore
           retention-days: 14
+      - name: File an issue instead of failing silently
+        if: failure()
+        env:
+          PREFLIGHT_RESULT: ${{ steps.preflight.outcome || 'skipped' }}
+          RUNBOOK_RESULT: ${{ steps.runbook.outcome || 'skipped' }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          sha="${EXPECTED_COMMIT:-unknown}"
+          short="${sha:0:7}"
+          export TITLE="Post-deploy verification failed for ${short}"
+          run_url="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+          body="$(printf '%s\n' \
+            "The post-deploy verification of \`${sha}\` failed." \
+            "" \
+            "- Run: ${run_url}" \
+            "- Deploy preflight: ${PREFLIGHT_RESULT}" \
+            "- Release runbook check: ${RUNBOOK_RESULT}" \
+            "" \
+            "The commit is still live: the preflight verifies a deploy, it does not gate one. Fix the cause, or update the hosted-settings table in \`storyframe/docs/runbooks/release.md\` when only the record is stale, then re-run the workflow.")"
+          existing="$(gh issue list --state open --limit 100 --json number,title \
+            --jq '.[] | "\(.number)\t\(.title)"' \
+            | awk -F '\t' -v title="$TITLE" '$2 == title { print $1; exit }' || true)"
+          if [ -n "${existing:-}" ]; then
+            gh issue comment "$existing" --body "$body"
+            echo "Commented on issue #${existing}."
+          else
+            gh issue create --title "$TITLE" --body "$body"
+          fi
