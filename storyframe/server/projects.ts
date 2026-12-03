@@ -2,7 +2,9 @@ import { ApiError } from "./api-error";
 import { defaultBriefFor } from "../shared/project-defaults";
 import { sceneFingerprint } from "../shared/scene-fingerprint";
 import {
+  BRIEF_ABSOLUTE_MAX_SECONDS,
   PROJECT_SCHEMA_VERSION,
+  maximumBriefSeconds,
   minimumBriefSeconds,
   type BriefFormat,
   type BriefMode,
@@ -44,7 +46,7 @@ export const PROJECT_LIMITS = {
   briefPresetChars: 80,
   storyNoteChars: 8000,
   targetDurationMin: 5,
-  targetDurationMax: 3600,
+  targetDurationMax: BRIEF_ABSOLUTE_MAX_SECONDS,
   planningBudgetMaxUsd: 10_000,
 } as const;
 
@@ -190,6 +192,9 @@ function parseBrief(value: unknown): ProjectBrief {
   if (typeof format !== "string" || !BRIEF_FORMATS.includes(format as BriefFormat)) {
     throw new ApiError(400, "INVALID_PROJECT", "document.brief.format must be short or long.");
   }
+  // Read the generic field bound, then clamp: a stored short-form brief from a
+  // wider plan stays readable and is normalized to the 60-second cap, exactly
+  // as a below-floor value is raised.
   const targetDurationSeconds = readBoundedNumber(
     value.targetDurationSeconds,
     "document.brief.targetDurationSeconds",
@@ -204,7 +209,10 @@ function parseBrief(value: unknown): ProjectBrief {
     goal: readBoundedText(value.goal, "document.brief.goal", PROJECT_LIMITS.briefGoalChars, true),
     mode: mode as BriefMode,
     format: format as BriefFormat,
-    targetDurationSeconds: Math.max(minimumBriefSeconds(format as BriefFormat), targetDurationSeconds),
+    targetDurationSeconds: Math.min(
+      maximumBriefSeconds(format as BriefFormat),
+      Math.max(minimumBriefSeconds(format as BriefFormat), targetDurationSeconds),
+    ),
     tone: readBoundedText(value.tone, "document.brief.tone", PROJECT_LIMITS.briefToneChars, true),
     preset: readBoundedText(value.preset, "document.brief.preset", PROJECT_LIMITS.briefPresetChars, true),
     voicePreference: voice as VoicePreference,

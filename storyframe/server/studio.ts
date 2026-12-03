@@ -35,6 +35,7 @@ import type {
   TeamRole,
 } from "../shared/studio-contract";
 import {
+  maximumBriefSeconds,
   minimumBriefSeconds,
   type ProjectDocumentV2,
   type ProjectRecord,
@@ -159,14 +160,17 @@ function defaultPreferences(): DiscoveryPreferences {
 }
 
 function storedPreferencesFrom(value: unknown): DiscoveryPreferences {
-  // Preferences saved before the 60-second floor may still hold a shorter
-  // value. Normalize that single field on read; writes still reject it.
-  if (
-    isRecord(value) &&
-    typeof value.shortFormDurationSeconds === "number" &&
-    value.shortFormDurationSeconds < SHORT_FORM_MIN_SECONDS
-  ) {
-    return preferencesFrom({ ...value, shortFormDurationSeconds: SHORT_FORM_MIN_SECONDS });
+  // Preferences saved on a wider plan may still hold a short-form value outside
+  // the current 60-second range. Normalize that single field on read; writes
+  // still reject it.
+  if (isRecord(value) && typeof value.shortFormDurationSeconds === "number") {
+    const clamped = Math.min(
+      SHORT_FORM_MAX_SECONDS,
+      Math.max(SHORT_FORM_MIN_SECONDS, value.shortFormDurationSeconds),
+    );
+    if (clamped !== value.shortFormDurationSeconds) {
+      return preferencesFrom({ ...value, shortFormDurationSeconds: clamped });
+    }
   }
   return preferencesFrom(value);
 }
@@ -861,9 +865,14 @@ export function createStudioService(input: {
     const ideaFormat: DiscoveryFormat = row.data.format === "long" ? "long" : "short";
     const document = emptyDocument("story", ideaFormat);
     const requestedDuration = integer(row.data.durationSeconds, "idea.durationSeconds", 15, 3600);
-    // New projects start at their format's floor. An idea that is already
-    // linked to a project was returned above and is never rewritten.
-    const duration = Math.max(minimumBriefSeconds(ideaFormat), requestedDuration);
+    // New projects start at their format's floor. An idea created before a
+    // tighter plan may be longer than the brief allows, so clamp it to both
+    // bounds instead of refusing the conversion. A linked project is returned
+    // above and is never rewritten.
+    const duration = Math.min(
+      maximumBriefSeconds(ideaFormat),
+      Math.max(minimumBriefSeconds(ideaFormat), requestedDuration),
+    );
     document.summary = optionalText(row.data.angle, "idea.angle", 1000);
     document.brief = {
       ...defaultBriefFor("story"),

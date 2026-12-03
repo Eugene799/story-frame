@@ -36,7 +36,7 @@ describe("BriefPanel fiction notes", () => {
     expect(onChange).not.toHaveBeenCalled();
   });
 
-  it("clamps short-form and long-form durations to their floors", () => {
+  it("clamps short-form briefs to the 60-second cap and long-form briefs to their floor", () => {
     const short = briefFixture({ format: "short", targetDurationSeconds: 60 });
     const onChange = vi.fn();
     const first = render(
@@ -44,8 +44,15 @@ describe("BriefPanel fiction notes", () => {
     );
 
     expect(screen.getByLabelText("Target duration (seconds)")).toHaveAttribute("min", "60");
+    expect(screen.getByLabelText("Target duration (seconds)")).toHaveAttribute("max", "60");
     fireEvent.change(screen.getByLabelText("Target duration (seconds)"), {
       target: { value: "45" },
+    });
+    expect(onChange).toHaveBeenLastCalledWith({ ...short, targetDurationSeconds: 60 });
+
+    // A short-form brief cannot target a movie the plan cannot render.
+    fireEvent.change(screen.getByLabelText("Target duration (seconds)"), {
+      target: { value: "120" },
     });
     expect(onChange).toHaveBeenLastCalledWith({ ...short, targetDurationSeconds: 60 });
 
@@ -62,13 +69,19 @@ describe("BriefPanel fiction notes", () => {
     render(<BriefPanel brief={long} onChange={onLongChange} onStoryNotesChange={vi.fn()} />);
 
     expect(screen.getByLabelText("Target duration (seconds)")).toHaveAttribute("min", "120");
+    expect(screen.getByLabelText("Target duration (seconds)")).toHaveAttribute("max", "3600");
     fireEvent.change(screen.getByLabelText("Target duration (seconds)"), {
       target: { value: "30" },
     });
     expect(onLongChange).toHaveBeenLastCalledWith({ ...long, targetDurationSeconds: 120 });
 
+    // Switching a 120-second long brief to short form must respect the cap.
     fireEvent.change(screen.getByLabelText("Format"), { target: { value: "short" } });
-    expect(onLongChange).toHaveBeenLastCalledWith({ ...long, format: "short" });
+    expect(onLongChange).toHaveBeenLastCalledWith({
+      ...long,
+      format: "short",
+      targetDurationSeconds: 60,
+    });
   });
 
   it("keeps the fiction-only notes out of a factual brief", () => {

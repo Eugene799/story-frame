@@ -1,4 +1,5 @@
 import {
+  maximumBriefSeconds,
   minimumBriefSeconds,
   type BriefFormat,
   type BriefMode,
@@ -41,6 +42,7 @@ const STORY_NOTE_FIELDS: {
 export function BriefPanel({ brief, storyNotes, onChange, onStoryNotesChange }: BriefPanelProps) {
   const notes = storyNotes ?? EMPTY_STORY_NOTES;
   const minimumSeconds = minimumBriefSeconds(brief.format);
+  const maximumSeconds = maximumBriefSeconds(brief.format);
   function text(key: "topic" | "audience" | "goal" | "tone" | "preset", value: string) {
     onChange({ ...brief, [key]: value });
   }
@@ -113,15 +115,21 @@ export function BriefPanel({ brief, storyNotes, onChange, onStoryNotesChange }: 
               onChange({
                 ...brief,
                 format,
-                targetDurationSeconds: Math.max(minimumBriefSeconds(format), brief.targetDurationSeconds),
+                targetDurationSeconds: Math.min(
+                  maximumBriefSeconds(format),
+                  Math.max(minimumBriefSeconds(format), brief.targetDurationSeconds),
+                ),
               });
             }}
           >
-            <option value="short">Short form (60s minimum)</option>
+            <option value="short">Short form (60s)</option>
             <option value="long">Long form (120s minimum)</option>
           </select>
         </label>
-        <p className="hint field-wide">Short-form briefs cannot be saved below 60 seconds; long-form briefs cannot be saved below 120 seconds.</p>
+        <p className="hint field-wide">
+          Short-form briefs are capped at 60 seconds, the most one movie can render on this plan; long-form briefs
+          cannot be saved below 120 seconds.
+        </p>
 
         <label className="field" htmlFor="brief-duration">
           <span className="field-label">Target duration (seconds)</span>
@@ -129,15 +137,15 @@ export function BriefPanel({ brief, storyNotes, onChange, onStoryNotesChange }: 
             id="brief-duration"
             type="number"
             min={minimumSeconds}
-            max={3600}
+            max={maximumSeconds}
             step={1}
             value={brief.targetDurationSeconds}
             onChange={(event) =>
               onChange({
                 ...brief,
-                targetDurationSeconds: Math.max(
-                  minimumSeconds,
-                  Math.floor(event.target.valueAsNumber || minimumSeconds),
+                targetDurationSeconds: Math.min(
+                  maximumSeconds,
+                  Math.max(minimumSeconds, Math.floor(event.target.valueAsNumber || minimumSeconds)),
                 ),
               })
             }

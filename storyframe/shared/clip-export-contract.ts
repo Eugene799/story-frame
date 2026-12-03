@@ -18,7 +18,11 @@ import type {
 export const CLIP_EXPORT_SCHEMA_VERSION = 1;
 export const CLIP_EXPORT_MAX_BATCH = 3;
 export const CLIP_EXPORT_MIN_SECONDS = 2;
-export const CLIP_EXPORT_MAX_SECONDS = 90;
+/**
+ * One rendered clip is one JSON2Video movie, so the free plan's 60-second
+ * per-movie ceiling bounds it as well. Raise this with the plan.
+ */
+export const CLIP_EXPORT_MAX_SECONDS = 60;
 export const CLIP_EXPORT_MAX_CAPTION_CHARS = 2 * 1024 * 1024;
 
 export const CLIP_EXPORT_FRAMINGS = [

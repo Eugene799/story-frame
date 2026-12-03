@@ -245,6 +245,18 @@ describe("studio fake expansion", () => {
     expect(body.preferences.shortFormDurationSeconds).toBe(60);
   });
 
+  it("caps a short-form preference at the 60-second movie limit", async () => {
+    const tooLong = await apiRequest(app.url, "/api/studio/preferences", {
+      method: "PUT",
+      body: JSON.stringify({ ...PREFERENCES, shortFormDurationSeconds: 61 }),
+    });
+    expect(tooLong.status).toBe(400);
+    expect(await tooLong.json()).toMatchObject({
+      ok: false,
+      error: { code: "INVALID_STUDIO_INPUT" },
+    });
+  });
+
   it("loads a stored 45-second preference as the 60-second floor", async () => {
     const stamp = new Date().toISOString();
     app.supabase.studioRecords.push({
@@ -272,6 +284,30 @@ describe("studio fake expansion", () => {
     const stored = app.supabase.studioRecords.find((record) => record.kind === "preference");
     const storedPreferences = (stored!.data as { preferences: DiscoveryPreferences }).preferences;
     expect(storedPreferences.shortFormDurationSeconds).toBe(45);
+  });
+
+  it("loads a stored 180-second preference as the 60-second cap", async () => {
+    const stamp = new Date().toISOString();
+    app.supabase.studioRecords.push({
+      id: randomUUID(),
+      owner_id: USER_A.id,
+      kind: "preference",
+      record_key: "default",
+      data: { preferences: { ...PREFERENCES, shortFormDurationSeconds: 180 } },
+      version: 1,
+      created_at: stamp,
+      updated_at: stamp,
+    });
+
+    const loaded = await apiRequest(app.url, "/api/studio/preferences");
+    expect(loaded.status).toBe(200);
+    const body = (await loaded.json()) as { preferences: DiscoveryPreferences };
+    expect(body.preferences.shortFormDurationSeconds).toBe(60);
+
+    // Reading must not rewrite the stored row either.
+    const stored = app.supabase.studioRecords.find((record) => record.kind === "preference");
+    const storedPreferences = (stored!.data as { preferences: DiscoveryPreferences }).preferences;
+    expect(storedPreferences.shortFormDurationSeconds).toBe(180);
   });
 
   it("does not present a complete legacy batch generated below the 60-second floor", async () => {
@@ -441,6 +477,17 @@ describe("studio fake expansion", () => {
     expect(shortProject.document.brief.targetDurationSeconds).toBe(60);
     expect(
       shortProject.document.scenes.reduce((sum, scene) => sum + scene.durationSeconds, 0),
+    ).toBeCloseTo(60, 5);
+
+    // A short idea created on a wider plan is clamped instead of producing a
+    // project whose brief the render gate would refuse.
+    const cappedId = seedIdea("short", 120, "Over-cap short idea");
+    const cappedResponse = await apiRequest(app.url, `/api/studio/ideas/${cappedId}/project`, { method: "POST" });
+    expect(cappedResponse.status).toBe(201);
+    const cappedProject = ((await cappedResponse.json()) as { project: ProjectRecord }).project;
+    expect(cappedProject.document.brief).toMatchObject({ format: "short", targetDurationSeconds: 60 });
+    expect(
+      cappedProject.document.scenes.reduce((sum, scene) => sum + scene.durationSeconds, 0),
     ).toBeCloseTo(60, 5);
 
     const legacyId = seedIdea(undefined, 45, "Unmarked legacy idea");

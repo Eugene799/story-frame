@@ -239,6 +239,20 @@ describe("project data model", () => {
         brief: { format: "long", targetDurationSeconds: 120 },
       });
 
+      // A short-form brief above the plan's 60-second movie cap is clamped on
+      // write and read, so a project from a wider plan stays usable.
+      const aboveCap = await createProject(app, USER_A.token, {
+        title: "Too long for one movie",
+        document: {
+          ...DOCUMENT,
+          brief: { ...DOCUMENT.brief, format: "short", targetDurationSeconds: 61 },
+        },
+      });
+      expect(aboveCap.document.brief).toMatchObject({ format: "short", targetDurationSeconds: 60 });
+      expect(app.supabase.projects[3].document).toMatchObject({
+        brief: { format: "short", targetDurationSeconds: 60 },
+      });
+
       const invalid = await apiRequest(app.url, "/api/projects", {
         method: "POST",
         body: JSON.stringify({

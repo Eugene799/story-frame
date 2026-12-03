@@ -11,12 +11,25 @@ export type BriefFormat = "short" | "long";
 
 /** Short-form planning floor: one minute, never lower. */
 export const SHORT_FORM_MIN_SECONDS = 60;
+/**
+ * Short-form planning ceiling: the free JSON2Video plan renders at most 60
+ * seconds per movie, so a longer short-form idea or brief could not be
+ * rendered. Raise it only with a plan that allows longer movies.
+ */
+export const SHORT_FORM_MAX_SECONDS = 60;
 /** Absolute long-form floor. A deployment may configure a higher long-form minimum. */
 export const LONG_FORM_ABSOLUTE_MIN_SECONDS = 120;
+/** Generic field bound for a long-form brief; not a plan-tier bound. */
+export const BRIEF_ABSOLUTE_MAX_SECONDS = 3600;
 
 /** The floor a brief of this format must meet on every write. */
 export function minimumBriefSeconds(format: BriefFormat): number {
   return format === "short" ? SHORT_FORM_MIN_SECONDS : LONG_FORM_ABSOLUTE_MIN_SECONDS;
+}
+
+/** The ceiling a brief of this format must meet on every write. */
+export function maximumBriefSeconds(format: BriefFormat): number {
+  return format === "short" ? SHORT_FORM_MAX_SECONDS : BRIEF_ABSOLUTE_MAX_SECONDS;
 }
 
 /** The story brief. Empty draft values are allowed; the server bounds them. */
@@ -26,9 +39,10 @@ export interface ProjectBrief {
   goal: string;
   mode: BriefMode;
   /**
-   * Short-form briefs are floored at SHORT_FORM_MIN_SECONDS and long-form
-   * briefs at LONG_FORM_ABSOLUTE_MIN_SECONDS on every write. Rows written
-   * before this field existed are read as short-form.
+   * Short-form briefs are clamped to the plan's per-movie ceiling
+   * (SHORT_FORM_MAX_SECONDS) and long-form briefs are floored at
+   * LONG_FORM_ABSOLUTE_MIN_SECONDS on every write. Rows written before this
+   * field existed are read as short-form.
    */
   format: BriefFormat;
   targetDurationSeconds: number;

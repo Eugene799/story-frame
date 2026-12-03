@@ -4,6 +4,7 @@ import { dirname, resolve } from "node:path";
 import { loadEnvFile } from "node:process";
 import { fileURLToPath } from "node:url";
 import { createStoryframeServer } from "../server/app";
+import { loadConfig } from "../server/config";
 import { emptyDocument } from "../shared/project-defaults";
 import type { LongFormPlan } from "../shared/longform-contract";
 import type { ProjectRecord } from "../shared/project-contract";
@@ -16,8 +17,9 @@ import type { ProjectRecord } from "../shared/project-contract";
  * `--save <path>` is passed.
  *
  * The API's minimum is three chapters and 180 seconds, so the smallest run
- * costs about 180 JSON2Video credits and a few cents of Deepgram. It never
- * prints keys or signed URLs and is never run by CI.
+ * costs about 180 JSON2Video credits and a few cents of Deepgram. The harness
+ * refuses before narration when the plan caps one movie below the requested
+ * duration. It never prints keys or signed URLs and is never run by CI.
  *
  * Requires SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY, a publishable key,
  * OLLAMA_API_KEY, DEEPGRAM_API_KEY, JSON2VIDEO_API_KEY, and the R2
@@ -71,6 +73,17 @@ if (!Number.isInteger(targetDurationSeconds) || targetDurationSeconds < 120 || t
 }
 if (!Number.isInteger(chapterCount) || chapterCount < 3 || chapterCount > 8) {
   console.error("--chapters must be an integer between 3 and 8 (the Phase 18 API bounds).");
+  process.exit(1);
+}
+// Refuse before narration is paid for: the render gate would reject the plan
+// anyway when the current JSON2Video plan caps one movie below its duration.
+const renderCeilingSeconds = loadConfig(process.env).video.maxSeconds;
+if (targetDurationSeconds > renderCeilingSeconds) {
+  console.error(
+    `This JSON2Video plan renders at most ${renderCeilingSeconds} seconds per movie, so the ` +
+      `${targetDurationSeconds}-second long-form plan cannot be rendered. Upgrade the plan; ` +
+      "the 120-second long-form floor cannot be lowered further.",
+  );
   process.exit(1);
 }
 

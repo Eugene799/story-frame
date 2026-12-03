@@ -1,6 +1,11 @@
 import { useEffect, useState } from "react";
 import type { ProductAdConceptRecord } from "../../shared/ad-concept-contract";
-import type { CampaignRecord, ProductRecord } from "../../shared/product-contract";
+import {
+  CAMPAIGN_DURATION_MAX_SECONDS,
+  CAMPAIGN_DURATION_MIN_SECONDS,
+  type CampaignRecord,
+  type ProductRecord,
+} from "../../shared/product-contract";
 import type { ProjectSummary } from "../../shared/project-contract";
 import type { ReadyImageOption } from "../../shared/media-contract";
 import {
@@ -885,8 +890,8 @@ export function CatalogPanel({ getAccessToken, onBusyChange }: CatalogPanelProps
             <input
               id="campaign-duration"
               type="number"
-              min="5"
-              max="600"
+              min={CAMPAIGN_DURATION_MIN_SECONDS}
+              max={CAMPAIGN_DURATION_MAX_SECONDS}
               value={campaignForm.durationSeconds}
               onChange={(event) => setCampaignForm({ ...campaignForm, durationSeconds: event.target.value })}
             />

@@ -295,7 +295,9 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
       inputUrlSeconds: intEnv(env, "VIDEO_INPUT_URL_SECONDS", 7_200, 1_200, 604_800),
       downloadTimeoutMs: intEnv(env, "VIDEO_DOWNLOAD_TIMEOUT_MS", 60_000, 5_000, 300_000),
       maxBytes: intEnv(env, "VIDEO_MAX_BYTES", 256 * 1024 * 1024, 1024 * 1024, 1024 * 1024 * 1024),
-      maxSeconds: intEnv(env, "VIDEO_MAX_SECONDS", 600, 1, 3600),
+      // The JSON2Video free plan renders at most one 60-second movie, so 60 is
+      // the default. Raise it only on a plan that allows longer movies.
+      maxSeconds: intEnv(env, "VIDEO_MAX_SECONDS", 60, 1, 3600),
       timingToleranceSeconds: usdEnv(env, "VIDEO_TIMING_TOLERANCE_SECONDS", 0.5, 0, 5),
       // Rolling 24-hour credit window. Zero disables the dimension.
       dailyCreditsLimit: intEnv(env, "VIDEO_DAILY_CREDITS_PER_USER", 600, 0, 100_000),

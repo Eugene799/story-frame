@@ -114,7 +114,7 @@ Other commands:
 
 ```bash
 npm run check             # TypeScript type-check (app, server, scripts, tests)
-npm test                  # Vitest (108 files / 1,074 tests; mocked providers + fake Supabase)
+npm test                  # Vitest (108 files / 1,079 tests; mocked providers + fake Supabase)
 npm run verify:local-gates # local fake-backed checks for Phase 17/22/D6 gates
 npm run verify:load -- --help # Phase 22 read-only load harness; --approve sends requests
 npm run verify:youtube-gate # YouTube OAuth preflight; --technical stays local, --discovery checks live migrations 41–42 and ledger reads
@@ -723,7 +723,7 @@ needs the Supabase dashboard; the service-role key cannot edit URL configuration
 | --- | --- |
 | `OLLAMA_API_KEY` | Ollama Cloud bearer key. Read only in the Node process. |
 | `LONG_FORM_PROVIDER` | `real` (default) uses the configured `script` planning route plus Deepgram narration and JSON2Video render; `fake` keeps deterministic chapter content and performs no provider call, for tests and offline development. |
-| `LONG_FORM_MIN_SECONDS` | Long-form duration floor in seconds (default 180, allowed 120–300). The 300-second cap is fixed and is not configurable. Lower the floor only to match a provider plan's per-movie allowance; a 120-second JSON2Video plan needs `LONG_FORM_MIN_SECONDS=120`. |
+| `LONG_FORM_MIN_SECONDS` | Long-form duration floor in seconds (default 180, allowed 120–300). The 300-second cap is fixed and is not configurable. Lower the floor only to match a provider plan's per-movie allowance; a 120-second JSON2Video plan needs `LONG_FORM_MIN_SECONDS=120`. The free plan renders at most 60 seconds per movie, so no long-form plan can render until the plan is upgraded. |
 | `OLLAMA_BASE_URL` | Must be `https://ollama.com`; other values are refused. |
 | `SUPABASE_URL` | Supabase project URL used for Auth and the ledger. |
 | `SUPABASE_PUBLISHABLE_KEY` | Publishable key sent as `apikey` to Auth. `SUPABASE_ANON_KEY` is accepted as a fallback. |
@@ -768,7 +768,7 @@ needs the Supabase dashboard; the service-role key cannot edit URL configuration
 | `VIDEO_TIMEOUT_MS`, `VIDEO_SWEEP_INTERVAL_MS` | Submit/poll timeout (default 30000; 5000–120000) and the sweep cadence, which is the only clock that advances a render (default 60000; 0–600000). `0` disables the timer and leaves an export to the next deploy. |
 | `VIDEO_RENDER_TIMEOUT_MS`, `VIDEO_ABANDON_AFTER_MS` | Provider render deadline (default 20 minutes, never below the provider's own 15-minute timeout) and the age at which a live row is settled `VIDEO_RENDER_ABANDONED` instead of blocking its project (default 45 minutes). |
 | `VIDEO_INPUT_URL_SECONDS` | Presigned input TTL, long enough to outlive queueing plus the render window (default 7200; 1200–604800). |
-| `VIDEO_DOWNLOAD_TIMEOUT_MS`, `VIDEO_MAX_BYTES`, `VIDEO_MAX_SECONDS` | Output download timeout (default 60000), the streamed byte cap (default 256 MiB; 1 MiB–1 GiB), and the timeline bound before a document is refused (default 600 s). |
+| `VIDEO_DOWNLOAD_TIMEOUT_MS`, `VIDEO_MAX_BYTES`, `VIDEO_MAX_SECONDS` | Output download timeout (default 60000), the streamed byte cap (default 256 MiB; 1 MiB–1 GiB), and the timeline bound before a document is refused (default 60 s, the free plan's per-movie cap; raise it only with a plan that allows longer movies). |
 | `VIDEO_TIMING_TOLERANCE_SECONDS` | Rounding margin allowed when measured narration is compared with the scene timeline before `409 VIDEO_NARRATION_OVERFLOW` (default 0.5; 0–5). |
 | `VIDEO_DAILY_CREDITS_PER_USER` | Rolling 24-hour per-account credit guard (default 600 credits = ten rendered minutes). `0` disables that dimension. |
 | `EVERYPIXEL_CLIENT_ID`, `EVERYPIXEL_SECRET_ID` | Everypixel lip sync credentials. `EVERYPIXEL_CLIENT_SECRET` is accepted as the secret alias; without the pair the feature refuses with `503 LIPSYNC_PROVIDER_DISABLED`. |
@@ -939,10 +939,11 @@ on read and written back as schema 2 on the next save; the migration adds empty 
 durations, unlocked components, and a default brief rather than guessing content.
 
 The brief's `format` marker is durable and is written by every project create, save, revision restore, backup
-import, and template copy. A short-form brief is clamped to at least 60 seconds and a long-form brief to at least
-120 seconds (the absolute long-form minimum; a deployment may configure a higher plan minimum). Older documents
-without a marker are read as short-form and gain the marker on their next save. The render gate is separate: it
-still accepts a timeline of at least 1 second.
+import, and template copy. A short-form brief is clamped to 60 seconds, the plan's per-movie cap, and a long-form
+brief to at least 120 seconds (the absolute long-form minimum; a deployment may configure a higher plan minimum).
+Older documents without a marker are read as short-form and gain the marker on their next save. The clamps mean a
+project written on a wider plan stays readable; the render gate is separate and still accepts a timeline of at
+least 1 second.
 
 Every accepted write appends an immutable revision in the same transaction: the `projects_record_revision` trigger
 copies the new row into `project_revisions`, numbered by `projects.version`. History cannot drift from the row, and a
@@ -1576,7 +1577,7 @@ for comments and exact-fingerprint approval.
   or `failed` plus attempts and the last safe error on the public job. Templates strip
   asset ids and product media, then create independent projects with new scene ids. The **Developer** tab creates and revokes keys,
   shows a new token and webhook secret once, and documents the public routes.
-- **D1–D5 discovery:** preferences (short-form ideas are floored at 60 seconds; a stored legacy value below 60 is normalized to 60 on read; project briefs carry a durable short/long marker and short-form writes are floored at 60 seconds while long-form writes are floored at 120 seconds, and the render gate remains 1 second), six demo evidence-backed idea cards, save,
+- **D1–D5 discovery:** preferences (short-form ideas are clamped to 60 seconds, the plan's per-movie cap; a stored legacy value outside that range is normalized to 60 on read; project briefs carry a durable short/long marker and short-form writes are clamped to 60 seconds while long-form writes are floored at 120 seconds, and the render gate remains 1 second), six demo evidence-backed idea cards, save,
   dismiss, replace, feedback, new-batch refresh, and conversion into an editable
   story project with provenance retained in the idea record. Every card is
   labeled demo; no live trend source, metric, or claim is fabricated. A read-only
@@ -1787,11 +1788,12 @@ narration and a 10-second render (**10 credits**; saved `artifacts/live/short-fo
 passes the narration and credit checks but does not print the narration character count.
 `LONG_FORM_MIN_SECONDS=120 npm run verify:longform-live -- --duration 120 --chapters 3` passed **11/14**: the
 disposable project, Ollama outline, three reviewed chapters, and 1,300-character Deepgram narration
-(**$0.039**) all succeeded. JSON2Video then rejected the render because the account held **43 credits** and the
-movie needed **120**; no long-form credits were charged and no long-form MP4 exists. The 6-second and 10-second
-runs account for the **16 retained short-form render credits**; they are separate from the 2026-11-27 table.
-`LONG_FORM_MIN_SECONDS` was added because this JSON2Video plan caps one movie at 120 seconds; the default floor
-remains 180. Separately, `YOUTUBE_DISCOVERY_MODE=live npm run verify:youtube-gate -- --discovery` passed **6/6**
+(**$0.039**) all succeeded. JSON2Video then rejected the render because that plan capped one movie at 120 seconds
+and held **43 credits** against the **120** the proof needed; no long-form credits were charged and no long-form
+MP4 exists. The current free plan caps one movie at **60 seconds**, below the 120-second long-form floor, so
+long-form cannot render on it and the harness now refuses before spending Deepgram credits; a plan that allows at
+least 120 seconds per movie is required. The default floor remains 180. The 6-second and 10-second runs account
+for the **16 retained short-form render credits**; they are separate from the 2026-11-27 table. Separately, `YOUTUBE_DISCOVERY_MODE=live npm run verify:youtube-gate -- --discovery` passed **6/6**
 (mode, key shape, migrations 41–42, and the slot-release RPCs); that is readiness evidence, not a live evidence
 card.
 
@@ -1816,8 +1818,8 @@ foundation described below.
 A product ad needs facts before it needs footage. Phase 11 keeps those facts in an owner-scoped catalog: `products`
 holds the real name and variant, brand settings, **approved claims with their evidence notes**, **prohibited wording**,
 and the ready image ids for the actual product asset and logo. `campaigns` holds the offer: audience, price and
-currency, promotion window with its IANA time zone, call to action, destination, duration, aspect ratio, and
-disclaimer. Both tables live in `supabase/migrations/20261127090000_create_products_and_campaigns.sql` with the same
+currency, promotion window with its IANA time zone, call to action, destination, duration (5–60 seconds; the
+free plan renders at most 60 seconds per movie), aspect ratio, and disclaimer. Both tables live in `supabase/migrations/20261127090000_create_products_and_campaigns.sql` with the same
 select-own RLS and service-role-only writes as the project tables.
 
 **Catalog routes.** `POST/GET /api/products`, `GET /api/products/:id`, and `PATCH /api/products/:id` create, read, and
@@ -1842,8 +1844,8 @@ PROJECT_MEDIA_IN_USE` while a product still names an image in that project, beca
 media row and leave the product with a dead id. Clear that image from the product (or delete the product) first to
 release its references, then the project. Validation also refuses empty
 text, duplicate claims or prohibited phrases, malformed asset ids, a non-http destination, an invalid time zone, a
-promotion window that ends before it starts, a bad currency or aspect ratio, and any field outside the documented
-shape. `tests/products.test.ts` covers creation, listing, owner isolation, every refusal case, and the ready-image
+promotion window that ends before it starts, a duration outside 5–60 seconds, a bad currency or aspect ratio, and
+any field outside the documented shape. `tests/products.test.ts` covers creation, listing, owner isolation, every refusal case, and the ready-image
 library (its ready-image-only and owner scoping, the project title, and the auth/method guards).
 
 **Grounded concepts.** `POST /api/products/:id/ad-concepts` takes only `campaignId` and an optional `instruction`, and

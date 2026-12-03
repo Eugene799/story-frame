@@ -17,6 +17,21 @@ describe("transcription source URL lifetime", () => {
   });
 });
 
+describe("video render ceiling", () => {
+  it("defaults to the free JSON2Video plan's 60-second movie cap", () => {
+    expect(loadConfig({}).video.maxSeconds).toBe(60);
+  });
+
+  it("accepts a lower ceiling", () => {
+    expect(loadConfig({ VIDEO_MAX_SECONDS: "30" }).video.maxSeconds).toBe(30);
+  });
+
+  it("falls back to the default for an unusable value", () => {
+    expect(loadConfig({ VIDEO_MAX_SECONDS: "zero" }).video.maxSeconds).toBe(60);
+    expect(loadConfig({ VIDEO_MAX_SECONDS: "0" }).video.maxSeconds).toBe(1);
+  });
+});
+
 describe("long-form duration bounds", () => {
   it("keeps the fixed 300-second cap despite a max override", () => {
     const config = loadConfig({ LONG_FORM_MIN_SECONDS: "120", LONG_FORM_MAX_SECONDS: "600" });

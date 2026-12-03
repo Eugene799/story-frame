@@ -178,6 +178,9 @@ async function startRealApp(shared?: Pick<TestApp, "supabase" | "r2">): Promise<
       LONG_FORM_PROVIDER: "real",
       DEEPGRAM_API_KEY: "dg-test-key",
       JSON2VIDEO_API_KEY: "json2video-test-key",
+      // This fixture models a plan that allows the 120-second long-form floor;
+      // the free plan's default would refuse the 180-second fixture plan.
+      VIDEO_MAX_SECONDS: "600",
       // Keep the render at its submitted state; this test is not a sweep test.
       VIDEO_SWEEP_INTERVAL_MS: "0",
       VIDEO_DOWNLOAD_TIMEOUT_MS: "2000",

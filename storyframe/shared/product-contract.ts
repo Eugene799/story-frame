@@ -51,6 +51,13 @@ export interface ProductResponse {
 
 export type CampaignAspectRatio = "16:9" | "9:16" | "1:1" | "4:5";
 
+/**
+ * A campaign renders as one movie. The free JSON2Video plan allows at most 60
+ * seconds per movie, so a longer campaign could not be exported at all.
+ */
+export const CAMPAIGN_DURATION_MIN_SECONDS = 5;
+export const CAMPAIGN_DURATION_MAX_SECONDS = 60;
+
 export interface CampaignRecord {
   id: string;
   productId: string;

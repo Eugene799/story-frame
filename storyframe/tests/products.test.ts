@@ -542,6 +542,7 @@ describe("campaigns", () => {
         message: "http(s)",
       },
       { label: "too short", body: { ...valid, durationSeconds: 2 }, message: "durationSeconds" },
+      { label: "too long", body: { ...valid, durationSeconds: 61 }, message: "durationSeconds" },
       { label: "unknown timezone", body: { ...valid, timezone: "Mars/Olympus" }, message: "time zone" },
       { label: "negative price", body: { ...valid, price: -1 }, message: "price" },
       { label: "bad product id", body: { ...valid, productId: "nope" }, message: "productId" },

@@ -35,7 +35,7 @@ evidence of a live provider, hosted migration, or production capacity check.
 | 16C | Fake-backed | Reusable brand recipes without private media. | — |
 | 16D | Fake-backed | Vertical/square/horizontal center-crop plans and text limits. | — |
 | 17 | **Open gate** | Local launch-audit checks: secret-free health, auth/origin refusal, API-key digest storage, public-route auth. | Hosted security review, real journeys, secret rotation, provider terms, backup policy, and operational runbooks. |
-| 18 | Implemented | Fake and real long-form plans, owner-scoped Pro/Studio gate, durable assembly lease, chapter review, narration/render; duration floor configurable with `LONG_FORM_MIN_SECONDS`; the 300-second cap is fixed. Live run on 2026-12-02 passed the disposable project, Ollama outline, three reviewed chapters, and 1,300-character Deepgram narration ($0.039). | Long-form render is blocked by the JSON2Video account: this plan allows 120 seconds per movie and held 43 credits when the 120-second proof needed 120. Add credits or lower the minimum to the plan's allowance (`LONG_FORM_MIN_SECONDS=120`), then rerun `verify:longform-live`. |
+| 18 | Implemented | Fake and real long-form plans, owner-scoped Pro/Studio gate, durable assembly lease, chapter review, narration/render; duration floor configurable with `LONG_FORM_MIN_SECONDS`; the 300-second cap is fixed. Live run on 2026-12-02 passed the disposable project, Ollama outline, three reviewed chapters, and 1,300-character Deepgram narration ($0.039). | Long-form render is blocked by the JSON2Video plan: the 2026-12-02 account allowed 120 seconds per movie and held 43 credits when the 120-second proof needed 120, and the current free plan caps one movie at 60 seconds, below the 120-second floor. Upgrade the plan to at least 120 seconds per movie (the floor never goes below 120), then rerun `verify:longform-live`. |
 | 19 | Fake-backed | Translation variants preserve the original, glossary, timing warnings with the deterministic fake translator only; no live translation adapter ships. | Live translation is outside the launch scope; keep variants demo-labeled. Localized narration also needs non-English Aura-2 models; `server/narration.ts` is currently English-only. |
 | 20 | Fake-backed | Account connection, exact draft preview, confirmation, stale refusal, demo analytics with definitions/windows. **Publishing** tab lists drafts, loads demo analytics, and has real YouTube connect/status/disconnect controls. OAuth callback, signed state, PKCE, encrypted token storage, refresh, and revoke are implemented and tested against local doubles; `npm run verify:youtube-gate` checks the gate. | Live OAuth client/channel verification, real publishing/analytics adapters, and the Cloud quota/audit gate. Manual/export is the default unless every gate input is green and Data Access is approved. |
 | 21 | Fake-backed | Hashed API keys, scoped public project/job routes, quotas, sanitized templates, and durable signed webhook delivery with HTTPS/SSRF destination checks pinned to the validated address, idempotency, exponential retries, keyset-paginated lease-backed sweeps, and persisted failure records. **Developer** Studio tab added. | Live endpoint acceptance, key rotation policy, and external-client acceptance tests. The public job result itself remains explicitly fake. |
@@ -128,10 +128,10 @@ read them yet.
   `SUPABASE_PUBLISHABLE_KEY` (or `SUPABASE_ANON_KEY`), `SUPABASE_SERVICE_ROLE_KEY`,
   `R2_ENDPOINT`, `R2_BUCKET_NAME`, `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY`; set
   `LONG_FORM_PROVIDER=real` (the default). No new integration. The 2026-12-02 run passed
-  the outline, chapter, and narration stages, then the render was refused: this JSON2Video
-  plan allows 120 seconds per movie and the account held 43 credits against the 120 the
-  120-second proof needed. Add credits (or upgrade the plan), set
-  `LONG_FORM_MIN_SECONDS=120` to match the plan, and rerun
+  the outline, chapter, and narration stages, then the render was refused: that JSON2Video
+  plan allowed 120 seconds per movie and the account held 43 credits against the 120 the
+  120-second proof needed. The current free plan caps one movie at 60 seconds, below the
+  120-second floor, and the harness now refuses before narration; upgrade the plan, then rerun
   `npm run verify:longform-live -- --duration 120 --chapters 3 --save artifacts/live/long-form-120s.mp4`
   through a ready MP4.
 - [ ] **8. D6 production discovery audit** — after the YouTube evidence path; verify real

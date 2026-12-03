@@ -1,5 +1,9 @@
 import { randomUUID } from "node:crypto";
 import { ApiError } from "./api-error";
+import {
+  CAMPAIGN_DURATION_MAX_SECONDS,
+  CAMPAIGN_DURATION_MIN_SECONDS,
+} from "../shared/product-contract";
 import type {
   CampaignAspectRatio,
   CampaignRecord,
@@ -32,8 +36,9 @@ export const PRODUCT_LIMITS = {
   ctaChars: 200,
   destinationChars: 1024,
   disclaimerChars: 1000,
-  minDurationSeconds: 5,
-  maxDurationSeconds: 600,
+  // One campaign renders as one movie; cap it to what the plan allows.
+  minDurationSeconds: CAMPAIGN_DURATION_MIN_SECONDS,
+  maxDurationSeconds: CAMPAIGN_DURATION_MAX_SECONDS,
 } as const;
 
 export const PRODUCT_NOT_FOUND_MESSAGE = "No product with that id is owned by this account.";

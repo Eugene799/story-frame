@@ -62,7 +62,7 @@ Credits are also account-level, so the guard has to be ours, before submission.
 
 - [ ] `POST /api/projects/:id/exports/video` requires `Idempotency-Key`; a replay with the same key returns the existing
       export row and never submits (or bills) twice.
-- [ ] At least one scene, and a total of `1–VIDEO_MAX_SECONDS` seconds (default `600`).
+- [ ] At least one scene, and a total of `1–VIDEO_MAX_SECONDS` seconds (default `60`, the free plan's per-movie cap; raise it only with a plan that allows longer movies).
 - [ ] Every scene is approved with a matching `approvedFingerprint` — the same gate Phase 8 uses, so a render is pinned
       to wording that was actually approved. `409 VIDEO_SCRIPT_NOT_APPROVED`.
 - [ ] The project revision named in the body exists (`projectRevision`), so `render_snapshots` keeps its composite
@@ -334,7 +334,7 @@ seconds. A dollar figure is not invented.
 | `VIDEO_INPUT_URL_SECONDS` | `7200` | 1200 – 604800 |
 | `VIDEO_DOWNLOAD_TIMEOUT_MS` | `60000` | 5 s – 300 s |
 | `VIDEO_MAX_BYTES` | `268435456` | 1 MiB – 1 GiB |
-| `VIDEO_MAX_SECONDS` | `600` | 1 – 3600 |
+| `VIDEO_MAX_SECONDS` | `60` | 1 – 3600 (default is the free plan's cap) |
 | `VIDEO_TIMING_TOLERANCE_SECONDS` | `0.5` | 0 – 5 |
 | `VIDEO_DAILY_CREDITS_PER_USER` | `600` | `0` disables the dimension |
 | `VIDEO_SPEND_WINDOW_HOURS` | `24` | 1 – 168 |
