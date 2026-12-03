@@ -304,12 +304,13 @@ a substitute for the hosted journey checks in that runbook.
 
 ## Current candidate state (2026-12-03)
 
-`story-frame` is at `e22d22f92699a74a6dcc2fc2939a3ca81717c305`, and that commit is
-live: `/api/version` reports it and the Render deploy record agrees. It carries
-the version endpoint, launch check, post-deploy verification workflow,
+On 2026-12-03 the live commit was `e22d22f92699a74a6dcc2fc2939a3ca81717c305`:
+`/api/version` reported it and the Render deploy record agreed. That baseline
+carries the version endpoint, launch check, post-deploy verification workflow,
 security headers, CI migration check, the `commit` deploy trigger, and the
 branch-protection release path described above.
 
-Treat this as a dated snapshot, not a pin. Read the live commit from
-`/api/version` or the Render deploy list, cut the candidate from
-`origin/story-frame`, and use `git rev-parse HEAD` on that branch as CANDIDATE.
+The branch has moved since this note was written, so never take a candidate
+from this section. Read the live commit from `/api/version` or the Render
+deploy list, cut the candidate from `origin/story-frame`, and use
+`git rev-parse HEAD` on that branch as CANDIDATE.
