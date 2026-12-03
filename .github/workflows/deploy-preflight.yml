@@ -82,14 +82,17 @@ jobs:
           # deploy: the push event never reached Render, GitHub does not
           # redeliver a failed webhook delivery, and nothing on Render's side
           # retries it. Waiting the full fifteen minutes cannot fix that, so
-          # with a Render key this step reads the deploy list and fails with the
-          # cause instead. Without the key it can only watch /api/version.
+          # with a Render key this step reads the deploy list and starts a
+          # deploy through the API for the commit when the push never did, then
+          # fails only when that deploy does not appear either. Without the key
+          # it can only watch /api/version.
           deploy_grace=180
           wait_timeout=900
           deadline=$((SECONDS + wait_timeout))
           grace=$((SECONDS + deploy_grace))
           no_deploy_noted=0
           unreachable_noted=0
+          trigger_attempted=0
           while true; do
             live="$(curl -fsS --max-time 20 "$PREFLIGHT_ORIGIN/api/version" 2>/dev/null | jq -r '.commit // empty' 2>/dev/null || true)"
             if [ "$live" = "$EXPECTED_COMMIT" ]; then
@@ -111,12 +114,31 @@ jobs:
                   unreachable_noted=1
                 fi
               elif [ "$record" = "none" ]; then
-                if [ "$no_deploy_noted" -eq 0 ]; then
+                if [ "$trigger_attempted" -eq 0 ] && [ "$no_deploy_noted" -eq 0 ] && [ "$SECONDS" -lt "$grace" ]; then
                   echo "Render has no deploy for ${EXPECTED_COMMIT} yet; rechecking for $((deploy_grace / 60)) minutes."
                   no_deploy_noted=1
-                fi
-                if [ "$SECONDS" -ge "$grace" ]; then
-                  echo "::error::Render has no deploy for ${EXPECTED_COMMIT} after $((deploy_grace / 60)) minutes, so ${PREFLIGHT_ORIGIN} will never serve it: the push event did not reach Render, and GitHub does not redeliver a failed webhook delivery. Check the service's Git connection, then start a deploy by hand (Render dashboard, Manual Deploy, or POST https://api.render.com/v1/services/${RENDER_SERVICE_ID}/deploys with commitId=${EXPECTED_COMMIT})."
+                elif [ "$trigger_attempted" -eq 0 ] && [ "$SECONDS" -ge "$grace" ]; then
+                  # The deploy row Render creates on a push never arrived, so
+                  # start one through the API for this commit instead of
+                  # stopping and asking a person to do it. A manual deploy
+                  # bypasses the trigger, and a missed webhook delivery costs
+                  # no step here.
+                  reply="$(curl -sS --max-time 20 -w $'\n%{http_code}' -X POST \
+                    "https://api.render.com/v1/services/${RENDER_SERVICE_ID}/deploys" \
+                    -H "accept: application/json" -H "content-type: application/json" \
+                    -H "authorization: Bearer ${RENDER_API_KEY}" \
+                    --data "{\"commitId\":\"${EXPECTED_COMMIT}\"}" 2>/dev/null || true)"
+                  status_code="${reply##*$'\n'}"
+                  started="$(printf '%s' "${reply%$'\n'*}" | jq -r '.id // empty' 2>/dev/null || true)"
+                  if [ "$status_code" != "201" ] && [ "$status_code" != "202" ]; then
+                    echo "::error::Render has no deploy for ${EXPECTED_COMMIT} after $((deploy_grace / 60)) minutes, and starting one through the API failed (HTTP ${status_code:-unreachable}). Check the service's Git connection and the scope of RENDER_API_KEY, then start one by hand (Render dashboard, Manual Deploy)."
+                    exit 1
+                  fi
+                  echo "Render had no deploy for ${EXPECTED_COMMIT}; started ${started:-a deploy} through the API."
+                  trigger_attempted=1
+                  grace=$((SECONDS + deploy_grace))
+                elif [ "$trigger_attempted" -eq 1 ] && [ "$SECONDS" -ge "$grace" ]; then
+                  echo "::error::Render still has no deploy for ${EXPECTED_COMMIT} after $((deploy_grace / 60)) minutes even though one was started through the API, so ${PREFLIGHT_ORIGIN} will not serve it. Read the service's events on Render, fix the cause, and push again."
                   exit 1
                 fi
               else
