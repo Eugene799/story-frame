@@ -27,13 +27,27 @@ applies on a Blueprint sync.
 | Last deploy | `dep-dc8j0bc9v7es73duddf0`, created `2026-12-03T09:02:37Z`, live `09:03:43Z` |
 
 The `Deployed commit` and `Last deploy` rows are the **recorded baseline**, not a
-live reading. `npm run check:runbook -- https://storyframe-nse9.onrender.com`
-compares them with `/api/version` and prints the rows to paste when a code
-release moves the baseline. It passes when the live commit is ahead only by
-documentation commits, so the docs deploy that keeps the table current does not
-invalidate it. Set `RENDER_API_KEY` and `RENDER_SERVICE_ID` to also require that
-the recorded deploy id shipped the recorded commit. The post-deploy workflow
-runs the same check.
+live reading. Compare them with the live service:
+
+```bash
+export GH_TOKEN=<token with repository read access>
+export RENDER_API_KEY=<Render key>              # optional: checks the deploy row
+export RENDER_SERVICE_ID=srv-dc3vnonf3r2c739s443g
+npm run check:runbook -- https://storyframe-nse9.onrender.com
+npm run check:runbook -- https://storyframe-nse9.onrender.com --fix
+```
+
+The check passes when the live commit is ahead only by documentation commits, so
+the docs deploy that keeps the table current does not invalidate it. Proving
+that needs the compare API: set `GH_TOKEN` (or the `GITHUB_TOKEN` the workflow
+sets) with repository read access. Without a token the gap counts as unproven
+and the check fails, saying so. `RENDER_API_KEY` and `RENDER_SERVICE_ID` also
+require that the recorded deploy id shipped the recorded commit.
+
+`--fix` rewrites the two rows from the live values instead of pasting the output
+by hand; the runbook edit still goes through a pull request. Without Render
+credentials it leaves the `Last deploy` row alone and says so. The post-deploy
+workflow runs the same check without `--fix`.
 
 Read the live values without changing anything (the key needs service read
 access; never print it):
@@ -263,7 +277,8 @@ Accept the release only when all of these hold:
 - The Render deploy record for that commit is `live`.
 - `npm run check:runbook -- https://storyframe-nse9.onrender.com` exits `0`, so
   the hosted-settings table still names the live baseline (or a commit the live
-  one extends by documentation only).
+  one extends by documentation only). When a release moved the baseline,
+  re-run it with `--fix` and land the rewritten rows through a pull request.
 
 `/api/version` is live on the hosted service, so a JSON `404` from it is a
 failure rather than an expected state: it means the running build does not
