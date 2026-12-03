@@ -73,10 +73,16 @@ without printing values. Fix the stored env before pushing.
   uploads the log. It verifies the deploy; it cannot gate it.
 - Because Render no longer blocks on checks, GitHub is the pre-merge gate.
   `story-frame` is protected: it requires a pull request before merging, requires
-  the **`Typecheck, unit tests, build, SQL`** check on the pull request head, and
-  applies those rules to administrators. Direct pushes, force pushes, and branch
-  deletion are rejected. No approving review is required, so the repository
-  owner can merge their own pull request once CI is green.
+  the **`Typecheck, unit tests, build, SQL`** check on the pull request head,
+  requires that head to be up to date with `story-frame`, and applies those
+  rules to administrators. Direct pushes, force pushes, and branch deletion are
+  rejected. No approving review is required, so the repository owner can merge
+  their own pull request once CI is green.
+- The up-to-date requirement is strict status checks (`strict: true`). A pull
+  request that was green on an older base cannot merge once `story-frame` moves:
+  GitHub reports "This branch is out of date with the base branch" and disables
+  the merge button, because CI has not run on the tree that would actually land.
+  Update the branch and wait for a fresh green run (step 2).
 - A push to any branch other than `story-frame` runs CI but does not deploy.
 
 ## 1. Cut and check the candidate locally
@@ -131,9 +137,22 @@ gh pr create --base story-frame --head "$(git branch --show-current)" \
   --title "<title>" --body "<what changed and how it was checked>"
 ```
 
-The pull request is the release gate: branch protection requires it and the
-`Typecheck, unit tests, build, SQL` check on its head. Resolve a non-fast-forward
-by fetching and merging normally; never `git push --force` a shared branch.
+The pull request is the release gate: branch protection requires it, the
+`Typecheck, unit tests, build, SQL` check on its head, and a head that is up to
+date with `story-frame`. When the base moves while the pull request is open,
+GitHub blocks the merge with "This branch is out of date with the base branch";
+that is the gate working, not a transient error. Bring the branch up to date and
+let CI run again on the new head:
+
+```bash
+git fetch origin
+git merge --no-edit origin/story-frame   # or: gh pr update-branch <number>
+git push
+```
+
+The merge creates a new head commit, so the earlier green run no longer counts
+and the required check must pass again. Resolve a non-fast-forward by fetching
+and merging normally; never `git push --force` a shared branch.
 
 Find the run for the pull request head and wait for it:
 
