@@ -56,6 +56,16 @@ because the `Last deploy` row can only be written from the service's deploy
 list; `RENDER_SERVICE_ID` defaults to the service in the table. Without the
 secret the workflow files the issue instead of opening the pull request.
 
+Once that pull request exists the workflow finishes it: it starts the pull
+request's own held CI run, waits for branch protection to report
+`mergeStateStatus: CLEAN` (which it does only when the required check on the
+head is green), squash-merges the pull request, and closes any older open
+`Record the <short> release baseline` pull request the merge supersedes. A
+release therefore costs no hand-written pull request, no approval click, and no
+manual merge. A failing check, or a head that never becomes mergeable, fails the
+step with the pull request number and files the issue, so a person is involved
+only when the automation could not finish.
+
 GitHub creates the run that a workflow-opened pull request triggers in an
 approval-required state, and that is the run branch protection evaluates. The
 workflow starts it itself with
@@ -64,7 +74,9 @@ required check runs without an approval click. A `workflow_dispatch` run cannot
 take its place: GitHub evaluates checks only from `push`, `pull_request`,
 `pull_request_review`, `pull_request_target`, `deployment` and
 `deployment_status` runs, so a dispatched run's checks do not satisfy a
-required check even when they pass on the same commit.
+required check even when they pass on the same commit. That is why `ci.yml` has
+no `workflow_dispatch` trigger: a manual run there would not count for the gate,
+and nothing needs one.
 
 Read the live values without changing anything (the key needs service read
 access; never print it):
@@ -104,11 +116,9 @@ without printing values. Fix the stored env before pushing.
 - The workflow is `.github/workflows/ci.yml` at the repository root (name `CI`).
   Its one job is named **`Typecheck, unit tests, build, SQL`**. That job name is
   the check name to look for in GitHub and in branch-protection rules. It runs
-  on `push` and `pull_request`, and on `workflow_dispatch` for manual runs on a
-  branch, which passes the commit the branch was cut from as `base` so the
-  forward-only migration diff still runs. A dispatched run's checks do not
-  satisfy the required check, so the post-deploy workflow starts the baseline
-  pull request's own run instead of dispatching one.
+  on `push` and `pull_request` only; the post-deploy workflow starts the
+  baseline pull request's own run instead of dispatching one, because a
+  dispatched run's checks do not satisfy the required check.
 - The CI job runs in `storyframe/` on Node 26: `npm ci --no-audit --no-fund`,
   `npm run check:migrations`, `npm run check`, `npm test`, `npm run build`,
   `npm run verify:sql`.
@@ -298,12 +308,12 @@ Accept the release only when all of these hold:
   `WARN` lines are not failures.
 - The Render deploy record for that commit is `live`.
 - The recorded baseline is current. The post-deploy workflow checks it after
-  every release; when a release moved it, the workflow rewrites the two rows and
-  opens a `Record the <short> release baseline` pull request for review. Merge
-  it once CI is green: it deploys a documentation-only commit, which the check
-  accepts as ahead of the row it just wrote. Run
+  every release; when a release moved it, the workflow rewrites the two rows,
+  opens a `Record the <short> release baseline` pull request, and merges it once
+  its required check is green. That merge deploys a documentation-only commit,
+  which the check accepts as ahead of the row it just wrote. Run
   `npm run check:runbook -- https://storyframe-nse9.onrender.com --fix` by hand
-  only when that pull request was not opened.
+  only when that pull request was not opened or not merged.
 
 `/api/version` is live on the hosted service, so a JSON `404` from it is a
 failure rather than an expected state: it means the running build does not
@@ -313,11 +323,13 @@ commit id in that case; treat the release as unverified.
 A failed step in `.github/workflows/deploy-preflight.yml` opens an issue titled
 `Post-deploy verification failed for <short sha>`, or comments on the open one
 for that commit, with the run URL and which check failed. **A stale recorded
-baseline alone does not file an issue**: the workflow rewrites the rows and opens
-`Record the <short> release baseline` instead, because that pull request is the
-action a person would take. Every other failure — a failed probe, a commit that
-never became live, a rewrite that could not read the deploys — still files the
-issue, and its body names the `GH_TOKEN` requirement and the `--fix` command, so
+baseline alone does not file an issue**: the workflow rewrites the rows, opens
+`Record the <short> release baseline`, and merges it itself once its required
+check is green, so the release needs no click. Every other failure — a failed
+probe, a commit that never became live, a rewrite that could not read the
+deploys, or a pull request that never turned green or could not be merged —
+still files the issue, and its body names the `GH_TOKEN` requirement and the
+`--fix` command, so
 reproducing the record by hand does not start with pasting output. This is the
 notification path: the workflow verifies a deploy and does not gate it, so a red
 run does not stop traffic.

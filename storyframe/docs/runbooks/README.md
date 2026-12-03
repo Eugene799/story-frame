@@ -22,9 +22,10 @@ result, and a checked box here is not evidence that a hosted step ran.
 `.github/workflows/deploy-preflight.yml`, which waits for the public origin to
 report the pushed commit, probes the live app, and compares the release
 runbook's recorded baseline with `/api/version`. When a release moves that
-baseline, the workflow rewrites the rows with `--fix`, opens a docs pull request
-for review, and starts that pull request's CI run so the required check runs
-without an approval click; any other failed step opens an issue for the commit
+baseline, the workflow rewrites the rows with `--fix`, opens a docs pull request,
+starts that pull request's CI run so the required check runs without an approval
+click, and squash-merges it once that check is green, closing any older baseline
+pull request it supersedes; any other failed step opens an issue for the commit
 instead of failing silently. It is not a launch gate and does not close Phase 17, 22, or
 D6.
 

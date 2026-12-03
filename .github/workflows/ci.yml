@@ -3,15 +3,6 @@ name: CI
 on:
   push:
   pull_request:
-  # deploy-preflight.yml dispatches this workflow for the release-baseline
-  # branch it pushes: GitHub holds the run that a workflow-opened pull request
-  # triggers for manual approval, and a dispatched run starts on its own.
-  workflow_dispatch:
-    inputs:
-      base:
-        description: Commit the branch was cut from, for the forward-only migration diff
-        required: false
-        type: string
 
 permissions:
   contents: read
@@ -44,7 +35,10 @@ jobs:
       # forward-only. New files pass; edits, deletions, and renames fail.
       - name: Migration immutability (forward-only)
         env:
-          MIGRATION_BASE_REF: ${{ github.event.pull_request.base.sha || github.event.before || inputs.base }}
+          # `before` is the previous tip on a push; the pull request base is
+          # the commit the branch was cut from. A new branch has neither, and
+          # the step skips the diff.
+          MIGRATION_BASE_REF: ${{ github.event.pull_request.base.sha || github.event.before }}
         run: |
           if [ -z "$MIGRATION_BASE_REF" ] || [ "$MIGRATION_BASE_REF" = "0000000000000000000000000000000000000000" ]; then
             echo "No base commit for this event (new branch); skipping the forward-only diff."
