@@ -8,6 +8,7 @@ import type {
   BackupBundle,
   BrandRecipe,
   DiscoveryIdea,
+  DiscoveryPreferences,
   DiscoveryStateResponse,
   FormatPlan,
   LanguageVariant,
@@ -17,6 +18,7 @@ import type {
   PublishingAccount,
   TeamMember,
 } from "../shared/studio-contract";
+import { discoveryPreferencesFingerprint } from "../server/studio";
 import { USER_A, USER_B, USER_UNVERIFIED } from "./fake-supabase";
 import { apiRequest, startTestServer, type TestApp } from "./server-helpers";
 
@@ -156,7 +158,7 @@ const PREFERENCES = {
   platforms: ["youtube"],
   contentGoal: "educate",
   tone: "clear",
-  shortFormDurationSeconds: 45,
+  shortFormDurationSeconds: 60,
   longFormDurationSeconds: 600,
   avoidTopics: [],
 };
@@ -225,6 +227,267 @@ describe("studio fake expansion", () => {
     expect(refreshedState.preferences?.niche).toBe("home espresso");
     expect(refreshedState.ideas[0].title).toContain("home espresso");
     expect(app.supabase.studioRecords.filter((record) => record.kind === "idea_batch")).toHaveLength(2);
+  });
+
+  it("requires short-form ideas to be at least 60 seconds", async () => {
+    const tooShort = await apiRequest(app.url, "/api/studio/preferences", {
+      method: "PUT",
+      body: JSON.stringify({ ...PREFERENCES, shortFormDurationSeconds: 59 }),
+    });
+    expect(tooShort.status).toBe(400);
+
+    const exact = await apiRequest(app.url, "/api/studio/preferences", {
+      method: "PUT",
+      body: JSON.stringify({ ...PREFERENCES, shortFormDurationSeconds: 60 }),
+    });
+    expect(exact.status).toBe(200);
+    const body = (await exact.json()) as { preferences: DiscoveryPreferences };
+    expect(body.preferences.shortFormDurationSeconds).toBe(60);
+  });
+
+  it("loads a stored 45-second preference as the 60-second floor", async () => {
+    const stamp = new Date().toISOString();
+    app.supabase.studioRecords.push({
+      id: randomUUID(),
+      owner_id: USER_A.id,
+      kind: "preference",
+      record_key: "default",
+      data: { preferences: { ...PREFERENCES, shortFormDurationSeconds: 45 } },
+      version: 1,
+      created_at: stamp,
+      updated_at: stamp,
+    });
+
+    const loaded = await apiRequest(app.url, "/api/studio/preferences");
+    expect(loaded.status).toBe(200);
+    const body = (await loaded.json()) as { preferences: DiscoveryPreferences };
+    expect(body.preferences.shortFormDurationSeconds).toBe(60);
+
+    const discover = await apiRequest(app.url, "/api/studio/discover");
+    expect(discover.status).toBe(200);
+    const state = (await discover.json()) as DiscoveryStateResponse;
+    expect(state.preferences?.shortFormDurationSeconds).toBe(60);
+
+    // Reading must not rewrite the legacy row; the first write persists 60.
+    const stored = app.supabase.studioRecords.find((record) => record.kind === "preference");
+    const storedPreferences = (stored!.data as { preferences: DiscoveryPreferences }).preferences;
+    expect(storedPreferences.shortFormDurationSeconds).toBe(45);
+  });
+
+  it("does not present a complete legacy batch generated below the 60-second floor", async () => {
+    const stamp = new Date().toISOString();
+    const legacyPreferences = { ...PREFERENCES, shortFormDurationSeconds: 45 };
+    const evidenceId = `legacy-evidence-${randomUUID()}`;
+    const ideaId = randomUUID();
+    app.supabase.studioRecords.push(
+      {
+        id: randomUUID(),
+        owner_id: USER_A.id,
+        kind: "preference",
+        record_key: "default",
+        data: { preferences: legacyPreferences },
+        version: 1,
+        created_at: stamp,
+        updated_at: stamp,
+      },
+      {
+        id: randomUUID(),
+        owner_id: USER_A.id,
+        kind: "idea_batch",
+        record_key: "legacy-45-batch",
+        data: {
+          id: "legacy-45-batch",
+          format: "short",
+          preferencesFingerprint: discoveryPreferencesFingerprint(legacyPreferences),
+          createdAt: stamp,
+          stale: false,
+        },
+        version: 1,
+        created_at: stamp,
+        updated_at: stamp,
+      },
+      {
+        id: randomUUID(),
+        owner_id: USER_A.id,
+        kind: "evidence",
+        record_key: evidenceId,
+        data: {
+          id: evidenceId,
+          provider: "fake-demo",
+          sourceUrl: "https://example.test/legacy-45",
+          sourceId: "legacy-45-source",
+          title: "Legacy 45-second evidence",
+          publishedAt: stamp,
+          retrievedAt: stamp,
+          region: "US",
+          language: "en",
+          metrics: { views: 1000 },
+          metricObservedAt: stamp,
+          expiresAt: new Date(Date.now() + 3_600_000).toISOString(),
+          demo: true,
+        },
+        version: 1,
+        created_at: stamp,
+        updated_at: stamp,
+      },
+      {
+        id: ideaId,
+        owner_id: USER_A.id,
+        kind: "idea",
+        record_key: ideaId,
+        data: {
+          id: ideaId,
+          batchId: "legacy-45-batch",
+          format: "short",
+          index: 0,
+          state: "new",
+          projectId: null,
+          createdAt: stamp,
+          title: "Legacy 45-second idea",
+          hook: "A legacy hook",
+          angle: "A legacy angle",
+          audienceFit: "returning viewers",
+          durationSeconds: 45,
+          contentGoal: "educate",
+          prompt: "Make a legacy card.",
+          outline: ["Open", "Middle", "Close"],
+          evidenceIds: [evidenceId],
+          evidenceClass: "demo",
+          demo: true,
+          limitations: ["demo evidence"],
+        },
+        version: 1,
+        created_at: stamp,
+        updated_at: stamp,
+      },
+    );
+
+    const discover = await apiRequest(app.url, "/api/studio/discover");
+    expect(discover.status).toBe(200);
+    const state = (await discover.json()) as DiscoveryStateResponse;
+    expect(state.preferences?.shortFormDurationSeconds).toBe(60);
+    expect(state.needsBatch).toBe(true);
+    expect(state.ideas).toHaveLength(0);
+    expect(state.evidence).toHaveLength(0);
+    expect(state.ideas.some((idea) => idea.id === ideaId)).toBe(false);
+
+    const refreshed = await apiRequest(app.url, "/api/studio/discover/refresh", { method: "POST" });
+    expect(refreshed.status).toBe(200);
+    const refreshedState = (await refreshed.json()) as DiscoveryStateResponse;
+    expect(refreshedState.ideas.length).toBeGreaterThan(0);
+    expect(refreshedState.ideas.some((idea) => idea.id === ideaId)).toBe(false);
+    expect(app.supabase.studioRecords.some((record) => record.record_key === "legacy-45-batch")).toBe(true);
+    expect(app.supabase.studioRecords.some((record) => record.record_key === ideaId)).toBe(true);
+    expect(app.supabase.studioRecords.some((record) => record.record_key === evidenceId)).toBe(true);
+  });
+
+  it("applies the 60-second floor to new short-form projects only", async () => {
+    const stamp = new Date().toISOString();
+    app.supabase.studioRecords.push({
+      id: randomUUID(),
+      owner_id: USER_A.id,
+      kind: "preference",
+      record_key: "default",
+      data: { preferences: PREFERENCES },
+      version: 1,
+      created_at: stamp,
+      updated_at: stamp,
+    });
+
+    const seedIdea = (
+      format: "short" | "long" | undefined,
+      durationSeconds: number,
+      title: string,
+    ): string => {
+      const id = randomUUID();
+      app.supabase.studioRecords.push({
+        id,
+        owner_id: USER_A.id,
+        kind: "idea",
+        record_key: id,
+        data: {
+          id,
+          batchId: `batch-${id}`,
+          ...(format ? { format } : {}),
+          index: 0,
+          state: "new",
+          projectId: null,
+          createdAt: stamp,
+          title,
+          hook: "Hook",
+          angle: "Angle",
+          audienceFit: "",
+          durationSeconds,
+          contentGoal: "educate",
+          prompt: "Prompt",
+          outline: ["One", "Two", "Three"],
+          evidenceIds: [],
+          evidenceClass: "none",
+          demo: true,
+          limitations: [],
+        },
+        version: 1,
+        created_at: stamp,
+        updated_at: stamp,
+      });
+      return id;
+    };
+
+    const shortId = seedIdea("short", 45, "Legacy short idea");
+    const shortResponse = await apiRequest(app.url, `/api/studio/ideas/${shortId}/project`, { method: "POST" });
+    expect(shortResponse.status).toBe(201);
+    const shortProject = ((await shortResponse.json()) as { project: ProjectRecord }).project;
+    expect(shortProject.document.brief.format).toBe("short");
+    expect(shortProject.document.brief.targetDurationSeconds).toBe(60);
+    expect(
+      shortProject.document.scenes.reduce((sum, scene) => sum + scene.durationSeconds, 0),
+    ).toBeCloseTo(60, 5);
+
+    const legacyId = seedIdea(undefined, 45, "Unmarked legacy idea");
+    const legacyResponse = await apiRequest(app.url, `/api/studio/ideas/${legacyId}/project`, { method: "POST" });
+    expect(legacyResponse.status).toBe(201);
+    const legacyProject = ((await legacyResponse.json()) as { project: ProjectRecord }).project;
+    expect(legacyProject.document.brief.format).toBe("short");
+    expect(legacyProject.document.brief.targetDurationSeconds).toBe(60);
+
+    const longId = seedIdea("long", 120, "Long idea");
+    const longResponse = await apiRequest(app.url, `/api/studio/ideas/${longId}/project`, { method: "POST" });
+    expect(longResponse.status).toBe(201);
+    const longProject = ((await longResponse.json()) as { project: ProjectRecord }).project;
+    expect(longProject.document.brief.format).toBe("long");
+    expect(longProject.document.brief.targetDurationSeconds).toBe(120);
+  });
+
+  it("floors a long-form template at the store boundary", async () => {
+    const id = randomUUID();
+    const stamp = new Date().toISOString();
+    const document = emptyDocument("story", "long");
+    document.brief.targetDurationSeconds = 30;
+    app.supabase.studioRecords.push({
+      id,
+      owner_id: USER_A.id,
+      kind: "template",
+      record_key: id,
+      data: {
+        name: "Below-floor long template",
+        projectType: "story",
+        document,
+        sceneCount: 0,
+      },
+      version: 1,
+      created_at: stamp,
+      updated_at: stamp,
+    });
+
+    // The template route copies this raw document into a new project without
+    // the HTTP project parser, so only the store boundary can enforce the floor.
+    const applied = await apiRequest(app.url, `/api/studio/templates/${id}/apply`, { method: "POST" });
+    expect(applied.status).toBe(201);
+    const project = ((await applied.json()) as { project: ProjectRecord }).project;
+    expect(project.document.brief).toMatchObject({ format: "long", targetDurationSeconds: 120 });
+    expect(app.supabase.projects[0].document).toMatchObject({
+      brief: { format: "long", targetDurationSeconds: 120 },
+    });
   });
 
   it("supports feedback, replacement, saving, and project creation from an idea", async () => {
@@ -337,7 +600,7 @@ describe("studio fake expansion", () => {
   it("imports a pre-long-form backup with its project-only checksum", async () => {
     // Fixed fixture: a schema-1 export from before longForm was added. The
     // checksum deliberately covers the project payload alone.
-    const legacyBundle: BackupBundle = {
+    const legacyBundle = {
       schemaVersion: 1,
       exportedAt: "2026-01-01T00:00:00.000Z",
       checksum: "45ad7e9b5ae1e50500b82d63a4f517ead0b48ce50303684bca8952cfa169c8c1",
@@ -366,7 +629,7 @@ describe("studio fake expansion", () => {
       media: [],
       mediaBytesIncluded: true,
       warnings: [],
-    };
+    } as unknown as BackupBundle;
 
     const imported = await apiRequest(app.url, "/api/studio/backups/import", {
       method: "POST",

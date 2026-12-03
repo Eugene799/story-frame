@@ -277,6 +277,7 @@ describe("CatalogPanel", () => {
               audience: "",
               goal: "",
               mode: "factual",
+              format: "short",
               targetDurationSeconds: 15,
               tone: "",
               preset: "",

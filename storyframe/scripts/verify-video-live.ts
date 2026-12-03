@@ -153,6 +153,7 @@ function documentFor(firstAssetIds: string[] = [], secondAssetIds: string[] = []
       audience: "Internal",
       goal: "Prove the export route",
       mode: "fiction",
+      format: "short",
       targetDurationSeconds: 6,
       tone: "Neutral",
       preset: "Story short",

@@ -13,7 +13,7 @@ const PREFERENCES = {
   platforms: ["youtube"],
   contentGoal: "educate",
   tone: "clear",
-  shortFormDurationSeconds: 45,
+  shortFormDurationSeconds: 60,
   longFormDurationSeconds: 600,
   avoidTopics: [],
 };

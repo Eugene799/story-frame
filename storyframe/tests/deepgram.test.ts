@@ -109,6 +109,28 @@ describe("Deepgram TTS adapter", () => {
     ).rejects.toMatchObject({ code: "NARRATION_AUDIO_INVALID" });
   });
 
+  it("turns a body-read timeout into a sanitized provider failure", async () => {
+    const stalledBody = (async () => ({
+      ok: true,
+      status: 200,
+      arrayBuffer: async () => {
+        throw new DOMException("The operation was aborted due to timeout", "TimeoutError");
+      },
+    })) as unknown as typeof fetch;
+
+    const error = await synthesizeSpeech({
+      settings: SETTINGS,
+      voiceModel: "aura-2-thalia-en",
+      text: "Hello",
+      fetchImpl: stalledBody,
+      timeoutMs: 1000,
+      maxBytes: 1024,
+    }).catch((cause: unknown) => cause);
+
+    expect(error).toBeInstanceOf(ApiError);
+    expect(error).toMatchObject({ status: 502, code: "NARRATION_PROVIDER_FAILED" });
+  });
+
   it("enforces the verified 2,000-character request bound", async () => {
     const fetchImpl = vi.fn() as unknown as typeof fetch;
     await expect(

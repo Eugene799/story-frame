@@ -6,6 +6,11 @@
  */
 
 import type { LongFormChapter, LongFormPlanStatus } from "./longform-contract";
+import { SHORT_FORM_MIN_SECONDS } from "./project-contract";
+
+/** Re-exported so discovery and project briefs share one floor. */
+export { SHORT_FORM_MIN_SECONDS };
+export const SHORT_FORM_MAX_SECONDS = 180;
 
 export type DiscoveryFormat = "short" | "long";
 export type IdeaState = "new" | "saved" | "dismissed" | "used";

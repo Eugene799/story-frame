@@ -3,7 +3,11 @@ import { isIP } from "node:net";
 import { ApiError } from "./api-error";
 import { isPrivateAddress, isUnsafeHostname } from "./host-safety";
 import { defaultBriefFor, emptyDocument } from "../shared/project-defaults";
-import { BACKUP_BUNDLE_MAX_BYTES } from "../shared/studio-contract";
+import {
+  BACKUP_BUNDLE_MAX_BYTES,
+  SHORT_FORM_MAX_SECONDS,
+  SHORT_FORM_MIN_SECONDS,
+} from "../shared/studio-contract";
 import type {
   AnalyticsObservation,
   ApiKeyCreated,
@@ -30,7 +34,12 @@ import type {
   TeamMember,
   TeamRole,
 } from "../shared/studio-contract";
-import type { ProjectDocumentV2, ProjectRecord, ProjectType } from "../shared/project-contract";
+import {
+  minimumBriefSeconds,
+  type ProjectDocumentV2,
+  type ProjectRecord,
+  type ProjectType,
+} from "../shared/project-contract";
 import type {
   LongFormChapter,
   LongFormEntitlement,
@@ -108,6 +117,11 @@ function fingerprint(value: unknown): string {
   return createHash("sha256").update(canonical(value)).digest("hex");
 }
 
+/** Stable fingerprint of the effective discovery preferences. */
+export function discoveryPreferencesFingerprint(preferences: DiscoveryPreferences): string {
+  return fingerprint(preferences);
+}
+
 /** Binds the restorable project state to one checksum for new exports. */
 function backupChecksum(project: unknown, longForm: unknown): string {
   return fingerprint({ project, longForm: longForm ?? null });
@@ -138,10 +152,23 @@ function defaultPreferences(): DiscoveryPreferences {
     platforms: ["youtube"],
     contentGoal: "educate",
     tone: "clear",
-    shortFormDurationSeconds: 45,
+    shortFormDurationSeconds: SHORT_FORM_MIN_SECONDS,
     longFormDurationSeconds: 600,
     avoidTopics: [],
   };
+}
+
+function storedPreferencesFrom(value: unknown): DiscoveryPreferences {
+  // Preferences saved before the 60-second floor may still hold a shorter
+  // value. Normalize that single field on read; writes still reject it.
+  if (
+    isRecord(value) &&
+    typeof value.shortFormDurationSeconds === "number" &&
+    value.shortFormDurationSeconds < SHORT_FORM_MIN_SECONDS
+  ) {
+    return preferencesFrom({ ...value, shortFormDurationSeconds: SHORT_FORM_MIN_SECONDS });
+  }
+  return preferencesFrom(value);
 }
 
 function preferencesFrom(value: unknown): DiscoveryPreferences {
@@ -157,7 +184,12 @@ function preferencesFrom(value: unknown): DiscoveryPreferences {
     platforms: stringList(value.platforms, "platforms", 5, 40),
     contentGoal: text(value.contentGoal, "contentGoal", 80),
     tone: text(value.tone, "tone", 80),
-    shortFormDurationSeconds: integer(value.shortFormDurationSeconds, "shortFormDurationSeconds", 15, 180),
+    shortFormDurationSeconds: integer(
+      value.shortFormDurationSeconds,
+      "shortFormDurationSeconds",
+      SHORT_FORM_MIN_SECONDS,
+      SHORT_FORM_MAX_SECONDS,
+    ),
     longFormDurationSeconds: integer(value.longFormDurationSeconds, "longFormDurationSeconds", 120, 3600),
     avoidTopics: stringList(value.avoidTopics, "avoidTopics", 20, 100),
   };
@@ -417,7 +449,7 @@ export function createStudioService(input: {
     const row = await prefsRow(ownerId);
     if (!row) return null;
     const preferences = row.data.preferences;
-    return isRecord(preferences) ? preferencesFrom(preferences) : null;
+    return isRecord(preferences) ? storedPreferencesFrom(preferences) : null;
   }
 
   async function setPreferences(ownerId: string, preferences: DiscoveryPreferences): Promise<DiscoveryPreferences> {
@@ -429,7 +461,7 @@ export function createStudioService(input: {
     }
     // A preference change must not delete saved ideas, but pending batches from
     // the old niche are marked stale so they cannot be presented as current.
-    const nextFingerprint = fingerprint(preferences);
+    const nextFingerprint = discoveryPreferencesFingerprint(preferences);
     for (const batch of await list(ownerId, "idea_batch")) {
       if (batch.data.preferencesFingerprint !== nextFingerprint && batch.data.stale !== true) {
         try {
@@ -550,7 +582,7 @@ export function createStudioService(input: {
         "No usable evidence was returned, so no idea batch was created. Try again later.",
       );
     }
-    const preferencesFingerprint = fingerprint(preferences);
+    const preferencesFingerprint = discoveryPreferencesFingerprint(preferences);
     const batchId = randomUUID();
     const drafts = await input.providers.ideas({
       preferences,
@@ -584,7 +616,7 @@ export function createStudioService(input: {
     preferences: DiscoveryPreferences,
     format: DiscoveryFormat,
   ): Promise<StudioRow | null> {
-    const preferencesFingerprint = fingerprint(preferences);
+    const preferencesFingerprint = discoveryPreferencesFingerprint(preferences);
     return (await list(ownerId, "idea_batch")).find(
       (row) =>
         row.data.format === format &&
@@ -611,7 +643,7 @@ export function createStudioService(input: {
         quota: await quotaView(),
       };
     }
-    const preferencesFingerprint = fingerprint(preferences);
+    const preferencesFingerprint = discoveryPreferencesFingerprint(preferences);
     const batches = await list(ownerId, "idea_batch");
     let savedBatch = false;
     const current = batches.find(
@@ -826,8 +858,12 @@ export function createStudioService(input: {
     if (!preferences) throw new ApiError(400, "DISCOVERY_PREFERENCES_REQUIRED", "Set preferences before creating a project.");
     const outline = stringList(row.data.outline, "idea.outline", 20, 1000);
     if (outline.length === 0) throw new ApiError(422, "IDEA_OUTLINE_MISSING", "This idea has no outline to create scenes from.");
-    const document = emptyDocument("story");
-    const duration = integer(row.data.durationSeconds, "idea.durationSeconds", 15, 3600);
+    const ideaFormat: DiscoveryFormat = row.data.format === "long" ? "long" : "short";
+    const document = emptyDocument("story", ideaFormat);
+    const requestedDuration = integer(row.data.durationSeconds, "idea.durationSeconds", 15, 3600);
+    // New projects start at their format's floor. An idea that is already
+    // linked to a project was returned above and is never rewritten.
+    const duration = Math.max(minimumBriefSeconds(ideaFormat), requestedDuration);
     document.summary = optionalText(row.data.angle, "idea.angle", 1000);
     document.brief = {
       ...defaultBriefFor("story"),
@@ -835,6 +871,7 @@ export function createStudioService(input: {
       audience: preferences.audience,
       goal: preferences.contentGoal,
       mode: "factual",
+      format: ideaFormat,
       targetDurationSeconds: duration,
       tone: preferences.tone,
     };

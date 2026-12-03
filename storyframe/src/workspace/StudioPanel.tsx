@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import type { ProjectRecord, ProjectSummary } from "../../shared/project-contract";
+import { SHORT_FORM_MAX_SECONDS, SHORT_FORM_MIN_SECONDS } from "../../shared/studio-contract";
 import type {
   AnalyticsObservation,
   ApiKeyCreated,
@@ -77,7 +78,7 @@ const EMPTY_PREFERENCES: DiscoveryPreferences = {
   platforms: ["youtube"],
   contentGoal: "educate",
   tone: "clear",
-  shortFormDurationSeconds: 45,
+  shortFormDurationSeconds: SHORT_FORM_MIN_SECONDS,
   longFormDurationSeconds: 600,
   avoidTopics: [],
 };
@@ -842,8 +843,8 @@ export function StudioPanel({ getAccessToken, onBusyChange, onProjectCreated }: 
                 <span className="field-label">Short-form seconds</span>
                 <input
                   type="number"
-                  min={15}
-                  max={180}
+                  min={SHORT_FORM_MIN_SECONDS}
+                  max={SHORT_FORM_MAX_SECONDS}
                   value={preferences.shortFormDurationSeconds}
                   onChange={(event) =>
                     setPreferences({ ...preferences, shortFormDurationSeconds: Number(event.target.value) })

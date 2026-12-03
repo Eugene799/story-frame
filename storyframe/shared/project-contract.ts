@@ -6,6 +6,18 @@ export const PROJECT_SCHEMA_VERSION = 2;
 export type ProjectType = "story" | "product-ad" | "repurpose";
 export type BriefMode = "factual" | "fiction";
 export type VoicePreference = "warm" | "energetic" | "neutral" | "none";
+/** Durable short/long classification stored on every project brief. */
+export type BriefFormat = "short" | "long";
+
+/** Short-form planning floor: one minute, never lower. */
+export const SHORT_FORM_MIN_SECONDS = 60;
+/** Absolute long-form floor. A deployment may configure a higher long-form minimum. */
+export const LONG_FORM_ABSOLUTE_MIN_SECONDS = 120;
+
+/** The floor a brief of this format must meet on every write. */
+export function minimumBriefSeconds(format: BriefFormat): number {
+  return format === "short" ? SHORT_FORM_MIN_SECONDS : LONG_FORM_ABSOLUTE_MIN_SECONDS;
+}
 
 /** The story brief. Empty draft values are allowed; the server bounds them. */
 export interface ProjectBrief {
@@ -13,6 +25,12 @@ export interface ProjectBrief {
   audience: string;
   goal: string;
   mode: BriefMode;
+  /**
+   * Short-form briefs are floored at SHORT_FORM_MIN_SECONDS and long-form
+   * briefs at LONG_FORM_ABSOLUTE_MIN_SECONDS on every write. Rows written
+   * before this field existed are read as short-form.
+   */
+  format: BriefFormat;
   targetDurationSeconds: number;
   tone: string;
   preset: string;

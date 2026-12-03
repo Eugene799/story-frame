@@ -142,6 +142,7 @@ function documentFor(mode: "factual" | "fiction"): ProjectDocumentV2 {
       audience: factual ? "History viewers" : "Festival audiences",
       goal: factual ? "Explain how the mail moved overnight" : "Show the courier's choice",
       mode,
+      format: "short",
       targetDurationSeconds: 6,
       tone: "Neutral",
       preset: factual ? "Explainer" : "Story short",

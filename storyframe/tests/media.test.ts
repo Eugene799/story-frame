@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { isCatalogReferenceId } from "../server/media";
 import type { MediaRecord, MediaReferenceRecord } from "../shared/media-contract";
 import { USER_A, USER_B } from "./fake-supabase";
 import { documentFixture } from "./project-fixture";
@@ -8,6 +9,14 @@ import { apiRequest, startTestServer } from "./server-helpers";
 // SigV4 signing itself is checked separately by `npm run verify:r2-live`.
 
 const DOCUMENT = documentFixture();
+
+describe("catalog media reference ids", () => {
+  it("recognizes a product UUID but not footage or long-form targets", () => {
+    expect(isCatalogReferenceId("7c9e6679-7425-40de-944b-e07fc1f90ae7")).toBe(true);
+    expect(isCatalogReferenceId("footage:7c9e6679-7425-40de-944b-e07fc1f90ae7")).toBe(false);
+    expect(isCatalogReferenceId("longform:7c9e6679-7425-40de-944b-e07fc1f90ae7")).toBe(false);
+  });
+});
 
 const PNG = Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), Buffer.alloc(120, 1)]);
 const MP3 = Buffer.concat([Buffer.from("ID3"), Buffer.alloc(200, 0)]);

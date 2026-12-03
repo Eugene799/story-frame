@@ -1,14 +1,23 @@
-import type { ProjectBrief, ProjectDocumentV2, ProjectType } from "./project-contract";
+import {
+  minimumBriefSeconds,
+  type BriefFormat,
+  type ProjectBrief,
+  type ProjectDocumentV2,
+  type ProjectType,
+} from "./project-contract";
 
 /** Starting brief values for a new project. Every field remains editable. */
-export function defaultBriefFor(projectType: ProjectType): ProjectBrief {
+export function defaultBriefFor(projectType: ProjectType, format: BriefFormat = "short"): ProjectBrief {
+  const duration = (seconds: number) => Math.max(minimumBriefSeconds(format), seconds);
+
   if (projectType === "product-ad") {
     return {
       topic: "",
       audience: "",
       goal: "",
       mode: "factual",
-      targetDurationSeconds: 30,
+      format,
+      targetDurationSeconds: duration(30),
       tone: "Upbeat",
       preset: "Product spot",
       voicePreference: "energetic",
@@ -21,7 +30,8 @@ export function defaultBriefFor(projectType: ProjectType): ProjectBrief {
       audience: "",
       goal: "",
       mode: "factual",
-      targetDurationSeconds: 45,
+      format,
+      targetDurationSeconds: duration(45),
       tone: "Neutral",
       preset: "Footage excerpt",
       voicePreference: "neutral",
@@ -33,7 +43,8 @@ export function defaultBriefFor(projectType: ProjectType): ProjectBrief {
     audience: "",
     goal: "",
     mode: "fiction",
-    targetDurationSeconds: 60,
+    format,
+    targetDurationSeconds: duration(60),
     tone: "Warm",
     preset: "Story short",
     voicePreference: "warm",
@@ -41,11 +52,11 @@ export function defaultBriefFor(projectType: ProjectType): ProjectBrief {
   };
 }
 
-export function emptyDocument(projectType: ProjectType): ProjectDocumentV2 {
+export function emptyDocument(projectType: ProjectType, format: BriefFormat = "short"): ProjectDocumentV2 {
   return {
     schemaVersion: 2,
     summary: "",
-    brief: defaultBriefFor(projectType),
+    brief: defaultBriefFor(projectType, format),
     scenes: [],
   };
 }

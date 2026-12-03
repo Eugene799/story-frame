@@ -471,6 +471,14 @@ function toReference(row: Record<string, unknown>): MediaReferenceRecord {
   };
 }
 
+const CATALOG_REFERENCE_ID =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+
+/** Catalog products use their UUID as the media reference target id. */
+export function isCatalogReferenceId(refId: string): boolean {
+  return CATALOG_REFERENCE_ID.test(refId);
+}
+
 interface SupabaseMediaStoreOptions {
   url: string;
   serviceRoleKey: string;
@@ -606,17 +614,20 @@ export function createSupabaseMediaStore(options: SupabaseMediaStoreOptions): Me
     const found = rows(
       await request(
         tableUrl("media_references", {
-          select: "id",
+          select: "id,ref_id",
           owner_id: `eq.${ownerId}`,
           project_id: `eq.${projectId}`,
           ref_kind: "eq.other",
-          limit: "1",
+          limit: "1000",
         }),
         { headers: readHeaders },
         "the project catalog reference check",
       ),
     );
-    return found.length > 0;
+    // `other` is polymorphic: footage and long-form references are prefixed and
+    // cascade with the project. Only a catalog product's UUID target survives
+    // the project row and would be stranded by deleting it.
+    return found.some((row) => typeof row.ref_id === "string" && isCatalogReferenceId(row.ref_id));
   }
 
   async function listTargetReferences(ownerId: string, refKind: MediaRefKind, refId: string) {

@@ -15,6 +15,7 @@ const DOCUMENT: ProjectDocumentV2 = {
     audience: "Curious commuters",
     goal: "Explain steel wheels",
     mode: "factual",
+    format: "short",
     targetDurationSeconds: 20,
     tone: "clear",
     preset: "explainer",

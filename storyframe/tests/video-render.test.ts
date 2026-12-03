@@ -22,6 +22,7 @@ const BRIEF: ProjectBrief = {
   audience: "",
   goal: "",
   mode: "factual",
+  format: "short",
   targetDurationSeconds: 60,
   tone: "",
   preset: "",
@@ -235,6 +236,13 @@ describe("video movie builder", () => {
     expect(
       codeOf(() => build({ document: document([scene({ approvedFingerprint: null })]) })),
     ).toBe("VIDEO_SCRIPT_NOT_APPROVED");
+  });
+
+  it("keeps the render floor at one second", () => {
+    expect(() => build({ document: document([scene({ durationSeconds: 1 })]) })).not.toThrow();
+    expect(codeOf(() => build({ document: document([scene({ durationSeconds: 0.5 })]) }))).toBe(
+      "VIDEO_TIMELINE_INVALID",
+    );
   });
 
   it("refuses an unusable or oversized timeline", () => {

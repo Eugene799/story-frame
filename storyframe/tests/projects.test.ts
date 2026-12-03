@@ -6,7 +6,8 @@ import type {
   ProjectRecord,
   ProjectResponse,
 } from "../shared/project-contract";
-import { USER_A, USER_B } from "./fake-supabase";
+import { createSupabaseProjectStore } from "../server/projects";
+import { SERVICE_ROLE_KEY, USER_A, USER_B } from "./fake-supabase";
 import { documentFixture } from "./project-fixture";
 import { apiRequest, startTestServer, type TestApp } from "./server-helpers";
 
@@ -156,6 +157,132 @@ describe("project data model", () => {
 
       // The stored document keeps the revision that produced it.
       expect(app.supabase.revisions[0].document).toMatchObject({ summary: DOCUMENT.summary });
+    } finally {
+      await app.close();
+    }
+  });
+
+  it("floors short-form and long-form briefs on create and save while keeping the marker durable", async () => {
+    const app = await startTestServer();
+
+    try {
+      const short = await createProject(app, USER_A.token, {
+        document: {
+          ...DOCUMENT,
+          brief: { ...DOCUMENT.brief, format: "short", targetDurationSeconds: 45 },
+        },
+      });
+      expect(short.document.brief).toMatchObject({ format: "short", targetDurationSeconds: 60 });
+      expect(app.supabase.projects[0].document).toMatchObject({
+        brief: { format: "short", targetDurationSeconds: 60 },
+      });
+
+      // A legacy document without a marker is short-form, floored, and gains
+      // the explicit marker in the stored document.
+      const legacy = await createProject(app, USER_A.token, {
+        title: "Legacy brief",
+        document: {
+          ...DOCUMENT,
+          brief: { ...DOCUMENT.brief, format: undefined, targetDurationSeconds: 45 },
+        } as unknown as ProjectDocumentV2,
+      });
+      expect(legacy.document.brief).toMatchObject({ format: "short", targetDurationSeconds: 60 });
+      expect(app.supabase.projects[1].document).toMatchObject({
+        brief: { format: "short", targetDurationSeconds: 60 },
+      });
+
+      // A save below the floor is raised, not stored.
+      const lowered: ProjectDocumentV2 = {
+        ...legacy.document,
+        brief: { ...legacy.document.brief, targetDurationSeconds: 30 },
+      };
+      const saved = await apiRequest(app.url, `/api/projects/${legacy.id}`, {
+        method: "PUT",
+        body: JSON.stringify({ title: legacy.title, document: lowered, version: 1 }),
+      });
+      expect(saved.status).toBe(200);
+      const updated = ((await saved.json()) as ProjectResponse).project;
+      expect(updated.document.brief).toMatchObject({ format: "short", targetDurationSeconds: 60 });
+      expect(app.supabase.projects[1].document).toMatchObject({
+        brief: { format: "short", targetDurationSeconds: 60 },
+      });
+
+      const reread = (await (await apiRequest(app.url, `/api/projects/${legacy.id}`)).json()) as ProjectResponse;
+      expect(reread.project.document.brief).toMatchObject({ format: "short", targetDurationSeconds: 60 });
+
+      // An explicit long-form marker still has a floor; it cannot be used to
+      // persist a sub-minute brief.
+      const long = await createProject(app, USER_A.token, {
+        title: "A long brief",
+        document: {
+          ...DOCUMENT,
+          brief: { ...DOCUMENT.brief, format: "long", targetDurationSeconds: 30 },
+        },
+      });
+      expect(long.document.brief).toMatchObject({ format: "long", targetDurationSeconds: 120 });
+      expect(app.supabase.projects[2].document).toMatchObject({
+        brief: { format: "long", targetDurationSeconds: 120 },
+      });
+
+      const loweredLong: ProjectDocumentV2 = {
+        ...long.document,
+        brief: { ...long.document.brief, targetDurationSeconds: 30 },
+      };
+      const longSaved = await apiRequest(app.url, `/api/projects/${long.id}`, {
+        method: "PUT",
+        body: JSON.stringify({ title: long.title, document: loweredLong, version: 1 }),
+      });
+      expect(longSaved.status).toBe(200);
+      const updatedLong = ((await longSaved.json()) as ProjectResponse).project;
+      expect(updatedLong.document.brief).toMatchObject({ format: "long", targetDurationSeconds: 120 });
+      expect(app.supabase.projects[2].document).toMatchObject({
+        brief: { format: "long", targetDurationSeconds: 120 },
+      });
+
+      const invalid = await apiRequest(app.url, "/api/projects", {
+        method: "POST",
+        body: JSON.stringify({
+          projectType: "story",
+          title: "Bad marker",
+          document: { ...DOCUMENT, brief: { ...DOCUMENT.brief, format: "medium" } },
+        }),
+      });
+      expect(invalid.status).toBe(400);
+      expect(await invalid.json()).toMatchObject({ ok: false, error: { code: "INVALID_PROJECT" } });
+    } finally {
+      await app.close();
+    }
+  });
+
+  it("floors a raw backup-style document written directly through the store", async () => {
+    const app = await startTestServer();
+
+    try {
+      const project = await createProject(app);
+      // The media phase of backup restore calls store.update with the document
+      // rebuilt from the raw bundle, never through the HTTP project parser.
+      // Calling the store directly isolates that boundary.
+      const store = createSupabaseProjectStore({
+        url: app.supabase.url,
+        serviceRoleKey: SERVICE_ROLE_KEY,
+        timeoutMs: 5_000,
+      });
+      const raw: ProjectDocumentV2 = {
+        ...project.document,
+        brief: { ...project.document.brief, format: "long", targetDurationSeconds: 30 },
+      };
+
+      const updated = await store.update(USER_A.id, project.id, {
+        title: project.title,
+        document: raw,
+        version: project.version,
+      });
+
+      expect(updated.version).toBe(2);
+      expect(updated.document.brief).toMatchObject({ format: "long", targetDurationSeconds: 120 });
+      expect(app.supabase.projects[0].document).toMatchObject({
+        brief: { format: "long", targetDurationSeconds: 120 },
+      });
     } finally {
       await app.close();
     }

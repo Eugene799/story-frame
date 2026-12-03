@@ -12,6 +12,7 @@ function documentWith(assetIds: string[]): ProjectDocumentV2 {
       audience: "Viewers",
       goal: "Explain the rain",
       mode: "factual",
+      format: "short",
       targetDurationSeconds: 30,
       tone: "Warm",
       preset: "documentary",

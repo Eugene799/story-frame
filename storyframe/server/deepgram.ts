@@ -95,7 +95,18 @@ export async function synthesizeSpeech(options: SynthesizeOptions): Promise<Deep
     );
   }
 
-  const raw = Buffer.from(await response.arrayBuffer());
+  let raw: Buffer;
+  try {
+    // The abort timer covers the body stream too. A timeout here is a provider
+    // failure, not an unhandled server error, so it gets the sanitized code.
+    raw = Buffer.from(await response.arrayBuffer());
+  } catch {
+    throw new ApiError(
+      502,
+      "NARRATION_PROVIDER_FAILED",
+      "Deepgram did not finish sending the narration audio.",
+    );
+  }
   if (raw.length === 0) {
     throw new ApiError(502, "NARRATION_AUDIO_INVALID", "Deepgram returned no audio bytes.");
   }

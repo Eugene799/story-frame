@@ -3,6 +3,8 @@ import { defaultBriefFor } from "../shared/project-defaults";
 import { sceneFingerprint } from "../shared/scene-fingerprint";
 import {
   PROJECT_SCHEMA_VERSION,
+  minimumBriefSeconds,
+  type BriefFormat,
   type BriefMode,
   type ProjectBrief,
   type ProjectDocumentV2,
@@ -48,6 +50,7 @@ export const PROJECT_LIMITS = {
 
 const SCENE_ID_PATTERN = /^[A-Za-z0-9_-]{1,64}$/;
 const BRIEF_MODES: readonly BriefMode[] = ["factual", "fiction"];
+const BRIEF_FORMATS: readonly BriefFormat[] = ["short", "long"];
 const VOICE_PREFERENCES: readonly VoicePreference[] = ["warm", "energetic", "neutral", "none"];
 
 const PROJECT_ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -158,6 +161,7 @@ function parseBrief(value: unknown): ProjectBrief {
       "audience",
       "goal",
       "mode",
+      "format",
       "targetDurationSeconds",
       "tone",
       "preset",
@@ -180,18 +184,27 @@ function parseBrief(value: unknown): ProjectBrief {
     );
   }
 
+  // Documents written before the marker existed are read as short-form. The
+  // parsed document always carries an explicit marker, so the next save is durable.
+  const format = value.format === undefined ? "short" : value.format;
+  if (typeof format !== "string" || !BRIEF_FORMATS.includes(format as BriefFormat)) {
+    throw new ApiError(400, "INVALID_PROJECT", "document.brief.format must be short or long.");
+  }
+  const targetDurationSeconds = readBoundedNumber(
+    value.targetDurationSeconds,
+    "document.brief.targetDurationSeconds",
+    PROJECT_LIMITS.targetDurationMin,
+    PROJECT_LIMITS.targetDurationMax,
+    true,
+  );
+
   return {
     topic: readBoundedText(value.topic, "document.brief.topic", PROJECT_LIMITS.briefTopicChars, true),
     audience: readBoundedText(value.audience, "document.brief.audience", PROJECT_LIMITS.briefAudienceChars, true),
     goal: readBoundedText(value.goal, "document.brief.goal", PROJECT_LIMITS.briefGoalChars, true),
     mode: mode as BriefMode,
-    targetDurationSeconds: readBoundedNumber(
-      value.targetDurationSeconds,
-      "document.brief.targetDurationSeconds",
-      PROJECT_LIMITS.targetDurationMin,
-      PROJECT_LIMITS.targetDurationMax,
-      true,
-    ),
+    format: format as BriefFormat,
+    targetDurationSeconds: Math.max(minimumBriefSeconds(format as BriefFormat), targetDurationSeconds),
     tone: readBoundedText(value.tone, "document.brief.tone", PROJECT_LIMITS.briefToneChars, true),
     preset: readBoundedText(value.preset, "document.brief.preset", PROJECT_LIMITS.briefPresetChars, true),
     voicePreference: voice as VoicePreference,
@@ -761,6 +774,9 @@ export function createSupabaseProjectStore(options: SupabaseProjectStoreOptions)
     get,
 
     async create(ownerId: string, write: ProjectWrite): Promise<ProjectRecord> {
+      // Internal callers (backup restore, template copy) reach the store without
+      // the HTTP parser, so enforce the marker and short-form floor here too.
+      const document = parseDocument(write.document);
       const created = rows(
         await request(
           endpoint,
@@ -777,8 +793,8 @@ export function createSupabaseProjectStore(options: SupabaseProjectStoreOptions)
               owner_id: ownerId,
               project_type: write.projectType,
               title: write.title,
-              schema_version: write.document.schemaVersion,
-              document: write.document,
+              schema_version: document.schemaVersion,
+              document,
               version: 1,
             }),
           },
@@ -792,6 +808,7 @@ export function createSupabaseProjectStore(options: SupabaseProjectStoreOptions)
     },
 
     async update(ownerId: string, projectId: string, update: ProjectUpdate): Promise<ProjectRecord> {
+      const document = parseDocument(update.document);
       const query = new URLSearchParams({
         id: `eq.${projectId}`,
         owner_id: `eq.${ownerId}`,
@@ -810,8 +827,8 @@ export function createSupabaseProjectStore(options: SupabaseProjectStoreOptions)
             },
             body: JSON.stringify({
               title: update.title,
-              document: update.document,
-              schema_version: update.document.schemaVersion,
+              document,
+              schema_version: document.schemaVersion,
               version: update.version + 1,
               updated_at: new Date().toISOString(),
             }),

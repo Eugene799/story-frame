@@ -145,6 +145,7 @@ function documentFor(): ProjectDocumentV2 {
       audience: "Internal",
       goal: "Prove the lip sync route, copy path, and ledger",
       mode: "fiction",
+      format: "short",
       targetDurationSeconds: 5,
       tone: "Neutral",
       preset: "Story short",
