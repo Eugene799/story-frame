@@ -110,6 +110,8 @@ jobs:
           BASE_BRANCH: story-frame
         run: |
           set -euo pipefail
+          # A bare command failure would exit without saying which one; name it.
+          trap 'echo "::error::The baseline step stopped at line ${LINENO} running: ${BASH_COMMAND}"' ERR
           sha="${EXPECTED_COMMIT:-unknown}"
           short="${sha:0:7}"
           branch="automation/release-baseline-${short}"
@@ -177,7 +179,7 @@ jobs:
           for _ in 1 2 3 4 5 6 7 8 9 10; do
             listing="$(gh run list --branch "$branch" --event pull_request --limit 20 \
               --json databaseId,conclusion)"
-            runs="$(printf '%s' "$listing" | jq 'length')"
+            runs="$(printf '%s' "${listing:-[]}" | jq 'length' 2>/dev/null || echo 0)"
             pending="$(printf '%s' "$listing" \
               | jq -r '[.[] | select(.conclusion == "action_required")][0].databaseId // empty')"
             if [ -n "$pending" ] || [ "$runs" -gt 0 ]; then break; fi
@@ -202,8 +204,13 @@ jobs:
           # that check on the head is green, so poll that state and merge.
           deadline=$((SECONDS + 540))
           while true; do
+            # GitHub can report `statusCheckRollup: null` while it recomputes
+            # mergeability after a check finishes. That is not a failure, so
+            # tolerate both the null and a transient `gh` error and poll again.
             readout="$(gh pr view "$pr" --json mergeStateStatus,statusCheckRollup \
-              --jq '[.mergeStateStatus, ([.statusCheckRollup[] | select(.conclusion == "FAILURE" or .conclusion == "CANCELLED" or .conclusion == "TIMED_OUT") | .name] | join(", "))] | @tsv')"
+              --jq '[.mergeStateStatus, ((.statusCheckRollup // [])
+                | map(select(.conclusion == "FAILURE" or .conclusion == "CANCELLED" or .conclusion == "TIMED_OUT") | .name)
+                | join(", "))] | @tsv' || true)"
             IFS=$'\t' read -r merge_state failed <<< "$readout"
             if [ -n "$failed" ]; then
               echo "::error::The baseline pull request #${pr} has a failing check (${failed}), so it was not merged."
