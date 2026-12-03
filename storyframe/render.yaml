@@ -12,10 +12,12 @@ services:
     buildCommand: npm ci --include=dev && npm run build
     startCommand: npm start
     healthCheckPath: /api/health
-    # After CI Checks Pass. A Blueprint applies this and service creation
-    # accepts it; changing the trigger on an existing service is dashboard-only
-    # (Settings -> Build & Deploy -> Auto-Deploy).
-    autoDeployTrigger: checksPass
+    # On Commit, not After CI Checks Pass: checksPass waits for every check on
+    # the commit, including this repository's "Deploy preflight" check, and that
+    # check waits for the commit to be live, so a merge would never deploy. CI
+    # gates the pull request instead and the preflight workflow verifies the
+    # live commit afterwards.
+    autoDeployTrigger: commit
     envVars:
       - key: NODE_ENV
         value: production

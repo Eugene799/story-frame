@@ -1,8 +1,13 @@
 name: Deploy preflight
 
-# Runs after the CI workflow for a push to the deploy branch. Render starts a
-# deploy only after those checks pass, so this job waits for the public origin
-# to report the pushed commit and then probes the live service.
+# Runs after the CI workflow for a push to the deploy branch. Render deploys on
+# the commit itself (`autoDeployTrigger: commit`), so this job verifies the
+# deploy that is already running: it waits for the public origin to report the
+# pushed commit and then probes the live service.
+#
+# Do not switch Render back to `checksPass`: it would wait for every check on
+# the commit, including this workflow's check, while this workflow waits for the
+# commit to be live. That ordering deadlocks and no deploy ever starts.
 #
 # `workflow_run` only fires when this file is present on the repository's
 # default branch. Until then, use the manual dispatch below.

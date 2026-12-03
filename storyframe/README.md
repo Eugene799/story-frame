@@ -216,9 +216,12 @@ NODE_ENV=production HOST=0.0.0.0 PORT=8080 npm start
   with the service role, so a missing Phase 11 or Phase 12C migration fails the deploy check instead of the first
   affected request. Exit `0` all passed, `1` something failed, `2` no usable origin.
 - [`render.yaml`](render.yaml) declares one always-on web service: `npm ci --include=dev && npm run build`, `npm start`,
-  `healthCheckPath: /api/health`, `HOST=0.0.0.0`, `NODE_ENV=production`, `autoDeployTrigger: checksPass` so a deploy waits
-  for CI, and every credential as `sync: false` so it is entered in the dashboard. The instance has to stay awake on a
-  paid plan: the media, image, video, and lip sync sweeps are in-process timers, so a sleeping instance advances nothing.
+  `healthCheckPath: /api/health`, `HOST=0.0.0.0`, `NODE_ENV=production`, `autoDeployTrigger: commit` so a merge deploys
+  immediately, and every credential as `sync: false` so it is entered in the dashboard. `checksPass` is deliberately not
+  used: Render would wait for the `Verify the public origin after deploy` check, which waits for that deploy, so nothing
+  would ever go live. The preflight workflow verifies the deployed commit after CI instead. The instance has to stay awake
+  on a paid plan: the media, image, video, and lip sync sweeps are in-process timers, so a sleeping instance advances
+  nothing.
   A second instance is safe to run — each sweep takes a
   stored lease first — and a restart resumes the paid work (see [Durable job advancement](#durable-job-advancement)).
 
@@ -360,7 +363,7 @@ PID) before moving on.
 | Start command | `npm start` |
 | Health check path | `/api/health` |
 | Repository link | This repository, connected through a Git provider in *Settings → Build & Deploy* |
-| Auto-deploy | **After CI Checks Pass** (dashboard only — see below) |
+| Auto-deploy | **On Commit** (`commit` — see below) |
 
 Add `NODE_ENV=production` and `HOST=0.0.0.0`; the platform supplies `PORT`. That `NODE_ENV` is visible to the build
 as well, which makes `npm ci` skip devDependencies, so the build command keeps them with `--include=dev` — otherwise
@@ -368,14 +371,15 @@ as well, which makes `npm ci` skip devDependencies, so the build command keeps t
 
 **Auto-deploy depends on how the repository is linked, so check it instead of assuming.** The previous service — same
 public repository URL, auto-deploy on — never deployed on a push: every deploy was API-triggered. The service rebuilt for
-this checklist deployed by itself on a push (`trigger: new_commit`, three seconds after CI went green), so a public URL is
+this checklist deployed by itself on a push (`trigger: new_commit`), so a public URL is
 not on its own enough to make the trigger inert; what matters is whether Render knows the repository through a Git
 provider. Confirm *Settings → Build & Deploy → Repository* names the repository rather than a bare URL.
-[`render.yaml`](render.yaml) pins `autoDeployTrigger: checksPass` and service creation accepts it, but changing the
-trigger on an existing service is dashboard-only — the Render API takes only the deprecated `autoDeploy: yes` (=
-`commit`) and silently drops `checksPass` — so it is one dashboard click: *Settings → Build & Deploy → Auto-Deploy →
-**After CI Checks Pass***. Render does not deploy a commit for which it detects no checks, so keep the CI workflow in
-place.
+[`render.yaml`](render.yaml) pins `autoDeployTrigger: commit`, and the Render API sets the same value on an existing
+service: `PATCH /v1/services/<id>` with `{"autoDeployTrigger":"commit"}` (the dashboard equivalent is *Settings → Build &
+Deploy → Auto-Deploy → **On Commit***). Do not select *After CI Checks Pass*: Render would wait for every check on the
+commit, including the `Verify the public origin after deploy` check, while that check waits for the commit to be live, so
+a merge would never deploy. With `commit`, Render deploys on the push; CI still runs on the pull request and on the merge
+commit, and `.github/workflows/deploy-preflight.yml` verifies the deployed commit afterwards.
 
 **2. Set the environment.** Required, or `/api/health` answers `503`: `SUPABASE_URL`, `SUPABASE_PUBLISHABLE_KEY`,
 `SUPABASE_SERVICE_ROLE_KEY`, `R2_ENDPOINT`, `R2_BUCKET_NAME`, `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY`, and

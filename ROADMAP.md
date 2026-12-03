@@ -59,8 +59,8 @@ migration gate has passed; the remaining checks still gate release.
    the 12B footage/transcript columns, and all six Phase 14 spend/R2 views.
 3. **Push the branch and open the PR.** No PR exists yet, so GitHub CI has not
    run against these commits. The local checks are green, but that is not the
-   same as a green remote check run. Render auto-deploys `story-frame` after
-   checks pass, so merge and deploy deliberately.
+   same as a green remote check run. Render auto-deploys `story-frame` on the
+   commit, so merge and deploy deliberately.
 4. **Exercise the image-history path against the migrated hosted schema.** The
    local `verify:sql` check proves the FK and view behavior; one live project
    deletion should confirm an image row survives with a null project and remains
