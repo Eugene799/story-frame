@@ -71,11 +71,12 @@ without printing values. Fix the stored env before pushing.
   `.github/workflows/deploy-preflight.yml` waits up to 15 minutes for
   `/api/version` to report that commit, runs `npm run preflight:deploy`, and
   uploads the log. It verifies the deploy; it cannot gate it.
-- Because Render no longer blocks on checks, the pre-merge gate is the pull
-  request's CI run: do not merge without a green **`Typecheck, unit tests,
-  build, SQL`** check. `story-frame` is currently unprotected, so GitHub does not
-  enforce that yet; enabling branch protection with that required check makes
-  the gate mandatory.
+- Because Render no longer blocks on checks, GitHub is the pre-merge gate.
+  `story-frame` is protected: it requires a pull request before merging, requires
+  the **`Typecheck, unit tests, build, SQL`** check on the pull request head, and
+  applies those rules to administrators. Direct pushes, force pushes, and branch
+  deletion are rejected. No approving review is required, so the repository
+  owner can merge their own pull request once CI is green.
 - A push to any branch other than `story-frame` runs CI but does not deploy.
 
 ## 1. Cut and check the candidate locally
@@ -83,18 +84,14 @@ without printing values. Fix the stored env before pushing.
 ```bash
 cd storyframe
 git fetch origin
-git switch story-frame      # or: git switch -c story-frame --track origin/story-frame
-git pull --ff-only origin story-frame
+git switch -c <candidate-branch> --no-track origin/story-frame
 git status --short          # must print nothing
 git rev-parse HEAD          # record this as CANDIDATE
 ```
 
-If the work is on another branch, fast-forward `story-frame` to it; do not
-force-push and do not merge a commit that has not passed CI:
-
-```bash
-git merge --ff-only <candidate-branch>
-```
+Cut the branch from `origin/story-frame`; `story-frame` requires a pull request,
+so the release lands through one and a direct push is rejected. Do not merge a
+commit that has not passed CI.
 
 Run exactly what CI runs:
 
@@ -126,19 +123,22 @@ first release that includes it. The free instance may be asleep; the first
 request can fail with an origin error. Warm `/api/health` and rerun the
 preflight before treating that as a regression.
 
-## 2. Push and watch CI
+## 2. Push the branch, open the pull request, and watch CI
 
 ```bash
-git push origin HEAD:story-frame
+git push -u origin HEAD
+gh pr create --base story-frame --head "$(git branch --show-current)" \
+  --title "<title>" --body "<what changed and how it was checked>"
 ```
 
-Resolve any non-fast-forward by fetching and merging normally. Never
-`git push --force` a shared branch.
+The pull request is the release gate: branch protection requires it and the
+`Typecheck, unit tests, build, SQL` check on its head. Resolve a non-fast-forward
+by fetching and merging normally; never `git push --force` a shared branch.
 
-Find the run for the pushed commit and wait for it:
+Find the run for the pull request head and wait for it:
 
 ```bash
-gh run list --workflow CI --branch story-frame --limit 3
+gh run list --workflow CI --branch "$(git branch --show-current)" --limit 3
 gh run watch <run-id> --exit-status
 ```
 
@@ -149,18 +149,26 @@ gh api "repos/Eugene799/story-frame/commits/$(git rev-parse HEAD)/check-runs" \
   --jq '.check_runs[] | {name, status, conclusion}'
 ```
 
-Expected: exactly one check named `Typecheck, unit tests, build, SQL`, with
-`status: "completed"` and `conclusion: "success"`. The audited run #100 on
-`961f26c` took 37 seconds from creation to success, so a normal run is short; a
-queued or cancelled run is not a pass. A newer push
-cancels the older run because of the workflow's `concurrency` group, so watch
-the run for the current HEAD.
+Expected: every check run named `Typecheck, unit tests, build, SQL` on the pull
+request head is `status: "completed"` with `conclusion: "success"`. The same job
+can appear once for the branch push and once for the pull request; both must
+pass. The audited run #100 on `961f26c` took 37 seconds from creation to
+success, so a normal run is short; a queued or cancelled run is not a pass. A
+newer push cancels the older run because of the workflow's `concurrency` group,
+so watch the run for the current HEAD.
 
 When CI finishes, the preflight workflow starts and adds a second check,
 `Verify the public origin after deploy`, on the same commit. It verifies the
 live deploy; it is not a deploy gate.
 
-## 3. Confirm Render started on the push
+Once the required check is green, merge the pull request with a squash merge so
+`story-frame` stays linear:
+
+```bash
+gh pr merge <number> --squash --delete-branch
+```
+
+## 3. Confirm Render started on the merge
 
 ```bash
 curl -fsS -H "Authorization: Bearer $RENDER_API_KEY" \
@@ -171,13 +179,19 @@ curl -fsS -H "Authorization: Bearer $RENDER_API_KEY" \
                 finishedAt: .deploy.finishedAt}'
 ```
 
-Expected: a deploy whose `commit` equals `$(git rev-parse HEAD)`, ending
+Expected: a deploy whose `commit` equals the squash merge commit, ending
 `status: "live"`. With the `commit` trigger it normally appears within seconds
-of the push and before CI finishes; that ordering is expected. A deploy for a
-different commit means the branch or trigger is wrong — stop and inspect, do not
-trigger a manual deploy.
+of the merge and before the merge commit's CI run finishes; that ordering is
+expected. Record the merge commit for the checks in step 4:
 
-If no deploy appears within a few minutes of the push, check the trigger, the
+```bash
+MERGE_COMMIT=$(gh pr view <number> --json mergeCommit --jq .mergeCommit.oid)
+```
+
+A deploy for a different commit means the branch or trigger is wrong — stop and
+inspect, do not trigger a manual deploy.
+
+If no deploy appears within a few minutes of the merge, check the trigger, the
 branch, and that Render sees the repository through a Git provider. A manual
 deploy bypasses the trigger, so use one only after recording why it did not
 fire.
@@ -186,7 +200,7 @@ fire.
 
 `.github/workflows/deploy-preflight.yml` runs automatically after the `CI`
 workflow succeeds on a push to `story-frame`. It waits up to 15 minutes for
-`/api/version` on the public origin to report the pushed commit, then runs the
+`/api/version` on the public origin to report the merge commit, then runs the
 deploy preflight with `EXPECTED_COMMIT` set, so a stale or mismatched deploy
 fails the job and the log is uploaded as an artifact. It probes the public
 origin only; the env and schema portions of the preflight need deploy values
@@ -194,7 +208,7 @@ and stay manual. `workflow_run` fires only when the workflow file exists on the
 repository's default branch; until then, dispatch it by hand:
 
 ```bash
-gh workflow run "Deploy preflight" -f commit="$(git rev-parse HEAD)"
+gh workflow run "Deploy preflight" -f commit="$MERGE_COMMIT"
 ```
 
 The same checks run manually:
@@ -202,14 +216,14 @@ The same checks run manually:
 ```bash
 curl -fsS https://storyframe-nse9.onrender.com/api/version | jq .
 curl -fsS https://storyframe-nse9.onrender.com/api/health | jq .
-EXPECTED_COMMIT=$(git rev-parse HEAD) npm run preflight:deploy -- https://storyframe-nse9.onrender.com
+EXPECTED_COMMIT="$MERGE_COMMIT" npm run preflight:deploy -- https://storyframe-nse9.onrender.com
 ```
 
 Accept the release only when all of these hold:
 
-- `/api/version` returns `{"commit": "<HEAD>", "builtAt": "<ISO time>"}` with the
-  full commit id equal to `git rev-parse HEAD`. The endpoint is `no-store`, so a
-  CDN or proxy cannot hide an old build.
+- `/api/version` returns `{"commit": "<MERGE_COMMIT>", "builtAt": "<ISO time>"}`
+  with the full commit id equal to `$MERGE_COMMIT`. The endpoint is `no-store`,
+  so a CDN or proxy cannot hide an old build.
 - `/api/health` returns `200` with
   `{"ok": true, "ready": {"auth": true, "ledger": true, "storage": true}}`.
   `503` means a required deploy value is missing or the process did not start.
@@ -246,15 +260,16 @@ build is new.
 
 ```bash
 git fetch origin
-git switch story-frame
-git pull --ff-only origin story-frame
+git switch -c revert/<bad-commit> --no-track origin/story-frame
 git revert --no-edit <bad-commit>
-git push origin HEAD:story-frame
+git push -u origin HEAD
+gh pr create --base story-frame --head "$(git branch --show-current)" \
+  --title "Revert <bad-commit>" --body "Restores the last known-good state."
 ```
 
-Render deploys the revert commit on the push, and CI runs on it; the preflight
-then verifies the deployed commit. This leaves a reviewable trail and is the
-right path when there is time.
+Merge the pull request once the required check is green. Render deploys the
+revert merge commit, and the preflight verifies it. This leaves a reviewable
+trail and is the right path when there is time.
 
 **Schema rule.** Migrations are applied out of band and are forward-only;
 [`supabase/migrations/README.md`](../../supabase/migrations/README.md) is the
