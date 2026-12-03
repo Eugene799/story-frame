@@ -287,9 +287,11 @@ commit id in that case; treat the release as unverified.
 
 A failed step in `.github/workflows/deploy-preflight.yml` opens an issue titled
 `Post-deploy verification failed for <short sha>`, or comments on the open one
-for that commit, with the run URL and which check failed. This is the
-notification path: the workflow verifies a deploy and does not gate it, so a red
-run does not stop traffic.
+for that commit, with the run URL and which check failed. When the record is the
+stale part, the issue also names the `GH_TOKEN` requirement and the `--fix`
+command that rewrites the rows, so the fix does not start with pasting output by
+hand. This is the notification path: the workflow verifies a deploy and does not
+gate it, so a red run does not stop traffic.
 
 ## 5. Roll back
 
