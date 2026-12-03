@@ -54,11 +54,17 @@ is stale it runs `--fix` itself and opens a pull request titled
 hand-written pull request. That needs `RENDER_API_KEY` as a repository secret,
 because the `Last deploy` row can only be written from the service's deploy
 list; `RENDER_SERVICE_ID` defaults to the service in the table. Without the
-secret the workflow files the issue instead of opening the pull request. It
-also dispatches CI for the baseline branch (`gh workflow run ci.yml`), because
-GitHub holds the run a workflow-opened pull request triggers for manual
-approval; without the dispatch the branch's required check would wait for a
-click.
+secret the workflow files the issue instead of opening the pull request.
+
+GitHub creates the run that a workflow-opened pull request triggers in an
+approval-required state, and that is the run branch protection evaluates. The
+workflow starts it itself with
+`gh api --method POST repos/<owner>/<repo>/actions/runs/<id>/approve`, so the
+required check runs without an approval click. A `workflow_dispatch` run cannot
+take its place: GitHub evaluates checks only from `push`, `pull_request`,
+`pull_request_review`, `pull_request_target`, `deployment` and
+`deployment_status` runs, so a dispatched run's checks do not satisfy a
+required check even when they pass on the same commit.
 
 Read the live values without changing anything (the key needs service read
 access; never print it):
@@ -98,11 +104,11 @@ without printing values. Fix the stored env before pushing.
 - The workflow is `.github/workflows/ci.yml` at the repository root (name `CI`).
   Its one job is named **`Typecheck, unit tests, build, SQL`**. That job name is
   the check name to look for in GitHub and in branch-protection rules. It runs
-  on `push` and `pull_request`, and on `workflow_dispatch` for the baseline
-  branch the post-deploy workflow pushes; the dispatch is how that branch's
-  required check starts without an approval click. The dispatch passes the
-  commit the branch was cut from as `base`, so the forward-only migration diff
-  still runs.
+  on `push` and `pull_request`, and on `workflow_dispatch` for manual runs on a
+  branch, which passes the commit the branch was cut from as `base` so the
+  forward-only migration diff still runs. A dispatched run's checks do not
+  satisfy the required check, so the post-deploy workflow starts the baseline
+  pull request's own run instead of dispatching one.
 - The CI job runs in `storyframe/` on Node 26: `npm ci --no-audit --no-fund`,
   `npm run check:migrations`, `npm run check`, `npm test`, `npm run build`,
   `npm run verify:sql`.

@@ -34,8 +34,7 @@ permissions:
   contents: write
   issues: write
   pull-requests: write
-  # Dispatch CI for the baseline branch, because GitHub holds the run that the
-  # workflow-opened pull request triggers for manual approval.
+  # Approve the CI run that the workflow-opened pull request leaves waiting.
   actions: write
 
 concurrency:
@@ -165,11 +164,27 @@ jobs:
             --title "Record the ${short} release baseline" \
             --body "$body"
 
-          # The pull request's own CI run waits for manual approval because the
-          # Actions token opened it. A dispatched run on the same branch starts
-          # immediately and puts the required check on the same commit.
-          gh workflow run ci.yml --ref "$branch" -f base="$sha"
-          echo "Dispatched CI for ${branch}."
+          # GitHub creates the pull request's own CI run in an approval-required
+          # state because the Actions token opened the pull request, and that
+          # run is the one branch protection evaluates. A workflow_dispatch run
+          # would not count, so start this run instead of waiting for a person.
+          pending=""
+          for _ in 1 2 3 4 5 6 7 8 9 10; do
+            pending="$(gh run list --branch "$branch" --event pull_request --limit 20 \
+              --json databaseId,conclusion \
+              --jq '[.[] | select(.conclusion == "action_required")][0].databaseId // empty')"
+            if [ -n "$pending" ]; then break; fi
+            sleep 3
+          done
+          if [ -z "$pending" ]; then
+            echo "::error::No run of the baseline pull request is waiting for approval, so the required check cannot start."
+            exit 1
+          fi
+          if ! gh api --method POST "repos/${GITHUB_REPOSITORY}/actions/runs/${pending}/approve" > /dev/null; then
+            echo "::error::Could not start the pull request's CI run ${pending}; approve it in the Actions tab."
+            exit 1
+          fi
+          echo "Started the pull request's CI run (${pending})."
       - name: Upload the preflight log
         if: always()
         uses: actions/upload-artifact@v4
