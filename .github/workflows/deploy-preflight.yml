@@ -15,8 +15,10 @@ name: Deploy preflight
 # A failed verification opens (or comments on) an issue for the commit, because
 # nobody watches the Actions tab for a post-deploy job that no longer gates the
 # deploy. A stale recorded baseline is the exception: the workflow runs the
-# runbook check with `--fix` and opens the docs pull request itself, so a release
-# does not cost a hand-written second pull request or a hand-closed issue.
+# runbook check with `--fix`, opens the docs pull request itself, approves its
+# held CI run, and squash-merges it once that check is green, closing any older
+# baseline pull request it supersedes. A release costs no hand-written second
+# pull request, no approval click, no manual merge, and no hand-closed issue.
 on:
   workflow_run:
     workflows: ["CI"]
@@ -123,68 +125,121 @@ jobs:
           fi
 
           # A re-run of the same commit must not push a second, diverging commit
-          # onto the branch a pull request is already using.
-          already="$(gh pr list --head "$branch" --state open --json number --jq '.[0].number // empty')"
-          if [ -n "$already" ]; then
-            echo "The baseline pull request for ${short} is already open: #${already}"
-            exit 0
+          # onto the branch a pull request is already using. A re-run still
+          # finishes the job: the pull request that is already open is approved,
+          # waited on, and merged below.
+          pr="$(gh pr list --head "$branch" --state open --json number --jq '.[0].number // empty')"
+          if [ -n "$pr" ]; then
+            echo "The baseline pull request for ${short} is already open: #${pr}"
+          else
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git switch --create "$branch"
+
+            deploy_before="$(grep -m1 -E '^\|[[:space:]]*Last deploy' "$runbook" || true)"
+            npm run check:runbook -- "$PREFLIGHT_ORIGIN" --fix
+            deploy_after="$(grep -m1 -E '^\|[[:space:]]*Last deploy' "$runbook" || true)"
+
+            if git diff --quiet -- "$runbook"; then
+              echo "::error::The runbook check failed but --fix rewrote nothing, so the recorded rows are not the cause; fix the cause in the code instead."
+              exit 1
+            fi
+            if [ "$deploy_before" = "$deploy_after" ]; then
+              echo "::error::The \`Last deploy\` row was not rewritten, so RENDER_API_KEY could not read the service's deploys; no baseline pull request was opened."
+              exit 1
+            fi
+
+            git add "$runbook"
+            git commit -m "Record the ${short} release baseline" \
+              -m "The deploy preflight verified ${sha} on ${PREFLIGHT_ORIGIN} and rewrote the hosted-settings rows from the live deploy."
+            git push origin "HEAD:refs/heads/${branch}"
+
+            body="$(printf '%s\n' \
+              "The deploy preflight verified \`${sha}\` on ${PREFLIGHT_ORIGIN}, so the recorded baseline in \`storyframe/docs/runbooks/release.md\` is stale." \
+              "" \
+              "This is the \`--fix\` run: it rewrites only the \`Deployed commit\` and \`Last deploy\` rows. The pull request merges itself: the workflow starts its own CI run, waits for the \`Typecheck, unit tests, build, SQL\` check, and squash-merges it. The merge deploys a documentation-only commit, which the runbook check accepts as ahead of the record it just wrote." \
+              "" \
+              "- Verified commit: \`${sha}\`" \
+              "- Preflight run: ${run_url}" \
+              "- Opened by \`.github/workflows/deploy-preflight.yml\`; no row was typed by hand.")"
+            gh pr create --base "$BASE_BRANCH" --head "$branch" \
+              --title "Record the ${short} release baseline" \
+              --body "$body"
+            pr="$(gh pr view "$branch" --json number --jq '.number')"
           fi
-
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git switch --create "$branch"
-
-          deploy_before="$(grep -m1 -E '^\|[[:space:]]*Last deploy' "$runbook" || true)"
-          npm run check:runbook -- "$PREFLIGHT_ORIGIN" --fix
-          deploy_after="$(grep -m1 -E '^\|[[:space:]]*Last deploy' "$runbook" || true)"
-
-          if git diff --quiet -- "$runbook"; then
-            echo "::error::The runbook check failed but --fix rewrote nothing, so the recorded rows are not the cause; fix the cause in the code instead."
-            exit 1
-          fi
-          if [ "$deploy_before" = "$deploy_after" ]; then
-            echo "::error::The \`Last deploy\` row was not rewritten, so RENDER_API_KEY could not read the service's deploys; no baseline pull request was opened."
-            exit 1
-          fi
-
-          git add "$runbook"
-          git commit -m "Record the ${short} release baseline" \
-            -m "The deploy preflight verified ${sha} on ${PREFLIGHT_ORIGIN} and rewrote the hosted-settings rows from the live deploy."
-          git push origin "HEAD:refs/heads/${branch}"
-
-          body="$(printf '%s\n' \
-            "The deploy preflight verified \`${sha}\` on ${PREFLIGHT_ORIGIN}, so the recorded baseline in \`storyframe/docs/runbooks/release.md\` is stale." \
-            "" \
-            "This is the \`--fix\` run: it rewrites only the \`Deployed commit\` and \`Last deploy\` rows. Merge it once the \`Typecheck, unit tests, build, SQL\` check is green. The merge deploys a documentation-only commit, which the runbook check accepts as ahead of the record it just wrote." \
-            "" \
-            "- Verified commit: \`${sha}\`" \
-            "- Preflight run: ${run_url}" \
-            "- Opened by \`.github/workflows/deploy-preflight.yml\`; no row was typed by hand.")"
-          gh pr create --base "$BASE_BRANCH" --head "$branch" \
-            --title "Record the ${short} release baseline" \
-            --body "$body"
 
           # GitHub creates the pull request's own CI run in an approval-required
           # state because the Actions token opened the pull request, and that
           # run is the one branch protection evaluates. A workflow_dispatch run
           # would not count, so start this run instead of waiting for a person.
           pending=""
+          runs=0
           for _ in 1 2 3 4 5 6 7 8 9 10; do
-            pending="$(gh run list --branch "$branch" --event pull_request --limit 20 \
-              --json databaseId,conclusion \
-              --jq '[.[] | select(.conclusion == "action_required")][0].databaseId // empty')"
-            if [ -n "$pending" ]; then break; fi
+            listing="$(gh run list --branch "$branch" --event pull_request --limit 20 \
+              --json databaseId,conclusion)"
+            runs="$(printf '%s' "$listing" | jq 'length')"
+            pending="$(printf '%s' "$listing" \
+              | jq -r '[.[] | select(.conclusion == "action_required")][0].databaseId // empty')"
+            if [ -n "$pending" ] || [ "$runs" -gt 0 ]; then break; fi
             sleep 3
           done
-          if [ -z "$pending" ]; then
-            echo "::error::No run of the baseline pull request is waiting for approval, so the required check cannot start."
+          if [ "$runs" -eq 0 ]; then
+            echo "::error::No run of the baseline pull request exists, so the required check cannot start."
             exit 1
           fi
-          if ! gh api --method POST "repos/${GITHUB_REPOSITORY}/actions/runs/${pending}/approve" > /dev/null; then
-            echo "::error::Could not start the pull request's CI run ${pending}; approve it in the Actions tab."
+          if [ -n "$pending" ]; then
+            if ! gh api --method POST "repos/${GITHUB_REPOSITORY}/actions/runs/${pending}/approve" > /dev/null; then
+              echo "::error::Could not start the pull request's CI run ${pending}; approve it in the Actions tab."
+              exit 1
+            fi
+            echo "Started the pull request's CI run (${pending})."
+          else
+            echo "The pull request's CI run is already under way or complete."
+          fi
+
+          # The green required check was the last thing a person waited for and
+          # clicked. Branch protection reports the pull request CLEAN only once
+          # that check on the head is green, so poll that state and merge.
+          deadline=$((SECONDS + 540))
+          while true; do
+            readout="$(gh pr view "$pr" --json mergeStateStatus,statusCheckRollup \
+              --jq '[.mergeStateStatus, ([.statusCheckRollup[] | select(.conclusion == "FAILURE" or .conclusion == "CANCELLED" or .conclusion == "TIMED_OUT") | .name] | join(", "))] | @tsv')"
+            IFS=$'\t' read -r merge_state failed <<< "$readout"
+            if [ -n "$failed" ]; then
+              echo "::error::The baseline pull request #${pr} has a failing check (${failed}), so it was not merged."
+              exit 1
+            fi
+            if [ "$merge_state" = "CLEAN" ]; then break; fi
+            if [ "$SECONDS" -ge "$deadline" ]; then
+              echo "::error::Baseline pull request #${pr} did not become mergeable within 9 minutes (state: ${merge_state:-unknown}); merge it by hand once its check is green."
+              exit 1
+            fi
+            sleep 15
+          done
+          if ! gh pr merge "$pr" --squash; then
+            echo "::error::Baseline pull request #${pr} reported CLEAN but the squash merge failed; merge it in GitHub."
             exit 1
           fi
-          echo "Started the pull request's CI run (${pending})."
+          echo "Merged #${pr}; the documentation-only deploy it triggers keeps the record current."
+          git push origin --delete "$branch" \
+            || echo "::warning::Merged #${pr} but could not delete ${branch}."
+
+          # A release that lands while a baseline pull request is still open
+          # leaves that older pull request recording a commit the table has
+          # moved past. Close it here instead of leaving it for a person.
+          superseded="$(gh pr list --state open --limit 100 --json number,headRefName \
+            --jq '.[] | select(.headRefName | startswith("automation/release-baseline-")) | "\(.number)\t\(.headRefName)"')"
+          while IFS=$'\t' read -r stale stale_branch; do
+            if [ -n "$stale" ] && [ "$stale" != "$pr" ]; then
+              gh pr comment "$stale" --body "Superseded by #${pr}, which recorded \`${sha}\` and merged itself."
+              gh pr close "$stale"
+              if [ -n "$stale_branch" ]; then
+                git push origin --delete "$stale_branch" \
+                  || echo "::warning::Closed #${stale} but could not delete ${stale_branch}."
+              fi
+              echo "Closed superseded baseline pull request #${stale}."
+            fi
+          done <<< "$superseded"
       - name: Upload the preflight log
         if: always()
         uses: actions/upload-artifact@v4
@@ -194,9 +249,11 @@ jobs:
           if-no-files-found: ignore
           retention-days: 14
       - name: File an issue instead of failing silently
-        # The baseline step turned a stale record into a reviewable pull request;
-        # that pull request is the action a person would take, so it does not
-        # also need an issue that someone has to close by hand.
+        # The baseline step records a stale baseline itself and merges its pull
+        # request once the required check is green, so a finished automation
+        # does not also need an issue that someone has to close by hand. Only a
+        # step that could not finish (missing key, failed check, refused merge)
+        # reaches this issue.
         if: failure() && steps.baseline.outcome != 'success'
         env:
           PREFLIGHT_RESULT: ${{ steps.preflight.outcome || 'skipped' }}
@@ -217,7 +274,7 @@ jobs:
             "" \
             "The commit is still live: the preflight verifies a deploy, it does not gate one." \
             "" \
-            "If only the recorded baseline is stale, the workflow rewrites the rows and opens a \`Record the <short> release baseline\` pull request instead of this issue; when that pull request is missing, reproduce the check locally and let it rewrite the rows:" \
+            "If only the recorded baseline is stale, the workflow rewrites the rows, opens a \`Record the <short> release baseline\` pull request, and merges it once its required check is green, instead of filing this issue; when that pull request was not opened or was not merged, reproduce the check locally and let it rewrite the rows:" \
             "" \
             "    export GH_TOKEN=<token with repository read access>  # proves a documentation-only gap" \
             "    export RENDER_API_KEY=<Render key>  # optional: also checks the deploy row" \
