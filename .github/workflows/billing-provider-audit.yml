@@ -19,17 +19,21 @@ jobs:
     name: Read-only Stripe provider-first reconciliation
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: storyframe
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
           node-version: 22
           cache: npm
+          cache-dependency-path: storyframe/package-lock.json
       - run: npm ci
       - name: Restore provider cursor
         uses: actions/cache/restore@v4
         with:
-          path: .billing-provider-state.json
+          path: storyframe/.billing-provider-state.json
           key: billing-provider-state-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: |
             billing-provider-state-
@@ -60,8 +64,8 @@ jobs:
             echo "No provider-first report was produced." >> "$GITHUB_STEP_SUMMARY"
           fi
       - name: Save provider cursor
-        if: always() && hashFiles('.billing-provider-state.json') != ''
+        if: always() && hashFiles('storyframe/.billing-provider-state.json') != ''
         uses: actions/cache/save@v4
         with:
-          path: .billing-provider-state.json
+          path: storyframe/.billing-provider-state.json
           key: billing-provider-state-${{ github.run_id }}-${{ github.run_attempt }}
