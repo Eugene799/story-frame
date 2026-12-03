@@ -114,7 +114,16 @@ jobs:
             "- Deploy preflight: ${PREFLIGHT_RESULT}" \
             "- Release runbook check: ${RUNBOOK_RESULT}" \
             "" \
-            "The commit is still live: the preflight verifies a deploy, it does not gate one. Fix the cause, or update the hosted-settings table in \`storyframe/docs/runbooks/release.md\` when only the record is stale, then re-run the workflow.")"
+            "The commit is still live: the preflight verifies a deploy, it does not gate one." \
+            "" \
+            "If only the recorded baseline is stale, reproduce the check locally and let it rewrite the rows:" \
+            "" \
+            "    export GH_TOKEN=<token with repository read access>  # proves a documentation-only gap" \
+            "    export RENDER_API_KEY=<Render key>  # optional: also checks the deploy row" \
+            "    export RENDER_SERVICE_ID=srv-dc3vnonf3r2c739s443g" \
+            "    npm run check:runbook -- ${PREFLIGHT_ORIGIN} --fix" \
+            "" \
+            "\`GH_TOKEN\` (or the \`GITHUB_TOKEN\` this workflow sets) is required to prove that a newer live commit is documentation only; without it the check reports the gap as unproven and fails. \`--fix\` rewrites the \`Deployed commit\` and \`Last deploy\` rows in \`storyframe/docs/runbooks/release.md\`; commit them and land the change through a pull request. If the cause is not the record, fix it in the code instead, then re-run this workflow.")"
           existing="$(gh issue list --state open --limit 100 --json number,title \
             --jq '.[] | "\(.number)\t\(.title)"' \
             | awk -F '\t' -v title="$TITLE" '$2 == title { print $1; exit }' || true)"
