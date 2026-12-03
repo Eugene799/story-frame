@@ -135,9 +135,11 @@ without printing values. Fix the stored env before pushing.
   uploads the log. It verifies the deploy; it cannot gate it. With
   `RENDER_API_KEY` set the wait also reads the service's deploy list: a
   commit with no Render deploy after three minutes gets one started through
-  the API for that commit, so a missed webhook delivery costs no step, and a
+  the API for that commit, so a missed webhook delivery costs no step, a
   deploy that ends `build_failed`, `update_failed`, `canceled`, or
-  `pre_deploy_failed` fails the run at once with that cause.
+  `pre_deploy_failed` fails the run at once with that cause, and a deploy that
+  reports `live` while `/api/version` still serves an older build gets the same
+  commit rebuilt with the build cache cleared.
 - Because Render no longer blocks on checks, GitHub is the pre-merge gate.
   `story-frame` is protected: it requires a pull request before merging, requires
   the **`Typecheck, unit tests, build, SQL`** check on the pull request head,
@@ -288,6 +290,18 @@ missed webhook costs no step. A manual deploy is only the fallback when that
 request fails, and the run names the HTTP status then; it bypasses the trigger,
 so use one only after recording why it did not fire.
 
+A deploy can also report `live` while the process keeps serving the previous
+build. `/api/version` is `no-store`, so that is a stale build, not a cached
+response. The `f5356d88` release on 2026-12-03 did this: the auto-deploy was
+`live` at 19:57:33, but `/api/version` kept returning `21227b96` until a
+cache-clearing rebuild finished at 20:09:08. The preflight handles that state
+too: after three minutes of a `live` deploy that still does not serve the
+commit, it starts the same commit again through the API with
+`clearCache: clear`, waits for the rebuilt deploy, and fails with that cause if
+the origin still serves the older build once the rebuild is `live`. A rejected
+rebuild request fails the run with the HTTP status and names a manual deploy
+with **Clear build cache** as the fallback.
+
 ## 4. Verify what is live
 
 `.github/workflows/deploy-preflight.yml` runs automatically after the `CI`
@@ -296,9 +310,14 @@ workflow succeeds on a push to `story-frame`. It waits up to 15 minutes for
 deploy preflight with `EXPECTED_COMMIT` set, so a stale or mismatched deploy
 fails the job and the log is uploaded as an artifact. With `RENDER_API_KEY` set
 the wait also reads the Render deploy list: no deploy for the commit after
-three minutes is started through the API and then waited on, and a deploy that
+three minutes is started through the API and then waited on; a deploy that
 ended `build_failed`, `update_failed`, `canceled`, or `pre_deploy_failed` fails
-the run with that cause instead of a bare timeout. It probes the public origin only; the env and schema portions of
+the run with that cause instead of a bare timeout; and a deploy that is `live`
+while the origin still serves an older build is started again for the same
+commit with the build cache cleared. The rebuild gets its own time, normally
+under two minutes on this service, and the run fails with the stale-build cause
+if the origin still does not serve the commit once the rebuilt deploy is
+`live`. It probes the public origin only; the env and schema portions of
 the preflight need deploy values and stay manual. `workflow_run` fires only when the workflow file exists on the
 repository's default branch; until then, dispatch it by hand:
 
