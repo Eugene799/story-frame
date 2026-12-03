@@ -1,4 +1,6 @@
 import { randomUUID } from "node:crypto";
+import { mkdirSync, writeFileSync } from "node:fs";
+import { dirname, resolve } from "node:path";
 import { loadEnvFile } from "node:process";
 import { fileURLToPath } from "node:url";
 import { createStoryframeServer } from "../server/app";
@@ -24,6 +26,8 @@ try {
 }
 
 const requireLive = process.argv.includes("--require-live");
+const saveIndex = process.argv.indexOf("--save");
+const savePath = saveIndex === -1 ? null : process.argv[saveIndex + 1] ?? null;
 const videoKey = process.env.JSON2VIDEO_API_KEY?.trim();
 if (!videoKey) {
   console.log("SKIP verify:video-live - JSON2VIDEO_API_KEY is not configured, so no paid render was requested.");
@@ -426,6 +430,12 @@ async function main(): Promise<number> {
           playedBytes.subarray(4, 8).toString() === "ftyp",
         `status=${playback.status} bytes=${playedBytes?.length ?? 0}`,
       );
+      if (savePath && playedBytes) {
+        const absolute = resolve(savePath);
+        mkdirSync(dirname(absolute), { recursive: true });
+        writeFileSync(absolute, playedBytes);
+        console.log(`Saved MP4: ${absolute}`);
+      }
 
       const usageRows = await serviceRows(
         `video_usage?select=status,credits_counted,duration_seconds,rate_version&render_id=eq.${exportId}`,

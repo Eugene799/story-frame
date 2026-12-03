@@ -36,6 +36,41 @@ describe("BriefPanel fiction notes", () => {
     expect(onChange).not.toHaveBeenCalled();
   });
 
+  it("clamps short-form and long-form durations to their floors", () => {
+    const short = briefFixture({ format: "short", targetDurationSeconds: 60 });
+    const onChange = vi.fn();
+    const first = render(
+      <BriefPanel brief={short} onChange={onChange} onStoryNotesChange={vi.fn()} />,
+    );
+
+    expect(screen.getByLabelText("Target duration (seconds)")).toHaveAttribute("min", "60");
+    fireEvent.change(screen.getByLabelText("Target duration (seconds)"), {
+      target: { value: "45" },
+    });
+    expect(onChange).toHaveBeenLastCalledWith({ ...short, targetDurationSeconds: 60 });
+
+    fireEvent.change(screen.getByLabelText("Format"), { target: { value: "long" } });
+    expect(onChange).toHaveBeenLastCalledWith({
+      ...short,
+      format: "long",
+      targetDurationSeconds: 120,
+    });
+    first.unmount();
+
+    const long = briefFixture({ format: "long", targetDurationSeconds: 120 });
+    const onLongChange = vi.fn();
+    render(<BriefPanel brief={long} onChange={onLongChange} onStoryNotesChange={vi.fn()} />);
+
+    expect(screen.getByLabelText("Target duration (seconds)")).toHaveAttribute("min", "120");
+    fireEvent.change(screen.getByLabelText("Target duration (seconds)"), {
+      target: { value: "30" },
+    });
+    expect(onLongChange).toHaveBeenLastCalledWith({ ...long, targetDurationSeconds: 120 });
+
+    fireEvent.change(screen.getByLabelText("Format"), { target: { value: "short" } });
+    expect(onLongChange).toHaveBeenLastCalledWith({ ...long, format: "short" });
+  });
+
   it("keeps the fiction-only notes out of a factual brief", () => {
     render(
       <BriefPanel

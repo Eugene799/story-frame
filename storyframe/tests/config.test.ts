@@ -17,6 +17,22 @@ describe("transcription source URL lifetime", () => {
   });
 });
 
+describe("long-form duration bounds", () => {
+  it("keeps the fixed 300-second cap despite a max override", () => {
+    const config = loadConfig({ LONG_FORM_MIN_SECONDS: "120", LONG_FORM_MAX_SECONDS: "600" });
+    expect(config.longForm.limits.targetDurationMax).toBe(300);
+  });
+
+  it("allows the 120-second floor and clamps lower values", () => {
+    expect(loadConfig({ LONG_FORM_MIN_SECONDS: "120" }).longForm.limits.targetDurationMin).toBe(120);
+    expect(loadConfig({ LONG_FORM_MIN_SECONDS: "60" }).longForm.limits.targetDurationMin).toBe(120);
+  });
+
+  it("keeps 180 seconds as the default floor", () => {
+    expect(loadConfig({}).longForm.limits.targetDurationMin).toBe(180);
+  });
+});
+
 describe("abandon threshold", () => {
   it("defaults comfortably above the provider and auth timeouts", () => {
     const config = loadConfig({});

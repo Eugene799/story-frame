@@ -35,12 +35,12 @@ evidence of a live provider, hosted migration, or production capacity check.
 | 16C | Fake-backed | Reusable brand recipes without private media. | — |
 | 16D | Fake-backed | Vertical/square/horizontal center-crop plans and text limits. | — |
 | 17 | **Open gate** | Local launch-audit checks: secret-free health, auth/origin refusal, API-key digest storage, public-route auth. | Hosted security review, real journeys, secret rotation, provider terms, backup policy, and operational runbooks. |
-| 18 | Implemented | Fake and real long-form plans, owner-scoped Pro/Studio gate, durable assembly lease, chapter review, narration/render. | Live long-form render verification against hosted providers. |
+| 18 | Implemented | Fake and real long-form plans, owner-scoped Pro/Studio gate, durable assembly lease, chapter review, narration/render; duration floor configurable with `LONG_FORM_MIN_SECONDS`; the 300-second cap is fixed. Live run on 2026-12-02 passed the disposable project, Ollama outline, three reviewed chapters, and 1,300-character Deepgram narration ($0.039). | Long-form render is blocked by the JSON2Video account: this plan allows 120 seconds per movie and held 43 credits when the 120-second proof needed 120. Add credits or lower the minimum to the plan's allowance (`LONG_FORM_MIN_SECONDS=120`), then rerun `verify:longform-live`. |
 | 19 | Fake-backed | Translation variants preserve the original, glossary, timing warnings with the deterministic fake translator only; no live translation adapter ships. | Live translation is outside the launch scope; keep variants demo-labeled. Localized narration also needs non-English Aura-2 models; `server/narration.ts` is currently English-only. |
 | 20 | Fake-backed | Account connection, exact draft preview, confirmation, stale refusal, demo analytics with definitions/windows. **Publishing** tab lists drafts, loads demo analytics, and has real YouTube connect/status/disconnect controls. OAuth callback, signed state, PKCE, encrypted token storage, refresh, and revoke are implemented and tested against local doubles; `npm run verify:youtube-gate` checks the gate. | Live OAuth client/channel verification, real publishing/analytics adapters, and the Cloud quota/audit gate. Manual/export is the default unless every gate input is green and Data Access is approved. |
 | 21 | Fake-backed | Hashed API keys, scoped public project/job routes, quotas, sanitized templates, and durable signed webhook delivery with HTTPS/SSRF destination checks pinned to the validated address, idempotency, exponential retries, keyset-paginated lease-backed sweeps, and persisted failure records. **Developer** Studio tab added. | Live endpoint acceptance, key rotation policy, and external-client acceptance tests. The public job result itself remains explicitly fake. |
 | 22 | **Open gate** | Local concurrent-read smoke, backup restore into a fresh fake instance, and a read-only `npm run verify:load` harness with p50/p95/p99, status counts, and thresholds. | Measured hosted load, multi-instance behavior, isolated disaster-recovery restore, and documented RPO/RTO. |
-| D1–D5 | Fake-backed | Preferences, demo evidence cards, save/dismiss/replace/feedback, refresh, conversion with provenance. A read-only YouTube adapter with an injected Data API client and a Pacific-Time quota ledger is implemented and fake-backed tested, with a disabled-by-default `selectStudioProviders` seam; every card stays demo-labeled. | Set `YOUTUBE_DISCOVERY_MODE=live` with a real `AIza` Data API key; migrations 41–42 are applied. Then verify real evidence, metrics, and the D1–D5 quota budget. SerpApi Google Trends is deferred unless search-interest is in launch scope. Production discovery policy remains. |
+| D1–D5 | Fake-backed | Preferences, demo evidence cards, save/dismiss/replace/feedback, refresh, conversion with provenance. A read-only YouTube adapter with an injected Data API client and a Pacific-Time quota ledger is implemented and fake-backed tested, with a disabled-by-default `selectStudioProviders` seam; every card stays demo-labeled. | Set `YOUTUBE_DISCOVERY_MODE=live` with a real `AIza` Data API key; migrations 41–42 are applied. The 2026-12-02 readiness gate passed 6/6 (mode, key shape, ledger reads, release RPCs), but live mode is not enabled and no real evidence card has been exercised. Then verify real evidence, metrics, and the D1–D5 quota budget. SerpApi Google Trends is deferred unless search-interest is in launch scope. Production discovery policy remains. |
 | D6 | **Open gate** | Local discovery audit checks every idea/evidence item is demo-labeled and conversion provenance is retained. | Production provider audit, metric definitions, source licensing, and claim review. |
 
 ## Minimum-launch scope and checklist
@@ -127,8 +127,13 @@ read them yet.
   `DEEPGRAM_API_KEY`, `JSON2VIDEO_API_KEY`, `SUPABASE_URL`,
   `SUPABASE_PUBLISHABLE_KEY` (or `SUPABASE_ANON_KEY`), `SUPABASE_SERVICE_ROLE_KEY`,
   `R2_ENDPOINT`, `R2_BUCKET_NAME`, `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY`; set
-  `LONG_FORM_PROVIDER=real` (the default). No new integration. Verify one Pro/Studio
-  long-form plan through narration and render.
+  `LONG_FORM_PROVIDER=real` (the default). No new integration. The 2026-12-02 run passed
+  the outline, chapter, and narration stages, then the render was refused: this JSON2Video
+  plan allows 120 seconds per movie and the account held 43 credits against the 120 the
+  120-second proof needed. Add credits (or upgrade the plan), set
+  `LONG_FORM_MIN_SECONDS=120` to match the plan, and rerun
+  `npm run verify:longform-live -- --duration 120 --chapters 3 --save artifacts/live/long-form-120s.mp4`
+  through a ready MP4.
 - [ ] **8. D6 production discovery audit** — after the YouTube evidence path; verify real
   source URLs, metrics, observation windows, provider terms, and that demo labels are gone
   only where the evidence is genuinely live. Use

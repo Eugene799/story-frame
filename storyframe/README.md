@@ -114,7 +114,7 @@ Other commands:
 
 ```bash
 npm run check             # TypeScript type-check (app, server, scripts, tests)
-npm test                  # Vitest (108 files / 1,070 tests; mocked providers + fake Supabase)
+npm test                  # Vitest (108 files / 1,074 tests; mocked providers + fake Supabase)
 npm run verify:local-gates # local fake-backed checks for Phase 17/22/D6 gates
 npm run verify:load -- --help # Phase 22 read-only load harness; --approve sends requests
 npm run verify:youtube-gate # YouTube OAuth preflight; --technical stays local, --discovery checks live migrations 41–42 and ledger reads
@@ -931,12 +931,18 @@ project belongs to the verified Supabase user, carries one of three kinds (`stor
 stores a **versioned** `document`. Two numbers matter and they are not the same: `schema_version` is the shape of the
 document, while `version` is the optimistic concurrency token for the row.
 
-Document **schema 2** carries the brief (`topic`, `audience`, `goal`, factual/fiction, target duration, tone, preset,
-voice preference, planning budget) and scenes with a stable id, order, narration, visual direction, asset ids,
-on-screen text, duration, approval, approval fingerprint, per-component locks, and optional fiction continuity notes.
-Stored schema 1 rows are upgraded
+Document **schema 2** carries the brief (`format` short/long, `topic`, `audience`, `goal`, factual/fiction, target
+duration, tone, preset, voice preference, planning budget) and scenes with a stable id, order, narration, visual
+direction, asset ids, on-screen text, duration, approval, approval fingerprint, per-component locks, and optional
+fiction continuity notes. Stored schema 1 rows are upgraded
 on read and written back as schema 2 on the next save; the migration adds empty visual/on-screen fields, zero
 durations, unlocked components, and a default brief rather than guessing content.
+
+The brief's `format` marker is durable and is written by every project create, save, revision restore, backup
+import, and template copy. A short-form brief is clamped to at least 60 seconds and a long-form brief to at least
+120 seconds (the absolute long-form minimum; a deployment may configure a higher plan minimum). Older documents
+without a marker are read as short-form and gain the marker on their next save. The render gate is separate: it
+still accepts a timeline of at least 1 second.
 
 Every accepted write appends an immutable revision in the same transaction: the `projects_record_revision` trigger
 copies the new row into `project_revisions`, numbered by `projects.version`. History cannot drift from the row, and a
@@ -1315,8 +1321,9 @@ returns the affected and preserved components, lock conflicts, timing deltas, pr
 USD/video credits. Nothing is written by this call.
 
 Applying recomputes the plan from the stored commands against the current project. A changed version/fingerprint,
-expired plan, unknown image, or lock conflict is refused before the save. The `apply_edit_plan` database function then
-locks the plan, rechecks its base version/fingerprint and expiry, updates the project conditionally, and marks the plan
+expired plan, unknown image, or lock conflict is refused before the save. The rebuilt document also passes the normal
+project parser, because the `apply_edit_plan` database function writes the project row itself. The function then locks
+the plan, rechecks its base version/fingerprint and expiry, updates the project conditionally, and marks the plan
 applied in one transaction. It appends exactly one normal project revision, so the prior revision is the bounded undo
 point (the Settings tab's existing restore path); a failure cannot leave the project saved while the plan still looks
 proposed. Plans are stored in `edit_plans`; the browser has no table or function access, and a model may only propose the
@@ -1569,7 +1576,7 @@ for comments and exact-fingerprint approval.
   or `failed` plus attempts and the last safe error on the public job. Templates strip
   asset ids and product media, then create independent projects with new scene ids. The **Developer** tab creates and revokes keys,
   shows a new token and webhook secret once, and documents the public routes.
-- **D1–D5 discovery:** preferences, six demo evidence-backed idea cards, save,
+- **D1–D5 discovery:** preferences (short-form ideas are floored at 60 seconds; a stored legacy value below 60 is normalized to 60 on read; project briefs carry a durable short/long marker and short-form writes are floored at 60 seconds while long-form writes are floored at 120 seconds, and the render gate remains 1 second), six demo evidence-backed idea cards, save,
   dismiss, replace, feedback, new-batch refresh, and conversion into an editable
   story project with provenance retained in the idea record. Every card is
   labeled demo; no live trend source, metric, or claim is fabricated. A read-only
@@ -1587,8 +1594,10 @@ for comments and exact-fingerprint approval.
   A search or videos call that throws refunds the failed attempt's account batch
   or refresh slot through the release RPCs while leaving its quota reservation
   spent. `npm run verify:youtube-gate -- --discovery` checks the mode, key,
-  migration 41–42 readability, and release RPCs before live is enabled.
-  No `AIza` key exists, so every card stays demo-labeled.
+  migration 41–42 readability, and release RPCs before live is enabled. The
+  2026-12-02 readiness run passed 6/6 with a configured `AIza` key, but live mode
+  is not enabled in the retained environment and no real evidence card has been
+  exercised, so every card stays demo-labeled.
 
 Migrations 24–42 are applied. Migrations 24–34 were applied through the management API on 2026-12-02; migrations 35–40 were applied on 2026-11-30. The YouTube
 quota and account ledgers (41–42) were applied through the management API on 2026-12-02. Phase 17
@@ -1770,6 +1779,21 @@ accounting is a nominal project-attributable estimate, not a provider invoice. N
 were removed with the disposable user, so this table is the durable record of those calls. Earlier exploratory
 attempts from the same session are not itemized; the table covers only the runs whose output was retained in
 `/tmp/phase10-live.log` and `/tmp/phase10-live-fiction.log`.
+
+**Live acceptance (2026-12-02).** `npm run verify:video-live -- --require-live` rendered a 6-second MP4 against
+JSON2Video (18/18; **6 credits**; saved `artifacts/live/live-short-form.mp4`).
+`npm run verify:phase10-live -- --fiction --save-dir artifacts/live` completed **18/18** with a real Deepgram
+narration and a 10-second render (**10 credits**; saved `artifacts/live/short-form-fiction.mp4`); that harness
+passes the narration and credit checks but does not print the narration character count.
+`LONG_FORM_MIN_SECONDS=120 npm run verify:longform-live -- --duration 120 --chapters 3` passed **11/14**: the
+disposable project, Ollama outline, three reviewed chapters, and 1,300-character Deepgram narration
+(**$0.039**) all succeeded. JSON2Video then rejected the render because the account held **43 credits** and the
+movie needed **120**; no long-form credits were charged and no long-form MP4 exists. The 6-second and 10-second
+runs account for the **16 retained short-form render credits**; they are separate from the 2026-11-27 table.
+`LONG_FORM_MIN_SECONDS` was added because this JSON2Video plan caps one movie at 120 seconds; the default floor
+remains 180. Separately, `YOUTUBE_DISCOVERY_MODE=live npm run verify:youtube-gate -- --discovery` passed **6/6**
+(mode, key shape, migrations 41–42, and the slot-release RPCs); that is readiness evidence, not a live evidence
+card.
 
 **Cleanup evidence.** Each completed run asserted that the project `DELETE` returned 200, a follow-up `GET` returned
 404, and a hosted `media_metadata` query for the project returned zero rows; after deleting the disposable auth user,

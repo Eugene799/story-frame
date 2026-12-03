@@ -1,4 +1,6 @@
 import { randomUUID } from "node:crypto";
+import { mkdirSync, writeFileSync } from "node:fs";
+import { join, resolve } from "node:path";
 import { loadEnvFile } from "node:process";
 import { isDeepStrictEqual } from "node:util";
 import { fileURLToPath } from "node:url";
@@ -299,6 +301,9 @@ async function main(): Promise<number> {
   try {
     user = await createUser();
 
+    const saveIndex = process.argv.indexOf("--save-dir");
+    const saveDir = saveIndex === -1 ? null : resolve(process.argv[saveIndex + 1] ?? "artifacts/live");
+    if (saveDir) mkdirSync(saveDir, { recursive: true });
     const requested: ("factual" | "fiction")[] = process.argv.includes("--factual")
       ? ["factual"]
       : process.argv.includes("--fiction")
@@ -514,6 +519,11 @@ async function main(): Promise<number> {
           bytes.subarray(4, 8).toString() === "ftyp",
         `bytes=${bytes.length}`,
       );
+      if (saveDir && bytes.length > 0) {
+        const file = join(saveDir, `short-form-${mode}.mp4`);
+        writeFileSync(file, bytes);
+        console.log(`Saved MP4: ${file}`);
+      }
 
       const rows = await serviceRows(
         `media_metadata?select=id,kind,status&project_id=eq.${projectId}&kind=eq.video`,

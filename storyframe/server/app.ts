@@ -1286,7 +1286,9 @@ export function createStoryframeServer(options: ServerOptions = {}): Server {
           settings: narrationSettings,
           voiceModel: voice.model,
           text: chunk,
-          timeoutMs: config.providerTimeoutMs,
+          // Narration has its own (longer) timeout; the AI planning timeout is
+          // too short for a near-limit TTS chunk and aborted valid audio.
+          timeoutMs: config.narration.timeoutMs,
           maxBytes: 16 * 1024 * 1024,
           fetchImpl,
         });
@@ -1310,7 +1312,9 @@ export function createStoryframeServer(options: ServerOptions = {}): Server {
       const media = await persistGeneratedAudio(request.ownerId, request.projectId, bytes, contentType);
       await requireMediaStore().addReference(request.ownerId, request.projectId, media.id, {
         refKind: "other",
-        refId: request.planId,
+        // Prefixed so project deletion can tell this plan reference from a
+        // catalog product UUID; both use the polymorphic `other` kind.
+        refId: `longform:${request.planId}`,
       });
       return {
         mediaId: media.id,
@@ -1808,7 +1812,12 @@ export function createStoryframeServer(options: ServerOptions = {}): Server {
   const server = createHttpServer((request, response) => {
     void handleRequest(request, response).catch((error: unknown) => {
       const { status, body } = toErrorResponse(error);
-      if (status >= 500) log.error(`[ai] ${body.error.code} status=${status}`);
+      if (status >= 500) {
+        log.error(`[ai] ${body.error.code} status=${status}`);
+        // The client gets a sanitized error; the server log keeps the cause so a
+        // generic INTERNAL_ERROR can be diagnosed without reproducing it blind.
+        if (error instanceof Error) log.error(`[ai] ${error.name}: ${error.message}`);
+      }
       if (!response.headersSent) sendJson(response, status, body);
       else response.end();
     });
@@ -5135,6 +5144,11 @@ export function createStoryframeServer(options: ServerOptions = {}): Server {
         if (!rebuilt.plan.canApply) {
           throw new HttpError(409, "EDIT_PLAN_LOCKED", rebuilt.plan.blockedReasons.join(" "), rebuilt.plan);
         }
+        // The database function updates the project row directly, bypassing
+        // the project store's parser. Apply the same validation here so an
+        // edit plan can never persist a sub-floor brief or another document
+        // shape the normal write path would reject.
+        const document = parseDocument(rebuilt.document);
         // The database function applies the document and marks the plan in one
         // transaction. It also rechecks the plan version, expiry, and base
         // fingerprint, so a concurrent save cannot leave the two out of sync.
@@ -5144,7 +5158,7 @@ export function createStoryframeServer(options: ServerOptions = {}): Server {
           planId,
           current.version,
           input.fingerprint,
-          rebuilt.document,
+          document,
         );
         const project = await store.get(user.id, projectId);
         if (project.version !== appliedVersion) {
