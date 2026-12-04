@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ProjectDocumentV2, ProjectScene } from "../shared/project-contract";
 import type { FormatPlan } from "../shared/studio-contract";
@@ -194,6 +194,20 @@ describe("video export panel", () => {
     render(panel());
 
     expect(await screen.findByText(/Next export canvas:/)).toHaveTextContent("horizontal · 16:9");
+  });
+
+  it("refreshes the active plan when the window regains focus", async () => {
+    const backend = installBackend({ formats: [FORMAT_PLAN] });
+    render(panel());
+    expect(await screen.findByText(/Next export canvas:/)).toHaveTextContent("square · 1:1");
+
+    backend.setFormats([HORIZONTAL_FORMAT_PLAN]);
+    act(() => {
+      window.dispatchEvent(new Event("focus"));
+    });
+
+    await waitFor(() => expect(screen.getByText(/Next export canvas:/)).toHaveTextContent("horizontal · 16:9"));
+    expect(backend.requests.filter((request) => request.path.endsWith("/formats"))).toHaveLength(2);
   });
 
   it("refreshes the active plan and does not submit when the newest plan changed", async () => {

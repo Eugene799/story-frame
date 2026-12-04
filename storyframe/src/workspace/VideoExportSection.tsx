@@ -108,20 +108,27 @@ export function VideoExportSection({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [projectId]);
 
-  // The newest saved plan is what the server will use for the next render.
+  // The newest saved plan is what the server will use for the next render. A
+  // plan saved in another tab cannot update this one until focus returns.
   useEffect(() => {
     let active = true;
     setFormatPlan(null);
-    (async () => {
+    async function loadFormatPlan(): Promise<void> {
       try {
         const next = await fetchActiveFormatPlan(await getAccessToken());
         if (active) setFormatPlan(next);
       } catch {
         if (active) setFormatPlan(null);
       }
-    })();
+    }
+    const onFocus = () => {
+      void loadFormatPlan();
+    };
+    void loadFormatPlan();
+    window.addEventListener("focus", onFocus);
     return () => {
       active = false;
+      window.removeEventListener("focus", onFocus);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [projectId]);
