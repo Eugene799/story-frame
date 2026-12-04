@@ -21,7 +21,8 @@ name: Deploy preflight
 # held CI run, and squash-merges it once that check is green, closing any older
 # baseline pull request it supersedes. That path finishes green and files no
 # issue, because the stale record was handled rather than left broken; only a
-# step that could not finish is red and files one. A release costs no
+# step that could not finish is red and files one. A later passing run, or the
+# baseline pull request merging, closes those issues. A release costs no
 # hand-written second pull request, no approval click, no manual merge, and no
 # hand-closed issue.
 on:
@@ -78,10 +79,14 @@ jobs:
           cache-dependency-path: storyframe/package-lock.json
       - run: npm ci --no-audit --no-fund
       - name: Wait for the deploy to serve the expected commit
+        id: wait
         env:
           RENDER_API_KEY: ${{ secrets.RENDER_API_KEY }}
           RENDER_SERVICE_ID: ${{ vars.RENDER_SERVICE_ID || 'srv-dc3vnonf3r2c739s443g' }}
         run: |
+          step_name="Wait for the deploy to serve the expected commit"
+          source scripts/workflow-failure.sh
+
           # Render creates the deploy row within seconds of the push (three
           # seconds on 2026-12-03). A commit with no row at all is not a slow
           # deploy: the push event never reached Render, GitHub does not
@@ -159,22 +164,19 @@ jobs:
                   status_code="${reply##*$'\n'}"
                   started="$(printf '%s' "${reply%$'\n'*}" | jq -r '.id // empty' 2>/dev/null || true)"
                   if [ "$status_code" != "201" ] && [ "$status_code" != "202" ]; then
-                    echo "::error::Render has no deploy for ${EXPECTED_COMMIT} after $((deploy_grace / 60)) minutes, and starting one through the API failed (HTTP ${status_code:-unreachable}). Check the service's Git connection and the scope of RENDER_API_KEY, then start one by hand (Render dashboard, Manual Deploy)."
-                    exit 1
+                    fail "Render has no deploy for ${EXPECTED_COMMIT} after $((deploy_grace / 60)) minutes, and starting one through the API failed (HTTP ${status_code:-unreachable}). Check the service's Git connection and the scope of RENDER_API_KEY, then start one by hand (Render dashboard, Manual Deploy)."
                   fi
                   echo "Render had no deploy for ${EXPECTED_COMMIT}; started ${started:-a deploy} through the API."
                   trigger_attempted=1
                   grace=$((SECONDS + deploy_grace))
                 elif [ "$trigger_attempted" -eq 1 ] && [ "$SECONDS" -ge "$grace" ]; then
-                  echo "::error::Render still has no deploy for ${EXPECTED_COMMIT} after $((deploy_grace / 60)) minutes even though one was started through the API, so ${PREFLIGHT_ORIGIN} will not serve it. Read the service's events on Render, fix the cause, and push again."
-                  exit 1
+                  fail "Render still has no deploy for ${EXPECTED_COMMIT} after $((deploy_grace / 60)) minutes even though one was started through the API, so ${PREFLIGHT_ORIGIN} will not serve it. Read the service's events on Render, fix the cause, and push again."
                 fi
               else
                 read -r deploy_id deploy_status deploy_rank <<< "$record"
                 case "$deploy_status" in
                   build_failed|update_failed|canceled|pre_deploy_failed)
-                    echo "::error::Render deploy ${deploy_id} for ${EXPECTED_COMMIT} ended as ${deploy_status}, so ${PREFLIGHT_ORIGIN} will not serve it. Read that deploy's log on Render, fix the cause, and push again."
-                    exit 1
+                    fail "Render deploy ${deploy_id} for ${EXPECTED_COMMIT} ended as ${deploy_status}, so ${PREFLIGHT_ORIGIN} will not serve it. Read that deploy's log on Render, fix the cause, and push again."
                     ;;
                 esac
                 if [ "$deploy_rank" = "superseded" ]; then
@@ -194,8 +196,7 @@ jobs:
                         rebuild_live_since=$SECONDS
                         echo "Cache-cleared rebuild ${deploy_id} for ${EXPECTED_COMMIT} is live; waiting for ${PREFLIGHT_ORIGIN} to serve it (serving ${live})."
                       elif [ $((SECONDS - rebuild_live_since)) -ge "$deploy_grace" ]; then
-                        echo "::error::Render deploy ${deploy_id} for ${EXPECTED_COMMIT} is live, but ${PREFLIGHT_ORIGIN} still serves ${live} after a rebuild with the build cache cleared. The build output is still stale; read that deploy's log and push a fix."
-                        exit 1
+                        fail "Render deploy ${deploy_id} for ${EXPECTED_COMMIT} is live, but ${PREFLIGHT_ORIGIN} still serves ${live} after a rebuild with the build cache cleared. The build output is still stale; read that deploy's log and push a fix."
                       fi
                     fi
                   elif [ -z "$stale_deploy" ] || [ "$deploy_id" != "$stale_deploy" ]; then
@@ -214,8 +215,7 @@ jobs:
                     status_code="${reply##*$'\n'}"
                     started="$(printf '%s' "${reply%$'\n'*}" | jq -r '.id // empty' 2>/dev/null || true)"
                     if [ "$status_code" != "201" ] && [ "$status_code" != "202" ]; then
-                      echo "::error::Render deploy ${deploy_id} for ${EXPECTED_COMMIT} is live but ${PREFLIGHT_ORIGIN} serves ${live}, and starting a rebuild with the build cache cleared failed (HTTP ${status_code:-unreachable}). Check the scope of RENDER_API_KEY, then run a manual deploy with \"Clear build cache\" for ${EXPECTED_COMMIT} on Render."
-                      exit 1
+                      fail "Render deploy ${deploy_id} for ${EXPECTED_COMMIT} is live but ${PREFLIGHT_ORIGIN} serves ${live}, and starting a rebuild with the build cache cleared failed (HTTP ${status_code:-unreachable}). Check the scope of RENDER_API_KEY, then run a manual deploy with \"Clear build cache\" for ${EXPECTED_COMMIT} on Render."
                     fi
                     echo "Render deploy ${deploy_id} is live but ${PREFLIGHT_ORIGIN} serves ${live}, so the build is stale; started ${started:-a rebuild} for ${EXPECTED_COMMIT} with the build cache cleared."
                     rebuild_deploy="${started:-unknown}"
@@ -227,16 +227,27 @@ jobs:
               fi
             fi
             if [ "$SECONDS" -ge "$deadline" ]; then
-              echo "::error::Timed out waiting for $PREFLIGHT_ORIGIN to serve $EXPECTED_COMMIT (last: ${live:-unreachable})."
-              exit 1
+              fail "Timed out waiting for $PREFLIGHT_ORIGIN to serve $EXPECTED_COMMIT (last: ${live:-unreachable})."
             fi
             sleep 10
           done
       - name: Run the deploy preflight
         id: preflight
         run: |
+          step_name="Run the deploy preflight"
+          source scripts/workflow-failure.sh
+
           set -o pipefail
+          # The runner starts run blocks with `bash -e`; disable it around the
+          # pipeline so a failing preflight reaches the recorder below instead
+          # of exiting before the step and annotation are written.
+          set +e
           npm run preflight:deploy -- "$PREFLIGHT_ORIGIN" | tee preflight.log
+          status=${PIPESTATUS[0]}
+          set -e
+          if [ "$status" -ne 0 ]; then
+            fail "The deploy preflight failed (exit ${status}); inspect the uploaded preflight.log."
+          fi
       - name: Check the release runbook against the live deploy
         id: runbook
         # A stale record is not this run's failure: the next step rewrites the
@@ -262,8 +273,10 @@ jobs:
           BASE_BRANCH: story-frame
         run: |
           set -euo pipefail
+          step_name="Record the release baseline and open the docs pull request"
+          source scripts/workflow-failure.sh
           # A bare command failure would exit without saying which one; name it.
-          trap 'echo "::error::The baseline step stopped at line ${LINENO} running: ${BASH_COMMAND}"' ERR
+          trap 'record_failure "$step_name" "The baseline step stopped at line ${LINENO} running: ${BASH_COMMAND}"' ERR
           sha="${EXPECTED_COMMIT:-unknown}"
           short="${sha:0:7}"
           branch="automation/release-baseline-${short}"
@@ -274,8 +287,7 @@ jobs:
           # Render API. Without the key the table would pair a new commit with
           # the previous deploy, so no pull request is opened.
           if [ -z "${RENDER_API_KEY:-}" ]; then
-            echo "::error::Set RENDER_API_KEY as a repository secret so the \`Last deploy\` row can be rewritten; no baseline pull request was opened."
-            exit 1
+            fail "Set RENDER_API_KEY as a repository secret so the \`Last deploy\` row can be rewritten; no baseline pull request was opened."
           fi
 
           # A re-run of the same commit must not push a second, diverging commit
@@ -291,16 +303,34 @@ jobs:
             git switch --create "$branch"
 
             deploy_before="$(grep -m1 -E '^\|[[:space:]]*Last deploy' "$runbook" || true)"
-            npm run check:runbook -- "$PREFLIGHT_ORIGIN" --fix
-            deploy_after="$(grep -m1 -E '^\|[[:space:]]*Last deploy' "$runbook" || true)"
+            # Render's deploy list can lag the public /api/version by seconds.
+            # Retry when --fix wrote the commit row but could not yet name the
+            # deploy that shipped it; stop immediately if --fix changed nothing.
+            attempts=5
+            attempt=0
+            while :; do
+              attempt=$((attempt + 1))
+              npm run check:runbook -- "$PREFLIGHT_ORIGIN" --fix
+              deploy_after="$(grep -m1 -E '^\|[[:space:]]*Last deploy' "$runbook" || true)"
+              if [ "$deploy_before" != "$deploy_after" ]; then
+                break
+              fi
+              if git diff --quiet -- "$runbook"; then
+                break
+              fi
+              if [ "$attempt" -ge "$attempts" ]; then
+                break
+              fi
+              retry_delay="${BASELINE_RETRY_DELAY_SECONDS:-15}"
+              echo "::warning::The Render deploy list did not yet name the deploy for ${sha}; retrying the baseline lookup (${attempt}/${attempts}) in ${retry_delay}s."
+              sleep "$retry_delay"
+            done
 
             if git diff --quiet -- "$runbook"; then
-              echo "::error::The runbook check failed but --fix rewrote nothing, so the recorded rows are not the cause; fix the cause in the code instead."
-              exit 1
+              fail "The runbook check failed but --fix rewrote nothing, so the recorded rows are not the cause; fix the cause in the code instead."
             fi
             if [ "$deploy_before" = "$deploy_after" ]; then
-              echo "::error::The \`Last deploy\` row was not rewritten, so no deploy that shipped the live commit could be named; no baseline pull request was opened."
-              exit 1
+              fail "The \`Last deploy\` row was not rewritten after ${attempts} attempts, so no deploy that shipped the live commit could be named; no baseline pull request was opened."
             fi
 
             git add "$runbook"
@@ -338,13 +368,11 @@ jobs:
             sleep 3
           done
           if [ "$runs" -eq 0 ]; then
-            echo "::error::No run of the baseline pull request exists, so the required check cannot start."
-            exit 1
+            fail "No run of the baseline pull request exists, so the required check cannot start."
           fi
           if [ -n "$pending" ]; then
             if ! gh api --method POST "repos/${GITHUB_REPOSITORY}/actions/runs/${pending}/approve" > /dev/null; then
-              echo "::error::Could not start the pull request's CI run ${pending}; approve it in the Actions tab."
-              exit 1
+              fail "Could not start the pull request's CI run ${pending}; approve it in the Actions tab."
             fi
             echo "Started the pull request's CI run (${pending})."
           else
@@ -365,19 +393,16 @@ jobs:
                 | join(", "))] | @tsv' || true)"
             IFS=$'\t' read -r merge_state failed <<< "$readout"
             if [ -n "$failed" ]; then
-              echo "::error::The baseline pull request #${pr} has a failing check (${failed}), so it was not merged."
-              exit 1
+              fail "The baseline pull request #${pr} has a failing check (${failed}), so it was not merged."
             fi
             if [ "$merge_state" = "CLEAN" ]; then break; fi
             if [ "$SECONDS" -ge "$deadline" ]; then
-              echo "::error::Baseline pull request #${pr} did not become mergeable within 9 minutes (state: ${merge_state:-unknown}); merge it by hand once its check is green."
-              exit 1
+              fail "Baseline pull request #${pr} did not become mergeable within 9 minutes (state: ${merge_state:-unknown}); merge it by hand once its check is green."
             fi
             sleep 15
           done
           if ! gh pr merge "$pr" --squash; then
-            echo "::error::Baseline pull request #${pr} reported CLEAN but the squash merge failed; merge it in GitHub."
-            exit 1
+            fail "Baseline pull request #${pr} reported CLEAN but the squash merge failed; merge it in GitHub."
           fi
           merge_sha="$(gh pr view "$pr" --json mergeCommit --jq '.mergeCommit.oid')"
           echo "Merged #${pr} as ${merge_sha}; the documentation-only deploy it triggers keeps the record current."
@@ -427,11 +452,14 @@ jobs:
         # refused merge).
         if: >-
           !cancelled() &&
-          (steps.preflight.outcome != 'success' ||
+          (steps.wait.outcome != 'success' ||
+          steps.preflight.outcome != 'success' ||
           (steps.runbook.outcome == 'failure' && steps.baseline.outcome != 'success'))
         env:
+          WAIT_RESULT: ${{ steps.wait.outcome || 'skipped' }}
           PREFLIGHT_RESULT: ${{ steps.preflight.outcome || 'skipped' }}
           RUNBOOK_RESULT: ${{ steps.runbook.outcome || 'skipped' }}
+          BASELINE_RESULT: ${{ steps.baseline.outcome || 'skipped' }}
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
@@ -439,12 +467,15 @@ jobs:
           short="${sha:0:7}"
           export TITLE="Post-deploy verification failed for ${short}"
           run_url="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+          failed_step="${POST_DEPLOY_FAILED_STEP:-not recorded}"
+          annotation="${POST_DEPLOY_ANNOTATION:-not recorded}"
           body="$(printf '%s\n' \
             "The post-deploy verification of \`${sha}\` failed." \
             "" \
             "- Run: ${run_url}" \
-            "- Deploy preflight: ${PREFLIGHT_RESULT}" \
-            "- Release runbook check: ${RUNBOOK_RESULT}" \
+            "- Failed step: ${failed_step}" \
+            "- Annotation: ${annotation}" \
+            "- Step results: wait=${WAIT_RESULT}, preflight=${PREFLIGHT_RESULT}, runbook=${RUNBOOK_RESULT}, baseline=${BASELINE_RESULT}" \
             "" \
             "The commit is still live: the preflight verifies a deploy, it does not gate one." \
             "" \
@@ -465,3 +496,56 @@ jobs:
           else
             gh issue create --title "$TITLE" --body "$body"
           fi
+      - name: Close the post-deploy failure issues after a passing run
+        # A re-run, a later verification of the branch, or the baseline pull
+        # request merging all mean the earlier post-deploy failures are
+        # superseded. Close those issues instead of leaving them for a person
+        # to find and close by hand.
+        if: >-
+          !cancelled() &&
+          steps.preflight.outcome == 'success' &&
+          (steps.runbook.outcome == 'success' || steps.baseline.outcome == 'success')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          sha="${EXPECTED_COMMIT:-unknown}"
+          run_url="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+          # The body is base64 so that one issue stays one record: the issue
+          # this workflow files spans several lines, and a tab-separated loop
+          # reads line by line, so a raw body would make every line after the
+          # first look like another issue.
+          issues="$(gh issue list --state open --limit 100 --json number,title,body \
+            --jq '.[] | select(.title | startswith("Post-deploy verification failed for ")) | "\(.number)\t\(.body | @base64)"' || true)"
+          while IFS=$'\t' read -r issue issue_body_encoded; do
+            if [ -z "${issue:-}" ]; then continue; fi
+            issue_body="$(printf '%s' "${issue_body_encoded:-}" | base64 -d 2>/dev/null || true)"
+            issue_sha="$(printf '%s' "$issue_body" | grep -oE '[0-9a-f]{40}' | head -1 || true)"
+            if [ -z "$issue_sha" ]; then
+              echo "::warning::Issue #${issue} does not name a commit; not closing it automatically."
+              continue
+            fi
+            # A passing run for an older commit must not close an issue filed
+            # by a newer failed commit. Compare issue SHA -> verified SHA; only
+            # `ahead` or `identical` means this run supersedes the issue.
+            relation="$(gh api "repos/${GITHUB_REPOSITORY}/compare/${issue_sha}...${sha}" \
+              --jq '.status' 2>/dev/null || true)"
+            case "$relation" in
+              ahead|identical)
+                if gh issue close "$issue" --comment "Closed automatically: the post-deploy verification for \`${sha}\` passed in ${run_url}; this issue is superseded."; then
+                  echo "Closed issue #${issue} after the verification passed."
+                else
+                  echo "::warning::Could not close issue #${issue}; the passing run will continue."
+                fi
+                ;;
+              behind)
+                echo "Issue #${issue} is for newer commit ${issue_sha}; leaving it open for passing run ${sha}."
+                ;;
+              diverged)
+                echo "::warning::Issue #${issue} and verified commit ${sha} have diverged; not closing it automatically."
+                ;;
+              *)
+                echo "::warning::Could not determine whether issue #${issue} is older than ${sha}; not closing it automatically."
+                ;;
+            esac
+          done <<< "$issues"
