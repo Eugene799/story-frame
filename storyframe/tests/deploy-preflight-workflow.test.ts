@@ -1,5 +1,12 @@
 import { execFileSync, spawnSync } from "node:child_process";
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -7,10 +14,10 @@ import { describe, expect, it } from "vitest";
 
 // This test executes the real `run` scripts from the deploy-preflight workflow
 // against a throwaway git repository, with `gh` and `npm` replaced by stubs. It
-// forces the baseline step's no-matching-deploy guard, then evaluates the
-// workflow's own `if` expressions for the resulting outcomes and runs the issue
-// step against a recording stub. It makes no network call and touches no real
-// pull request or issue.
+// forces each baseline-step guard that can be reached without a network, then
+// evaluates the workflow's own `if` expressions for the resulting outcomes and
+// runs the issue step against a recording stub. It touches no real pull request
+// or issue.
 
 const REPO_ROOT = fileURLToPath(new URL("../..", import.meta.url));
 const WORKFLOW = readFileSync(join(REPO_ROOT, ".github/workflows/deploy-preflight.yml"), "utf8");
@@ -18,12 +25,24 @@ const SHA = "668c1fbf680e3270c3eea8ec01fc3eaabd46c1c9";
 const SHORT = SHA.slice(0, 7);
 const NEW_COMMIT = "a".repeat(40);
 
+const RUNBOOK_FIXTURE = [
+  "# Release runbook",
+  "",
+  "| Setting | Value verified read-only on 2026-12-04 |",
+  "| --- | --- |",
+  `| Deployed commit | \`${SHA}\` |`,
+  "| Last deploy | `dep-recorded`, created `2026-12-04T06:25:43Z`, live `06:26:48Z` |",
+  "",
+].join("\n");
+
 type WorkflowStep = {
   name: string;
   if: string | null;
   run: string | null;
   continueOnError: boolean;
 };
+
+type RunnableStep = WorkflowStep & { run: string };
 
 /**
  * Read the step properties this test needs. The file is a regular Actions
@@ -192,10 +211,146 @@ function evaluateCondition(expression: string, outcomes: Record<string, string>)
   return Boolean(result);
 }
 
-function step(steps: Map<string, WorkflowStep>, name: string): WorkflowStep & { run: string } {
+function step(steps: Map<string, WorkflowStep>, name: string): RunnableStep {
   const found = steps.get(name);
   if (!found?.run) throw new Error(`the workflow has no runnable step named ${name}`);
   return { ...found, run: found.run };
+}
+
+/** What the `npm run check:runbook --fix` stub does. */
+type FixBehavior = "rewrite-commit-row" | "rewrite-nothing";
+
+type GuardFixture = {
+  directory: string;
+  runbookPath: string;
+  /** The runbook as it was committed, before the baseline step ran. */
+  runbook: string;
+  ghLog: string;
+  npmLog: string;
+  env: NodeJS.ProcessEnv;
+};
+
+/**
+ * Build a throwaway repository and the stubs the baseline step calls. The npm
+ * stub stands in for `--fix`: either it rewrites only the `Deployed commit`
+ * row, or it writes nothing at all.
+ */
+function createGuardFixture(options: {
+  fix: FixBehavior;
+  /** `null` removes RENDER_API_KEY, including one inherited from the host. */
+  renderApiKey: string | null;
+}): GuardFixture {
+  const directory = mkdtempSync(join(tmpdir(), "preflight-guard-"));
+  mkdirSync(join(directory, "docs/runbooks"), { recursive: true });
+  mkdirSync(join(directory, "bin"));
+  const runbookPath = join(directory, "docs/runbooks/release.md");
+  writeFileSync(runbookPath, RUNBOOK_FIXTURE);
+  execFileSync("git", ["init", "-q"], { cwd: directory });
+  execFileSync("git", ["config", "user.email", "preflight-test@example.com"], { cwd: directory });
+  execFileSync("git", ["config", "user.name", "Preflight test"], { cwd: directory });
+  execFileSync("git", ["add", "-A"], { cwd: directory });
+  execFileSync("git", ["commit", "-qm", "fixture"], { cwd: directory });
+
+  const ghLog = join(directory, "gh.log");
+  const npmLog = join(directory, "npm.log");
+  const gh = join(directory, "bin/gh");
+  writeFileSync(
+    gh,
+    [
+      "#!/usr/bin/env bash",
+      `printf 'gh %s\\n' "$*" >> ${JSON.stringify(ghLog)}`,
+      'case "$1 $2" in',
+      '  "pr list") exit 0 ;;',
+      '  "issue list") exit 0 ;;',
+      '  "issue create") exit 0 ;;',
+      '  *) echo "unexpected gh call: $*" >&2; exit 99 ;;',
+      "esac",
+      "",
+    ].join("\n"),
+  );
+  const npmLines = [
+    "#!/usr/bin/env bash",
+    `printf 'npm %s\\n' "$*" >> ${JSON.stringify(npmLog)}`,
+    'if [ "$1" = "run" ] && [ "$2" = "check:runbook" ]; then',
+  ];
+  if (options.fix === "rewrite-commit-row") {
+    // Reproduces `--fix` when `suggestedRows` has no deploy row to offer: the
+    // commit row is rewritten and the recorded `Last deploy` row is untouched.
+    npmLines.push(
+      `  awk -v commit="$NEW_COMMIT" '/^\\| Deployed commit \\|/ { print "| Deployed commit | \`" commit "\` |"; next } { print }' "$RUNBOOK" > "$RUNBOOK.tmp"`,
+      '  mv "$RUNBOOK.tmp" "$RUNBOOK"',
+    );
+  }
+  npmLines.push(
+    "  exit 0",
+    "fi",
+    'echo "unexpected npm call: $*" >&2',
+    "exit 99",
+    "",
+  );
+  const npm = join(directory, "bin/npm");
+  writeFileSync(npm, npmLines.join("\n"));
+  chmodSync(gh, 0o755);
+  chmodSync(npm, 0o755);
+
+  const env: NodeJS.ProcessEnv = {
+    ...process.env,
+    PATH: `${join(directory, "bin")}:${process.env.PATH ?? ""}`,
+    HOME: directory,
+    RENDER_SERVICE_ID: "srv-test",
+    EXPECTED_COMMIT: SHA,
+    PREFLIGHT_ORIGIN: "https://origin.invalid",
+    GITHUB_SERVER_URL: "https://github.com",
+    GITHUB_REPOSITORY: "Eugene799/story-frame",
+    GITHUB_RUN_ID: "1",
+    BASE_BRANCH: "story-frame",
+    RUNBOOK: runbookPath,
+    NEW_COMMIT,
+  };
+  if (options.renderApiKey === null) delete env.RENDER_API_KEY;
+  else env.RENDER_API_KEY = options.renderApiKey;
+
+  return { directory, runbookPath, runbook: RUNBOOK_FIXTURE, ghLog, npmLog, env };
+}
+
+function runBaselineStep(fixture: GuardFixture, baseline: RunnableStep): { status: number | null; output: string } {
+  const result = spawnSync("bash", ["-c", baseline.run], {
+    cwd: fixture.directory,
+    env: fixture.env,
+    encoding: "utf8",
+  });
+  return { status: result.status, output: `${result.stdout ?? ""}\n${result.stderr ?? ""}` };
+}
+
+/**
+ * The shared expectation for every baseline failure this test forces: the step
+ * has no `continue-on-error` (so it fails the job), the issue condition selects
+ * the issue step for that outcome, and the real issue script files the issue.
+ */
+function expectRedAndIssueFiled(
+  fixture: GuardFixture,
+  baseline: RunnableStep,
+  runbook: RunnableStep,
+  issue: RunnableStep,
+): void {
+  expect(baseline.continueOnError).toBe(false);
+  expect(runbook.continueOnError).toBe(true);
+
+  const outcomes = { preflight: "success", runbook: "failure", baseline: "failure" };
+  expect(evaluateCondition(baseline.if!, outcomes)).toBe(true);
+  expect(evaluateCondition(issue.if!, outcomes)).toBe(true);
+  expect(issue.run).toContain("gh issue create");
+
+  const issueRun = spawnSync("bash", ["-c", issue.run], {
+    cwd: fixture.directory,
+    env: { ...fixture.env, PREFLIGHT_RESULT: "success", RUNBOOK_RESULT: "failure" },
+    encoding: "utf8",
+  });
+  expect(issueRun.status).toBe(0);
+  const ghCalls = readFileSync(fixture.ghLog, "utf8");
+  expect(ghCalls).toContain("gh issue create");
+  expect(ghCalls).toContain(`Post-deploy verification failed for ${SHORT}`);
+  expect(ghCalls).toContain("Release runbook check: failure");
 }
 
 describe("deploy preflight baseline guard", () => {
@@ -205,120 +360,58 @@ describe("deploy preflight baseline guard", () => {
   const issue = step(steps, "File an issue instead of failing silently");
 
   it("fails the run and files the issue when no deploy shipped the live commit", () => {
-    expect(baseline.continueOnError).toBe(false);
-    expect(runbook.continueOnError).toBe(true);
-    expect(baseline.if).toBeTruthy();
-    expect(issue.if).toBeTruthy();
+    const fixture = createGuardFixture({ fix: "rewrite-commit-row", renderApiKey: "test-render-key" });
+    const { status, output } = runBaselineStep(fixture, baseline);
 
-    const directory = mkdtempSync(join(tmpdir(), "preflight-guard-"));
-    mkdirSync(join(directory, "docs/runbooks"), { recursive: true });
-    mkdirSync(join(directory, "bin"));
-    const runbookPath = join(directory, "docs/runbooks/release.md");
-    writeFileSync(
-      runbookPath,
-      [
-        "# Release runbook",
-        "",
-        "| Setting | Value verified read-only on 2026-12-04 |",
-        "| --- | --- |",
-        `| Deployed commit | \`${SHA}\` |`,
-        "| Last deploy | `dep-recorded`, created `2026-12-04T06:25:43Z`, live `06:26:48Z` |",
-        "",
-      ].join("\n"),
-    );
-    execFileSync("git", ["init", "-q"], { cwd: directory });
-    execFileSync("git", ["config", "user.email", "preflight-test@example.com"], { cwd: directory });
-    execFileSync("git", ["config", "user.name", "Preflight test"], { cwd: directory });
-    execFileSync("git", ["add", "-A"], { cwd: directory });
-    execFileSync("git", ["commit", "-qm", "fixture"], { cwd: directory });
-
-    const ghLog = join(directory, "gh.log");
-    const npmLog = join(directory, "npm.log");
-    const gh = join(directory, "bin/gh");
-    writeFileSync(
-      gh,
-      [
-        "#!/usr/bin/env bash",
-        `printf 'gh %s\\n' "$*" >> ${JSON.stringify(ghLog)}`,
-        'case "$1 $2" in',
-        '  "pr list") exit 0 ;;',
-        '  "issue list") exit 0 ;;',
-        '  "issue create") exit 0 ;;',
-        '  *) echo "unexpected gh call: $*" >&2; exit 99 ;;',
-        "esac",
-        "",
-      ].join("\n"),
-    );
-    // Reproduces `--fix` when `suggestedRows` has no deploy row to offer: the
-    // commit row is rewritten and the recorded `Last deploy` row is untouched.
-    const npm = join(directory, "bin/npm");
-    writeFileSync(
-      npm,
-      [
-        "#!/usr/bin/env bash",
-        `printf 'npm %s\\n' "$*" >> ${JSON.stringify(npmLog)}`,
-        'if [ "$1" = "run" ] && [ "$2" = "check:runbook" ]; then',
-        `  awk -v commit="$NEW_COMMIT" '/^\\| Deployed commit \\|/ { print "| Deployed commit | \`" commit "\` |"; next } { print }' "$RUNBOOK" > "$RUNBOOK.tmp"`,
-        '  mv "$RUNBOOK.tmp" "$RUNBOOK"',
-        "  exit 0",
-        "fi",
-        'echo "unexpected npm call: $*" >&2',
-        "exit 99",
-        "",
-      ].join("\n"),
-    );
-    chmodSync(gh, 0o755);
-    chmodSync(npm, 0o755);
-
-    const env: NodeJS.ProcessEnv = {
-      ...process.env,
-      PATH: `${join(directory, "bin")}:${process.env.PATH ?? ""}`,
-      HOME: directory,
-      RENDER_API_KEY: "test-render-key",
-      RENDER_SERVICE_ID: "srv-test",
-      EXPECTED_COMMIT: SHA,
-      PREFLIGHT_ORIGIN: "https://origin.invalid",
-      GITHUB_SERVER_URL: "https://github.com",
-      GITHUB_REPOSITORY: "Eugene799/story-frame",
-      GITHUB_RUN_ID: "1",
-      BASE_BRANCH: "story-frame",
-      RUNBOOK: runbookPath,
-      NEW_COMMIT,
-    };
-
-    const baselineRun = spawnSync("bash", ["-c", baseline.run], {
-      cwd: directory,
-      env,
-      encoding: "utf8",
-    });
-    const output = `${baselineRun.stdout ?? ""}\n${baselineRun.stderr ?? ""}`;
-
-    expect(baselineRun.status).toBe(1);
+    expect(status).toBe(1);
     expect(output).toContain("no deploy that shipped the live commit could be named");
     // The earlier guard must not be what fired: --fix did rewrite the runbook.
     expect(output).not.toContain("rewrote nothing");
 
-    const rewritten = readFileSync(runbookPath, "utf8");
+    const rewritten = readFileSync(fixture.runbookPath, "utf8");
     expect(rewritten).toContain(`| Deployed commit | \`${NEW_COMMIT}\` |`);
     expect(rewritten).toContain("| Last deploy | `dep-recorded`");
 
-    // The baseline step has no `continue-on-error`, so its failure is the
-    // job's failure; the issue condition then selects the issue step.
-    const outcomes = { preflight: "success", runbook: "failure", baseline: "failure" };
-    expect(evaluateCondition(baseline.if!, outcomes)).toBe(true);
-    expect(evaluateCondition(issue.if!, outcomes)).toBe(true);
-    expect(issue.run).toContain("gh issue create");
+    expectRedAndIssueFiled(fixture, baseline, runbook, issue);
+  });
 
-    const issueRun = spawnSync("bash", ["-c", issue.run], {
-      cwd: directory,
-      env: { ...env, PREFLIGHT_RESULT: "success", RUNBOOK_RESULT: "failure" },
-      encoding: "utf8",
-    });
-    expect(issueRun.status).toBe(0);
-    const ghCalls = readFileSync(ghLog, "utf8");
-    expect(ghCalls).toContain("gh issue create");
-    expect(ghCalls).toContain(`Post-deploy verification failed for ${SHORT}`);
-    expect(ghCalls).toContain("Release runbook check: failure");
+  it("fails the run and files the issue when --fix rewrites nothing", () => {
+    const fixture = createGuardFixture({ fix: "rewrite-nothing", renderApiKey: "test-render-key" });
+    const { status, output } = runBaselineStep(fixture, baseline);
+
+    expect(status).toBe(1);
+    expect(output).toContain("--fix rewrote nothing");
+    // The no-deploy guard must not be what fired: the runbook never changed.
+    expect(output).not.toContain("no deploy that shipped the live commit");
+
+    expect(readFileSync(fixture.runbookPath, "utf8")).toBe(fixture.runbook);
+    expect(readFileSync(fixture.npmLog, "utf8")).toContain("check:runbook");
+    // `gh pr list` ran, but the step stopped before opening anything.
+    const ghCalls = readFileSync(fixture.ghLog, "utf8");
+    expect(ghCalls).toContain("pr list");
+    expect(ghCalls).not.toContain("pr create");
+
+    expectRedAndIssueFiled(fixture, baseline, runbook, issue);
+  });
+
+  it("fails the run and files the issue when RENDER_API_KEY is missing", () => {
+    const fixture = createGuardFixture({ fix: "rewrite-nothing", renderApiKey: null });
+    // The host may export a real key; prove the fixture removed it.
+    expect(fixture.env.RENDER_API_KEY).toBeUndefined();
+
+    const { status, output } = runBaselineStep(fixture, baseline);
+
+    expect(status).toBe(1);
+    expect(output).toContain("Set RENDER_API_KEY as a repository secret");
+    expect(output).not.toContain("--fix rewrote nothing");
+    expect(output).not.toContain("no deploy that shipped the live commit");
+
+    // The step exits before it calls any tooling that could open a pull request.
+    expect(existsSync(fixture.npmLog)).toBe(false);
+    expect(existsSync(fixture.ghLog)).toBe(false);
+    expect(readFileSync(fixture.runbookPath, "utf8")).toBe(fixture.runbook);
+
+    expectRedAndIssueFiled(fixture, baseline, runbook, issue);
   });
 
   it("keeps the issue step off when the baseline step handled the stale record", () => {
