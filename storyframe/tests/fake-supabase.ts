@@ -2071,6 +2071,10 @@ export async function startFakeSupabase(
               rows = rows
                 .slice()
                 .sort((a, b) => String(b.created_at).localeCompare(String(a.created_at)));
+            } else if (order === "updated_at.desc") {
+              rows = rows
+                .slice()
+                .sort((a, b) => String(b.updated_at).localeCompare(String(a.updated_at)));
             } else if (order === "id.asc") {
               // Match the lexicographic order used by the gt. cursor, not locale collation.
               rows = rows.slice().sort((a, b) => {

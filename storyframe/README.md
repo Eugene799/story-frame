@@ -1544,7 +1544,15 @@ for comments and exact-fingerprint approval.
   outro recipes, with no private media embedded.
 - **16D formats:** vertical/square/horizontal plans with intentional center-crop
   metadata, per-format text limits, and product-visibility warnings; never a
-  stretch.
+  stretch. The newest saved plan now supplies the export canvas — square uses
+  `squared`, horizontal uses `full-hd`, and vertical uses `instagram-story` — and
+  the render job records the plan id and aspect ratio. The **Project tools** tab
+  shows the active canvas and marks the newest saved plan **Next export**; the
+  **Preview** export section repeats the active canvas before the export button,
+  refreshes the newest plan immediately before submitting, and refuses once with
+  the new canvas if it changed. Route tests assert the provider movie uses the
+  plan, the newest of two saved plans wins, and another project's plan is ignored.
+  Real square/horizontal MP4 inspection remains a Phase 17 check.
 - **18 long-form:** `GET/POST /api/studio/projects/:id/long-form...` persists one plan per project in
   `studio_records` kind `long_form`. A plan is pinned to the project version, outlines 3–8 chapters totaling
   the configured 180–300 seconds by default, requires explicit outline approval, generates each chapter through

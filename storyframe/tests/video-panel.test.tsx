@@ -2,6 +2,7 @@
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ProjectDocumentV2, ProjectScene } from "../shared/project-contract";
+import type { FormatPlan } from "../shared/studio-contract";
 import { sceneFingerprint } from "../shared/scene-fingerprint";
 import type { VideoExportRecord, VideoUsageSummary } from "../shared/video-contract";
 import { PreviewPanel } from "../src/workspace/PreviewPanel";
@@ -22,6 +23,29 @@ const USAGE: VideoUsageSummary = {
   creditsUsed: 10,
   creditsLimit: 600,
   resetAt: null,
+};
+
+const FORMAT_PLAN: FormatPlan = {
+  id: "format-1",
+  projectId: PROJECT_ID,
+  format: "square",
+  aspectRatio: "1:1",
+  width: 1080,
+  height: 1080,
+  scenePlans: [],
+  warnings: [],
+  fingerprint: "e".repeat(64),
+  createdAt: NOW,
+};
+
+const HORIZONTAL_FORMAT_PLAN: FormatPlan = {
+  ...FORMAT_PLAN,
+  id: "format-2",
+  format: "horizontal",
+  aspectRatio: "16:9",
+  width: 1920,
+  height: 1080,
+  createdAt: "2026-11-26T12:00:00.000Z",
 };
 
 function approvedScene(overrides: Partial<ProjectScene> = {}): ProjectScene {
@@ -72,12 +96,15 @@ interface BackendOptions {
   initial?: VideoExportRecord[];
   /** What the sweep reports once the export has been picked up twice. */
   settled?: VideoExportRecord;
+  /** Saved plans, newest first, as the formats route returns them. */
+  formats?: FormatPlan[];
 }
 
 function installBackend(options: BackendOptions = {}) {
   let exports = options.initial ?? [];
   let submitted = false;
   let pollsAfterSubmit = 0;
+  let formats = options.formats ?? [];
   const requests: { method: string; path: string; body: any; idempotencyKey: string | null }[] = [];
 
   vi.stubGlobal(
@@ -99,6 +126,9 @@ function installBackend(options: BackendOptions = {}) {
       }
       if (url.pathname === `/api/projects/${PROJECT_ID}/media` && method === "GET") {
         return jsonResponse({ ok: true, media: [] });
+      }
+      if (url.pathname === `/api/studio/projects/${PROJECT_ID}/formats` && method === "GET") {
+        return jsonResponse({ ok: true, formats });
       }
       if (url.pathname === `/api/projects/${PROJECT_ID}/exports/video` && method === "GET") {
         if (submitted && options.settled) {
@@ -130,7 +160,12 @@ function installBackend(options: BackendOptions = {}) {
     }),
   );
 
-  return { requests };
+  return {
+    requests,
+    setFormats(next: FormatPlan[]) {
+      formats = next;
+    },
+  };
 }
 
 function panel(options: { document?: ProjectDocumentV2; dirty?: boolean; pollIntervalMs?: number } = {}) {
@@ -154,6 +189,29 @@ afterEach(() => {
 });
 
 describe("video export panel", () => {
+  it("shows the newest saved format plan that will drive the next export", async () => {
+    installBackend({ formats: [HORIZONTAL_FORMAT_PLAN, FORMAT_PLAN] });
+    render(panel());
+
+    expect(await screen.findByText(/Next export canvas:/)).toHaveTextContent("horizontal · 16:9");
+  });
+
+  it("refreshes the active plan and does not submit when the newest plan changed", async () => {
+    const backend = installBackend({ formats: [FORMAT_PLAN] });
+    render(panel());
+    expect(await screen.findByText(/Next export canvas:/)).toHaveTextContent("square · 1:1");
+
+    backend.setFormats([HORIZONTAL_FORMAT_PLAN]);
+    fireEvent.click(screen.getByRole("button", { name: "Export video" }));
+
+    expect(await screen.findByText(/newest saved format plan changed to horizontal/i)).toBeTruthy();
+    expect(backend.requests.filter((request) => request.method === "POST")).toHaveLength(0);
+    expect(screen.getByText(/Next export canvas:/)).toHaveTextContent("horizontal · 16:9");
+
+    fireEvent.click(screen.getByRole("button", { name: "Export video" }));
+    await waitFor(() => expect(backend.requests.filter((request) => request.method === "POST")).toHaveLength(1));
+  });
+
   it("shows credit usage and the estimate, submits once, then plays the stored MP4", async () => {
     const backend = installBackend({
       settled: exportRecord({

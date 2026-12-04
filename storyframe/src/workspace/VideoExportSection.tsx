@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import type { FormatPlan } from "../../shared/studio-contract";
 import {
   VIDEO_CREDITS_PER_SECOND,
   type VideoExportsResponse,
@@ -7,6 +8,7 @@ import {
   AiRequestError,
   deleteVideoExport,
   getVideoExportPlayback,
+  listProjectFormats,
   listVideoExports,
   submitVideoExport,
 } from "../api";
@@ -59,6 +61,7 @@ export function VideoExportSection({
   pollIntervalMs = DEFAULT_POLL_MS,
 }: VideoExportSectionProps) {
   const [state, setState] = useState<VideoExportsResponse | null>(null);
+  const [formatPlan, setFormatPlan] = useState<FormatPlan | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [error, setError] = useState<AiRequestError | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
@@ -83,6 +86,10 @@ export function VideoExportSection({
     }
   }
 
+  async function fetchActiveFormatPlan(token: string): Promise<FormatPlan | null> {
+    return (await listProjectFormats(token, projectId))[0] ?? null;
+  }
+
   useEffect(() => {
     let active = true;
     setLoadError(null);
@@ -98,6 +105,24 @@ export function VideoExportSection({
       active = false;
     };
     // The token helper reads the live session; the project decides the request.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [projectId]);
+
+  // The newest saved plan is what the server will use for the next render.
+  useEffect(() => {
+    let active = true;
+    setFormatPlan(null);
+    (async () => {
+      try {
+        const next = await fetchActiveFormatPlan(await getAccessToken());
+        if (active) setFormatPlan(next);
+      } catch {
+        if (active) setFormatPlan(null);
+      }
+    })();
+    return () => {
+      active = false;
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [projectId]);
 
@@ -151,8 +176,25 @@ export function VideoExportSection({
     setError(null);
     setNotice(null);
     try {
+      const token = await getAccessToken();
+      let nextPlan: FormatPlan | null;
+      try {
+        nextPlan = await fetchActiveFormatPlan(token);
+      } catch (cause) {
+        setError(toRequestError(cause));
+        return;
+      }
+      if (nextPlan?.id !== formatPlan?.id) {
+        setFormatPlan(nextPlan);
+        setNotice(
+          nextPlan
+            ? `The newest saved format plan changed to ${nextPlan.format} · ${nextPlan.aspectRatio}. Review the updated canvas and click Export video again; nothing was submitted.`
+            : "The newest saved format plan changed: no plan is active, so the export would use the default canvas. Nothing was submitted.",
+        );
+        return;
+      }
       const result = await submitVideoExport(
-        await getAccessToken(),
+        token,
         projectId,
         projectVersion,
         newIdempotencyKey(),
@@ -221,6 +263,15 @@ export function VideoExportSection({
         <p className="hint">
           This render: {formatDuration(estimateSeconds)} of footage · about {estimateCredits} credit
           {estimateCredits === 1 ? "" : "s"} at {VIDEO_CREDITS_PER_SECOND} credit per second.
+        </p>
+      )}
+      {formatPlan && (
+        <p className="hint">
+          Next export canvas:{" "}
+          <strong>
+            {formatPlan.format} · {formatPlan.aspectRatio}
+          </strong>
+          . The newest saved plan controls it.
         </p>
       )}
 

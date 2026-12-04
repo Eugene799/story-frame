@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import type { ProjectSummary } from "../shared/project-contract";
 import type {
   AnalyticsObservation,
@@ -36,6 +36,7 @@ const apiMocks = vi.hoisted(() => ({
   disconnectYouTubeConnection: vi.fn(),
   listProjectFormats: vi.fn(),
   listProjectLanguages: vi.fn(),
+  planProjectFormat: vi.fn(),
   deleteBrandRecipe: vi.fn(),
 }));
 
@@ -146,6 +147,16 @@ const FORMAT_PLAN: FormatPlan = {
   createdAt: NOW,
 };
 
+const HORIZONTAL_PLAN: FormatPlan = {
+  ...FORMAT_PLAN,
+  id: "format-2",
+  format: "horizontal",
+  aspectRatio: "16:9",
+  width: 1920,
+  height: 1080,
+  createdAt: "2026-11-29T12:00:00.000Z",
+};
+
 const LANGUAGE_VARIANT: LanguageVariant = {
   id: "language-1",
   projectId: PROJECT.id,
@@ -253,6 +264,7 @@ describe("StudioPanel fake expansion", () => {
     apiMocks.disconnectYouTubeConnection.mockResolvedValue({ revoked: true });
     apiMocks.listProjectFormats.mockResolvedValue([]);
     apiMocks.listProjectLanguages.mockResolvedValue([]);
+    apiMocks.planProjectFormat.mockResolvedValue(HORIZONTAL_PLAN);
   });
 
   afterEach(() => {
@@ -376,6 +388,31 @@ describe("StudioPanel fake expansion", () => {
     expect(screen.getByText("Saved language variants")).toBeTruthy();
     expect(screen.getByText("square")).toBeTruthy();
     expect(screen.getByText("es")).toBeTruthy();
+  });
+
+  it("marks the newest saved format plan and moves the marker when a plan is created", async () => {
+    apiMocks.listProjectFormats.mockResolvedValue([FORMAT_PLAN]);
+    render(<StudioPanel getAccessToken={async () => "token"} />);
+    await screen.findByText("The three-minute coffee ritual");
+
+    fireEvent.click(screen.getByRole("tab", { name: "Project tools" }));
+    await waitFor(() => expect(apiMocks.listProjectFormats).toHaveBeenCalledWith("token", PROJECT.id));
+
+    expect(screen.getByText(/Next export canvas:/)).toHaveTextContent("square · 1:1");
+    const squareCard = screen.getByText("square", { selector: "strong" }).closest("article");
+    expect(squareCard).not.toBeNull();
+    expect(within(squareCard!).getByText("Next export")).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: "Plan horizontal" }));
+    await waitFor(() =>
+      expect(apiMocks.planProjectFormat).toHaveBeenCalledWith("token", PROJECT.id, "horizontal"),
+    );
+
+    const horizontalCard = (await screen.findByText("horizontal", { selector: "strong" })).closest("article");
+    expect(horizontalCard).not.toBeNull();
+    expect(within(horizontalCard!).getByText("Next export")).toBeTruthy();
+    expect(within(squareCard!).queryByText("Next export")).toBeNull();
+    expect(screen.getByText(/Next export canvas:/)).toHaveTextContent("horizontal · 16:9");
   });
 
   it("loads YouTube status and opens Google consent from the Publishing tab", async () => {

@@ -34,6 +34,7 @@ export interface StudioRow {
 }
 
 export interface StudioStore {
+  /** Rows are newest-first by `updated_at`. */
   list(ownerId: string, kind: StudioKind): Promise<StudioRow[]>;
   /**
    * Service-role-only scan used by durable background work that must find due

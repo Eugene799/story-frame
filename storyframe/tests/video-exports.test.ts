@@ -339,6 +339,118 @@ describe("video exports", () => {
     expect(app.supabase.renders.filter((row) => row.kind === undefined || row.kind === "snapshot")).toHaveLength(2);
   });
 
+  it("uses a saved square or horizontal format plan for the submitted movie", async () => {
+    const { app, provider } = await startExportApp(
+      { mode: "running" },
+      { VIDEO_SWEEP_INTERVAL_MS: "0", VIDEO_RESOLUTION: "sd" },
+    );
+
+    for (const expected of [
+      { format: "square", resolution: "squared", aspectRatio: "1:1" },
+      { format: "horizontal", resolution: "full-hd", aspectRatio: "16:9" },
+    ] as const) {
+      const project = await createProject(
+        app,
+        exportDocument([approvedScene({ id: `scene-${expected.format}`, durationSeconds: 5 })]),
+      );
+      const planned = await apiRequest(app.url, `/api/studio/projects/${project.id}/formats`, {
+        method: "POST",
+        body: JSON.stringify({ format: expected.format }),
+      });
+      expect(planned.status).toBe(201);
+      const plan = ((await planned.json()) as { format: { id: string; aspectRatio: string } }).format;
+      expect(plan.aspectRatio).toBe(expected.aspectRatio);
+
+      const submitted = await exportRequest(app, project.id, project.version);
+      expect(submitted.status).toBe(202);
+      expect((provider.submitted.at(-1) as { resolution?: string }).resolution).toBe(expected.resolution);
+      const job = app.supabase.jobs.at(-1) as { request?: Record<string, unknown> };
+      expect(job.request).toMatchObject({
+        formatPlanId: plan.id,
+        format: expected.format,
+        aspectRatio: expected.aspectRatio,
+        resolution: expected.resolution,
+      });
+    }
+    expect(provider.submits).toBe(2);
+  });
+
+  it("uses the newest of two saved format plans on the same project", async () => {
+    const { app, provider } = await startExportApp(
+      { mode: "running" },
+      { VIDEO_SWEEP_INTERVAL_MS: "0", VIDEO_RESOLUTION: "sd" },
+    );
+    const project = await createProject(app, exportDocument([approvedScene({ id: "scene-newest", durationSeconds: 5 })]));
+
+    const first = await apiRequest(app.url, `/api/studio/projects/${project.id}/formats`, {
+      method: "POST",
+      body: JSON.stringify({ format: "horizontal" }),
+    });
+    expect(first.status).toBe(201);
+    const firstPlan = ((await first.json()) as { format: { id: string } }).format;
+
+    const second = await apiRequest(app.url, `/api/studio/projects/${project.id}/formats`, {
+      method: "POST",
+      body: JSON.stringify({ format: "square" }),
+    });
+    expect(second.status).toBe(201);
+    const secondPlan = ((await second.json()) as { format: { id: string } }).format;
+    expect(secondPlan.id).not.toBe(firstPlan.id);
+
+    // Pin the timestamps so the assertion does not depend on wall-clock resolution
+    // or a sleep. The second plan must be the newest plan the store returns.
+    const firstRow = app.supabase.studioRecords.find((row) => row.id === firstPlan.id);
+    const secondRow = app.supabase.studioRecords.find((row) => row.id === secondPlan.id);
+    expect(firstRow).toBeDefined();
+    expect(secondRow).toBeDefined();
+    firstRow!.created_at = "2026-01-01T00:00:00.000Z";
+    firstRow!.updated_at = "2026-01-01T00:00:00.000Z";
+    secondRow!.created_at = "2026-01-02T00:00:00.000Z";
+    secondRow!.updated_at = "2026-01-02T00:00:00.000Z";
+
+    const submitted = await exportRequest(app, project.id, project.version);
+    expect(submitted.status).toBe(202);
+    expect((provider.submitted.at(-1) as { resolution?: string }).resolution).toBe("squared");
+    const job = app.supabase.jobs.at(-1) as { request?: Record<string, unknown> };
+    expect(job.request).toMatchObject({
+      formatPlanId: secondPlan.id,
+      format: "square",
+      aspectRatio: "1:1",
+      resolution: "squared",
+    });
+    expect(job.request?.formatPlanId).not.toBe(firstPlan.id);
+    expect(provider.submits).toBe(1);
+  });
+
+  it("does not apply a format plan saved on another project", async () => {
+    const { app, provider } = await startExportApp(
+      { mode: "running" },
+      { VIDEO_SWEEP_INTERVAL_MS: "0", VIDEO_RESOLUTION: "sd" },
+    );
+    const planned = await createProject(
+      app,
+      exportDocument([approvedScene({ id: "scene-planned", durationSeconds: 5 })]),
+    );
+    const plannedFormat = await apiRequest(app.url, `/api/studio/projects/${planned.id}/formats`, {
+      method: "POST",
+      body: JSON.stringify({ format: "square" }),
+    });
+    expect(plannedFormat.status).toBe(201);
+
+    const other = await createProject(
+      app,
+      exportDocument([approvedScene({ id: "scene-other", durationSeconds: 5 })]),
+    );
+    const submitted = await exportRequest(app, other.id, other.version);
+    expect(submitted.status).toBe(202);
+    expect((provider.submitted.at(-1) as { resolution?: string }).resolution).toBe("sd");
+    const job = app.supabase.jobs.at(-1) as { request?: Record<string, unknown> };
+    expect(job.request).not.toHaveProperty("formatPlanId");
+    expect(job.request?.format).toBeUndefined();
+    expect(job.request?.aspectRatio).toBeUndefined();
+    expect(provider.submits).toBe(1);
+  });
+
   it("leaves an export alone while another instance holds its row claim", async () => {
     const { app, provider } = await startExportApp({ mode: "running" });
     const project = await createProject(app, exportDocument([approvedScene()]));
