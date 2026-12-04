@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { FormatPlan } from "../../shared/studio-contract";
 import {
   VIDEO_CREDITS_PER_SECOND,
@@ -69,6 +69,7 @@ export function VideoExportSection({
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [deleting, setDeleting] = useState(false);
   const [playback, setPlayback] = useState<{ exportId: string; url: string } | null>(null);
+  const formatPlanRequest = useRef(0);
 
   const usage = state?.usage ?? null;
   const records = state?.exports ?? [];
@@ -113,12 +114,15 @@ export function VideoExportSection({
   useEffect(() => {
     let active = true;
     setFormatPlan(null);
+    // Mount, focus, and pre-submit refreshes share this guard; only the newest
+    // response may set the label.
     async function loadFormatPlan(): Promise<void> {
+      const request = ++formatPlanRequest.current;
       try {
         const next = await fetchActiveFormatPlan(await getAccessToken());
-        if (active) setFormatPlan(next);
+        if (active && request === formatPlanRequest.current) setFormatPlan(next);
       } catch {
-        if (active) setFormatPlan(null);
+        if (active && request === formatPlanRequest.current) setFormatPlan(null);
       }
     }
     const onFocus = () => {
@@ -184,11 +188,18 @@ export function VideoExportSection({
     setNotice(null);
     try {
       const token = await getAccessToken();
+      const request = ++formatPlanRequest.current;
       let nextPlan: FormatPlan | null;
       try {
         nextPlan = await fetchActiveFormatPlan(token);
       } catch (cause) {
         setError(toRequestError(cause));
+        return;
+      }
+      if (request !== formatPlanRequest.current) {
+        setNotice(
+          "The newest saved format plan is still refreshing. Review the updated canvas and click Export video again; nothing was submitted.",
+        );
         return;
       }
       if (nextPlan?.id !== formatPlan?.id) {

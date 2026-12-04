@@ -98,6 +98,8 @@ interface BackendOptions {
   settled?: VideoExportRecord;
   /** Saved plans, newest first, as the formats route returns them. */
   formats?: FormatPlan[];
+  /** Hold the first formats response until releaseFormats() is called. */
+  holdFirstFormats?: boolean;
 }
 
 function installBackend(options: BackendOptions = {}) {
@@ -105,6 +107,9 @@ function installBackend(options: BackendOptions = {}) {
   let submitted = false;
   let pollsAfterSubmit = 0;
   let formats = options.formats ?? [];
+  let formatReads = 0;
+  let holdNextFormats = false;
+  let releaseHeldFormats: (() => void) | null = null;
   const requests: { method: string; path: string; body: any; idempotencyKey: string | null }[] = [];
 
   vi.stubGlobal(
@@ -128,7 +133,16 @@ function installBackend(options: BackendOptions = {}) {
         return jsonResponse({ ok: true, media: [] });
       }
       if (url.pathname === `/api/studio/projects/${PROJECT_ID}/formats` && method === "GET") {
-        return jsonResponse({ ok: true, formats });
+        formatReads += 1;
+        const responseFormats = formats;
+        const held = (options.holdFirstFormats && formatReads === 1) || holdNextFormats;
+        if (held) {
+          holdNextFormats = false;
+          await new Promise<void>((resolve) => {
+            releaseHeldFormats = resolve;
+          });
+        }
+        return jsonResponse({ ok: true, formats: responseFormats });
       }
       if (url.pathname === `/api/projects/${PROJECT_ID}/exports/video` && method === "GET") {
         if (submitted && options.settled) {
@@ -164,6 +178,13 @@ function installBackend(options: BackendOptions = {}) {
     requests,
     setFormats(next: FormatPlan[]) {
       formats = next;
+    },
+    holdNextFormats() {
+      holdNextFormats = true;
+    },
+    releaseFormats() {
+      releaseHeldFormats?.();
+      releaseHeldFormats = null;
     },
   };
 }
@@ -208,6 +229,51 @@ describe("video export panel", () => {
 
     await waitFor(() => expect(screen.getByText(/Next export canvas:/)).toHaveTextContent("horizontal · 16:9"));
     expect(backend.requests.filter((request) => request.path.endsWith("/formats"))).toHaveLength(2);
+  });
+
+  it("does not let an older initial plan response overwrite a focus refresh", async () => {
+    const backend = installBackend({ formats: [FORMAT_PLAN], holdFirstFormats: true });
+    render(panel());
+    const formatRequests = () => backend.requests.filter((request) => request.path.endsWith("/formats"));
+    await waitFor(() => expect(formatRequests()).toHaveLength(1));
+
+    backend.setFormats([HORIZONTAL_FORMAT_PLAN]);
+    act(() => {
+      window.dispatchEvent(new Event("focus"));
+    });
+    await waitFor(() => expect(screen.getByText(/Next export canvas:/)).toHaveTextContent("horizontal · 16:9"));
+    expect(formatRequests()).toHaveLength(2);
+
+    await act(async () => {
+      backend.releaseFormats();
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    });
+    expect(screen.getByText(/Next export canvas:/)).toHaveTextContent("horizontal · 16:9");
+  });
+
+  it("does not let an older focus refresh overwrite the pre-submit plan check", async () => {
+    const backend = installBackend({ formats: [FORMAT_PLAN] });
+    render(panel());
+    expect(await screen.findByText(/Next export canvas:/)).toHaveTextContent("square · 1:1");
+
+    backend.setFormats([HORIZONTAL_FORMAT_PLAN]);
+    backend.holdNextFormats();
+    act(() => {
+      window.dispatchEvent(new Event("focus"));
+    });
+    const formatRequests = () => backend.requests.filter((request) => request.path.endsWith("/formats"));
+    await waitFor(() => expect(formatRequests()).toHaveLength(2));
+
+    fireEvent.click(screen.getByRole("button", { name: "Export video" }));
+    expect(await screen.findByText(/newest saved format plan changed to horizontal/i)).toBeTruthy();
+    expect(screen.getByText(/Next export canvas:/)).toHaveTextContent("horizontal · 16:9");
+    expect(backend.requests.filter((request) => request.method === "POST")).toHaveLength(0);
+
+    await act(async () => {
+      backend.releaseFormats();
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    });
+    expect(screen.getByText(/Next export canvas:/)).toHaveTextContent("horizontal · 16:9");
   });
 
   it("refreshes the active plan and does not submit when the newest plan changed", async () => {
