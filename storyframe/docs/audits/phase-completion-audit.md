@@ -93,7 +93,7 @@ Evidence key: **T** = current `npm test` (112 files, 1,146 tests passed); **C** 
 | P4 Workspace, brief, script, storyboard | PARTIAL | Workspace/UI tests for brief, script, storyboard, locks, stable IDs, save/conflict, preview labels. | No browser create/edit/lock/reload/reopen with real auth and data; no responsive/mobile check. | T `workspace.test.tsx`, `brief-panel.test.tsx`, `ui.test.tsx`; C `src/workspace/*` | Browser: create, edit, lock, save, reload, reopen with a disposable hosted account. |
 | P5 Ollama routing and planning | PARTIAL | Model registry, one-model-per-task routes, validated JSON proposals, lock/stale rejection, factual/fiction prompt logic. | No real Ollama planning call; no review/accept/reopen of real output. | C `server/planning.ts`, `server/models.ts`; T `planning.test.ts`, `planning-prompt.test.ts`, `planning-panel.test.tsx` | After P1, run angles/script/storyboard and transcript-clip requests through the app. |
 | P6 Pexels/Pixabay stock | PARTIAL | Protected normalized search, cache, attribution, SSRF-safe import code; health reports both keys working. | No real image/video search, provider-failure run, or selected-asset import into R2. | C `server/stock.ts`; T `stock.test.ts`, `stock-panel.test.tsx`; H | One image and one video search, then import one selected asset into a disposable project. |
-| P7 Cloudflare/Leonardo images | PARTIAL | Separate adapters, private persistence path, prompt/attach UI and tests; Cloudflare reported working. | No current generated image or scene attachment; live health reports **Leonardo “invalid”**. | C `server/image-providers.ts`, `server/image-generations.ts`; T `image-providers.test.ts`, `image-generations.test.ts`; H | Correct the Leonardo credential, then generate and explicitly attach one image per provider. |
+| P7 Cloudflare/Leonardo images | PARTIAL | Separate adapters, private persistence path, prompt/attach UI and tests; Cloudflare reported working. | No current generated image or scene attachment; live health reports **Leonardo “invalid”**. | C `server/image-providers.ts`, `server/image-generations.ts`; T `image-providers.test.ts`, `image-generations.test.ts`; H | Follow [Leonardo 401 remediation](#leonardo-401-remediation-p7) to rotate the production key, then generate and explicitly attach one image per provider. |
 | P8 Deepgram narration/uploaded audio | PARTIAL | TTS adapter, uploaded-audio path, script fingerprint, measured-duration warning and tests; Deepgram reported working. | No current real TTS audio, playback, R2 persistence, or uploaded-audio fallback. | C `server/deepgram.ts`, `server/narration.ts`; T `deepgram.test.ts`, `narration.test.ts`, `narration-panel.test.tsx`; H | One short TTS call through the app; inspect audio bytes/duration; change the script to prove staleness. |
 | P9 JSON2Video rendering | PARTIAL | Render adapter, job rows, bounded polling/sweep, output-copy code; historical 6 s, 10 s, and 60 s MP4s are real and readable. | No render on the audited build; no submission → completion → R2 → playback/download inspection. P9 requires a 90 s project, and the deployed `VIDEO_MAX_SECONDS` ceiling is 60 s. | C `server/json2video.ts`, `server/video-exports.ts:1728`; T `json2video.test.ts`, `video-exports.test.ts`, `video-render.test.ts`; M `storyframe/artifacts/live` = 6/10/60/60/60 s, Dec 2–3 | Approved 30 s render through the app; inspect stored MP4 and download; upgrade the plan before attempting P9’s 90 s test. |
 | P10 Mode A stories/explainers | PARTIAL | Phase 10 workflow, revisions, checklist, continuity notes, save/lock/staleness tests; historical 2026-12-02 6 s/10 s live renders. | No current factual or fiction project through review, media, narration, and export. | T `phase10-workflow.test.ts`, `pre-render-checklist.test.tsx`; D `README.md` historical 18/18 runs | After P1/P8/P9, run one factual and one fiction project end to end; inspect both MP4s. |
@@ -144,7 +144,7 @@ Evidence key: **T** = current `npm test` (112 files, 1,146 tests passed); **C** 
 
 - **Legal pages are not launch-ready:** live `/privacy` and `/terms` contain 35 and 21 bracketed placeholder tokens. This is a P17 blocker.
 - **90-second Mode A cannot export:** `Master build contract` and `Phase 9` require 30–90-second tests; `server/config.ts:300` defaults `VIDEO_MAX_SECONDS` to 60, `.env.example` documents the free-plan 60-second cap, and the deployed `VIDEO_MAX_SECONDS` was confirmed to be 60. The 90-second case is refused before submission.
-- **Leonardo is configured but unusable:** live `/api/health` reports `leonardo: "invalid"`; P7’s real image acceptance path cannot pass until the credential is corrected.
+- **Leonardo is configured but unusable:** live `/api/health` reports `leonardo: "invalid"`; P7’s real image acceptance path cannot pass until the Production API key is rotated. See [Leonardo 401 remediation](#leonardo-401-remediation-p7).
 - **Invitations cannot be delivered:** `RESEND_FROM_EMAIL` is absent from the Render env, so P16B/P17 email paths are blocked even though `RESEND_API_KEY` is present.
 - **Live discovery is off:** `YOUTUBE_DISCOVERY_MODE` is absent, so D1–D6 remain demo-only. This is correct labeling, not production evidence.
 - **Nemotron is unavailable:** `/api/ai/status` returns `requestId:null` and `available:false`; no substitute is configured. The other five are available but not current-build tested.
@@ -155,6 +155,28 @@ Evidence key: **T** = current `npm test` (112 files, 1,146 tests passed); **C** 
 - **Hosted tenancy and billing are unverified:** no confirmed security defect, but cross-user isolation, billing idempotency, and quotas were not exercised on current hosted data.
 - **Stale root roadmap:** root `ROADMAP.md` names the wrong branch, commit, and deployment; it should not guide release decisions.
 
+## Leonardo 401 remediation (P7)
+
+**Diagnosis (2026-12-04).** Production `/api/health` at `b33235086a2e4ac01c11342bd5b7ca62b4f554ca` reports `leonardo: "invalid"` while the other checked providers report `working`/`present`. `LEONARDO_API_KEY` is present; readiness would report `missing` if it were absent. The check calls `GET https://cloud.leonardo.ai/api/rest/v1/me` with `Authorization: Bearer <key>` and maps HTTP 401/403 to `invalid` (`server/provider-validation.ts`, `validateLeonardoKey`). The recorded live probe for this key was HTTP **401** with `{"error":"Authentication hook unauthorized this request","code":"access-denied"}` (`docs/youtube-oauth/README.md`). This is a rejected credential, not a plan or credit-balance result: the probe reads `/me` and never starts a generation or checks credits. A 403 would also surface as `invalid` and can indicate an account/key restriction; the recorded evidence is 401.
+
+**Exact Production API key rotation (owner action; no code change):**
+
+1. Sign in to the Leonardo web app and open [API Access](https://app.leonardo.ai/api-access). Confirm the account has API access and API credits. API access and credits are separate from web-app subscription plans; credits are needed for generations, but buying credits does not fix a 401.
+2. Open [API Keys](https://app.leonardo.ai/api-access/api-keys) and create a new **Production API key**. Leonardo API keys use UUID format; do not reuse a revoked key or an obsolete User API key.
+3. Copy only the key value. Do not include `Bearer `, quotes, or surrounding whitespace; the server trims the value and adds the Bearer prefix itself.
+4. In the Render dashboard for the `storyframe` service, open **Environment**, replace `LEONARDO_API_KEY` with the new value, and save. Never commit the key, paste it into chat or logs, or put it in the repository. Revoke the old key in Leonardo after the replacement works.
+5. Restart or redeploy the service so it reads the new environment value. The readiness check caches per key for five minutes; a new key has a new cache entry, and a restart clears the cache.
+6. Verify the credential directly, then verify readiness:
+
+   ```bash
+   curl -fsS -H "Authorization: Bearer $LEONARDO_API_KEY" \
+     https://cloud.leonardo.ai/api/rest/v1/me
+   curl -fsS https://storyframe-nse9.onrender.com/api/health
+   ```
+
+   Expect HTTP 200 from `/me` and `"leonardo":"working"` from `/api/health`. Actual image generation still requires API credits; `/me` succeeding does not prove a generation balance.
+7. If a newly created key still returns 401, confirm it is an active Production key in UUID format and that the account has not reached the 10-key limit. If it returns 403, check account/key restrictions with Leonardo support rather than buying a plan; a plan change does not address an authentication rejection.
+
 ## Waiting-on-owner items
 
 | Item | Exact configuration or approval |
@@ -163,7 +185,7 @@ Evidence key: **T** = current `npm test` (112 files, 1,146 tests passed); **C** 
 | Disposable hosted accounts | Two accounts with disposable fixtures for P2 and every live journey; no customer data. |
 | Stripe | Hosted test-mode restricted key, `STRIPE_WEBHOOK_SECRET`, `BILLING_PROVIDER=stripe`, public webhook endpoint; no live charge. |
 | Resend | Verified sending domain and `RESEND_FROM_EMAIL`. |
-| Leonardo | Correct the Leonardo API key; live health currently says invalid. |
+| Leonardo | Rotate `LEONARDO_API_KEY` to a new Production API key using [Leonardo 401 remediation](#leonardo-401-remediation-p7); live health currently says invalid. |
 | JSON2Video | Plan that permits ≥90 s for P9 and ≥180 s (3–5 min) for P18, with sufficient credits; record the maximum credit spend before each render. |
 | YouTube | OAuth verification, app-authorized test channel, real publishing/analytics adapters, and a product decision for `YOUTUBE_DISCOVERY_MODE=live`. |
 | Legal | Legal entity name, address, effective dates, retention, cancellation/refund, liability, DMCA, and privacy contacts. |
