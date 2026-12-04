@@ -1,14 +1,17 @@
 # Open-gate runbooks
 
 Phases 17 (launch audit), 22 (measured load and disaster recovery), and D6
-(production discovery audit) are **open gates**. The local checks in
-`tests/local-gates.test.ts` are deliberately fake-backed and do not close them.
+(production discovery audit) are **open gates**. The P16D square/horizontal MP4
+inspection is also open. The local checks in `tests/local-gates.test.ts` are
+deliberately fake-backed and do not close them; the P16D runbook likewise
+requires two real rendered MP4s.
 
 These runbooks make the hosted work repeatable. They do not record a hosted
 result, and a checked box here is not evidence that a hosted step ran.
 
 | Gate | Runbook | What closes it |
 | --- | --- | --- |
+| P16D | [Square and horizontal MP4 verification](p16d-format-mp4-verification.md) | Two real JSON2Video renders, downloaded and inspected for canvas, framing, text, product visibility, and audio. |
 | Phase 17 | [Launch audit](phase-17-launch-audit.md) | Hosted security/journey review, provider terms, secret rotation, backup policy, and operational evidence. |
 | Phase 22 | [Load and disaster recovery](phase-22-load-and-dr.md) | Measured staged load, a restore into an isolated target, and documented RPO/RTO. |
 | D6 | [Discovery audit](d6-discovery-audit.md) | Real provider evidence, metric/source review, and demo labels removed only where the data is live. |
