@@ -276,6 +276,31 @@ describe("video export panel", () => {
     expect(screen.getByText(/Next export canvas:/)).toHaveTextContent("horizontal · 16:9");
   });
 
+  it("shows the still-refreshing notice when focus starts after the pre-submit check", async () => {
+    const backend = installBackend({ formats: [FORMAT_PLAN] });
+    render(panel());
+    expect(await screen.findByText(/Next export canvas:/)).toHaveTextContent("square · 1:1");
+
+    backend.setFormats([HORIZONTAL_FORMAT_PLAN]);
+    backend.holdNextFormats();
+    fireEvent.click(screen.getByRole("button", { name: "Export video" }));
+    const formatRequests = () => backend.requests.filter((request) => request.path.endsWith("/formats"));
+    await waitFor(() => expect(formatRequests()).toHaveLength(2));
+
+    act(() => {
+      window.dispatchEvent(new Event("focus"));
+    });
+    await waitFor(() => expect(screen.getByText(/Next export canvas:/)).toHaveTextContent("horizontal · 16:9"));
+
+    await act(async () => {
+      backend.releaseFormats();
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    });
+    expect(await screen.findByText(/newest saved format plan is still refreshing/i)).toBeTruthy();
+    expect(backend.requests.filter((request) => request.method === "POST")).toHaveLength(0);
+    expect(screen.getByText(/Next export canvas:/)).toHaveTextContent("horizontal · 16:9");
+  });
+
   it("refreshes the active plan and does not submit when the newest plan changed", async () => {
     const backend = installBackend({ formats: [FORMAT_PLAN] });
     render(panel());
