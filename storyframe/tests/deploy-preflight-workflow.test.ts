@@ -121,6 +121,20 @@ function readSteps(source: string): Map<string, WorkflowStep> {
   return steps;
 }
 
+/** Read the job-level `concurrency:` block's scalar keys. */
+function readConcurrency(source: string): Record<string, string> {
+  const lines = source.split("\n");
+  const start = lines.indexOf("concurrency:");
+  if (start < 0) throw new Error("the workflow has no concurrency block");
+  const block: Record<string, string> = {};
+  for (const line of lines.slice(start + 1)) {
+    if (!line.startsWith("  ")) break;
+    const entry = /^ {2}([a-z-]+): (.+)$/.exec(line);
+    if (entry) block[entry[1]] = entry[2].trim();
+  }
+  return block;
+}
+
 type ConditionValue = string | boolean;
 
 /**
@@ -295,10 +309,9 @@ function createGuardFixture(options: {
       "#!/usr/bin/env bash",
       `printf 'curl %s\\n' "$*" >> ${JSON.stringify(curlLog)}`,
       // The baseline step only uses curl for the deploy-list probe before the
-      // retry loop, so answer that read with the status the fixture asks for.
-      "body='[{\"deploy\":{\"id\":\"dep-probe\",\"status\":\"live\"}}]'",
-      'status="${RENDER_PROBE_STATUS:-200}"',
-      "printf '%s\\n%s\\n' \"$body\" \"$status\"",
+      // retry loop, and asks for the status alone (`-o /dev/null`), so print
+      // nothing else.
+      "printf '%s\\n' \"${RENDER_PROBE_STATUS:-200}\"",
       "",
     ].join("\n"),
   );
@@ -730,6 +743,16 @@ describe("deploy preflight baseline guard", () => {
     const ghCalls = readFileSync(fixture.ghLog, "utf8");
     expect(ghCalls).toContain("gh pr create");
     expect(ghCalls).toContain("gh pr merge");
+  });
+
+  it("queues a duplicate run instead of cancelling a baseline merge in flight", () => {
+    // Cancelling a run that is between `gh pr create` and `gh pr merge` leaves
+    // an open baseline pull request, no issue and no warning.
+    const concurrency = readConcurrency(WORKFLOW);
+    expect(concurrency["cancel-in-progress"]).toBe("false");
+    expect(concurrency.group).toBe(
+      "deploy-preflight-${{ github.event.workflow_run.head_sha || inputs.commit }}",
+    );
   });
 
   it("reports a revoked RENDER_API_KEY instead of retrying the deploy list", () => {

@@ -45,9 +45,15 @@ permissions:
   # Approve the CI run that the workflow-opened pull request leaves waiting.
   actions: write
 
+# A duplicate run of the same commit must not kill the run that may be between
+# `gh pr create` and `gh pr merge`: a cancelled baseline step leaves an open
+# baseline pull request, no issue and no warning. This group queues instead of
+# cancelling, and the queued run finds the pull request already open and
+# finishes it. Nothing is cancelled today anyway: a newer commit lands in a
+# different group, so `true` only ever cancelled same-commit work.
 concurrency:
   group: deploy-preflight-${{ github.event.workflow_run.head_sha || inputs.commit }}
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 jobs:
   verify:
@@ -308,15 +314,11 @@ jobs:
             # key. One authenticated read names the HTTP status first. Only an
             # authorization answer fails the step; an unreachable or rate-
             # limited API is the transient case the loop already waits out.
-            probe="$(curl -sS --max-time 20 -w $'\n%{http_code}' \
+            probe_status="$(curl -sS --max-time 20 -o /dev/null -w '%{http_code}' \
               "https://api.render.com/v1/services/${RENDER_SERVICE_ID}/deploys?limit=1" \
               -H "accept: application/json" \
               -H "authorization: Bearer ${RENDER_API_KEY}" 2>/dev/null || true)"
-            probe_status="${probe##*$'\n'}"
             case "$probe_status" in
-              200)
-                echo "RENDER_API_KEY can read the deploys for ${RENDER_SERVICE_ID}."
-                ;;
               401|403|404)
                 fail "RENDER_API_KEY cannot read the deploys for ${RENDER_SERVICE_ID} (HTTP ${probe_status}); the key is revoked, or it does not grant access to that service. Fix the key's scope, then re-run the workflow."
                 ;;
