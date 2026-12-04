@@ -23,8 +23,9 @@ applies on a Blueprint sync.
 | Auto-deploy | on, trigger **On Commit** (`commit`) |
 | Runtime plan | `free` |
 | Build plan | `starter` |
-| Deployed commit | `5bf2dfd75138bd43224b42c8a96d1028f3317269` |
-| Last deploy | `dep-dc96r33rjlhs73fl3gr0`, created `2026-12-04T07:36:45Z`, live `07:37:50Z` |
+| Deployed commit | `b33235086a2e4ac01c11342bd5b7ca62b4f554ca` |
+| Last deploy | `dep-dc99f368bjmc738klao0`, created `2026-12-04T10:35:56Z`, live `10:37:02Z` |
+| Post-deploy verification | 2026-12-04: `/api/version` returned commit `b33235086a2e4ac01c11342bd5b7ca62b4f554ca`, built `2026-12-04T10:36:23.038Z`; `preflight:deploy` 34/34, exit 0 |
 
 The `Deployed commit` and `Last deploy` rows are the **recorded baseline**, not a
 live reading. Compare them with the live service:
@@ -443,15 +444,24 @@ Add the release row to the evidence table in
 [Phase 17](phase-17-launch-audit.md). A green CI run and a `live` deploy are not
 a substitute for the hosted journey checks in that runbook.
 
-## Current candidate state (2026-12-03)
+## Current live baseline (2026-12-04)
 
-On 2026-12-03 the live commit was `e22d22f92699a74a6dcc2fc2939a3ca81717c305`:
-`/api/version` reported it and the Render deploy record agreed. That baseline
-carries the version endpoint, launch check, post-deploy verification workflow,
-security headers, CI migration check, the `commit` deploy trigger, and the
-branch-protection release path described above.
+On 2026-12-04, PR #49 was squash-merged to `story-frame` as
+`b33235086a2e4ac01c11342bd5b7ca62b4f554ca`. Render deploy
+`dep-dc99f368bjmc738klao0` was created at `2026-12-04T10:35:56Z` and finished
+`live` at `2026-12-04T10:37:02Z`. `/api/version` returned:
 
-The branch has moved since this note was written, so never take a candidate
+```json
+{"commit":"b33235086a2e4ac01c11342bd5b7ca62b4f554ca","builtAt":"2026-12-04T10:36:23.038Z"}
+```
+
+Post-deploy `preflight:deploy` with
+`APP_ORIGIN=https://storyframe-nse9.onrender.com` exited `0` with **34/34**
+checks passed. This release does not close P16D: that phase remains **PARTIAL**
+until a real square MP4 and a real horizontal MP4 are rendered, downloaded, and
+visually inspected with the [P16D runbook](p16d-format-mp4-verification.md).
+
+This documentation update did not trigger a redeploy. Never take a candidate
 from this section. Read the live commit from `/api/version` or the Render
 deploy list, cut the candidate from `origin/story-frame`, and use
 `git rev-parse HEAD` on that branch as CANDIDATE.
