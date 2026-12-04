@@ -302,6 +302,29 @@ jobs:
             git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
             git switch --create "$branch"
 
+            # A revoked or under-scoped key reads the deploy list the same way
+            # a lagging one does: the retry loop below would spend every attempt
+            # and then report that no deploy could be named, which hides the
+            # key. One authenticated read names the HTTP status first. Only an
+            # authorization answer fails the step; an unreachable or rate-
+            # limited API is the transient case the loop already waits out.
+            probe="$(curl -sS --max-time 20 -w $'\n%{http_code}' \
+              "https://api.render.com/v1/services/${RENDER_SERVICE_ID}/deploys?limit=1" \
+              -H "accept: application/json" \
+              -H "authorization: Bearer ${RENDER_API_KEY}" 2>/dev/null || true)"
+            probe_status="${probe##*$'\n'}"
+            case "$probe_status" in
+              200)
+                echo "RENDER_API_KEY can read the deploys for ${RENDER_SERVICE_ID}."
+                ;;
+              401|403|404)
+                fail "RENDER_API_KEY cannot read the deploys for ${RENDER_SERVICE_ID} (HTTP ${probe_status}); the key is revoked, or it does not grant access to that service. Fix the key's scope, then re-run the workflow."
+                ;;
+              *)
+                echo "::warning::Could not confirm RENDER_API_KEY can read the deploys for ${RENDER_SERVICE_ID} (HTTP ${probe_status:-unreachable}); continuing, because the deploy list can also be briefly unavailable."
+                ;;
+            esac
+
             deploy_before="$(grep -m1 -E '^\|[[:space:]]*Last deploy' "$runbook" || true)"
             # Render's deploy list can lag the public /api/version by seconds.
             # Retry when --fix wrote the commit row but could not yet name the

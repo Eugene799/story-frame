@@ -237,6 +237,8 @@ type GuardFixture = {
   runbook: string;
   ghLog: string;
   npmLog: string;
+  /** Every `curl` the step made, as one line of arguments each. */
+  curlLog: string;
   env: NodeJS.ProcessEnv;
 };
 
@@ -249,6 +251,8 @@ function createGuardFixture(options: {
   fix: FixBehavior;
   /** `null` removes RENDER_API_KEY, including one inherited from the host. */
   renderApiKey: string | null;
+  /** HTTP status the `curl` stub answers the deploy-list probe with. */
+  renderProbeStatus?: string;
   /** Makes `gh issue list` report this open issue for the verified commit. */
   existingIssue?: number;
   /** The issue body; it must contain the full SHA the issue recorded. */
@@ -283,6 +287,21 @@ function createGuardFixture(options: {
 
   const ghLog = join(directory, "gh.log");
   const npmLog = join(directory, "npm.log");
+  const curlLog = join(directory, "curl.log");
+  const curl = join(directory, "bin/curl");
+  writeFileSync(
+    curl,
+    [
+      "#!/usr/bin/env bash",
+      `printf 'curl %s\\n' "$*" >> ${JSON.stringify(curlLog)}`,
+      // The baseline step only uses curl for the deploy-list probe before the
+      // retry loop, so answer that read with the status the fixture asks for.
+      "body='[{\"deploy\":{\"id\":\"dep-probe\",\"status\":\"live\"}}]'",
+      'status="${RENDER_PROBE_STATUS:-200}"',
+      "printf '%s\\n%s\\n' \"$body\" \"$status\"",
+      "",
+    ].join("\n"),
+  );
   const gh = join(directory, "bin/gh");
   writeFileSync(
     gh,
@@ -368,6 +387,7 @@ function createGuardFixture(options: {
   writeFileSync(npm, npmLines.join("\n"));
   chmodSync(gh, 0o755);
   chmodSync(npm, 0o755);
+  chmodSync(curl, 0o755);
 
   const env: NodeJS.ProcessEnv = {
     ...process.env,
@@ -384,6 +404,8 @@ function createGuardFixture(options: {
     RUNBOOK_RECOVERED: recoveredRunbookPath,
     GITHUB_ENV: githubEnvPath,
     NPM_COUNT: npmCount,
+    CURL_LOG: curlLog,
+    RENDER_PROBE_STATUS: options.renderProbeStatus ?? "200",
     NEW_COMMIT,
     MERGE_SHA,
     BASELINE_RETRY_DELAY_SECONDS: "0",
@@ -399,7 +421,7 @@ function createGuardFixture(options: {
   if (options.failIssueClose) env.FAIL_ISSUE_CLOSE = "1";
   else delete env.FAIL_ISSUE_CLOSE;
 
-  return { directory, runbookPath, runbook: RUNBOOK_FIXTURE, ghLog, npmLog, env };
+  return { directory, runbookPath, runbook: RUNBOOK_FIXTURE, ghLog, npmLog, curlLog, env };
 }
 
 function runBaselineStep(fixture: GuardFixture, baseline: RunnableStep): { status: number | null; output: string } {
@@ -708,6 +730,49 @@ describe("deploy preflight baseline guard", () => {
     const ghCalls = readFileSync(fixture.ghLog, "utf8");
     expect(ghCalls).toContain("gh pr create");
     expect(ghCalls).toContain("gh pr merge");
+  });
+
+  it("reports a revoked RENDER_API_KEY instead of retrying the deploy list", () => {
+    // A 401 means the key cannot read the deploys at all. Without the probe the
+    // retry loop spends every attempt and the run fails with the lag message,
+    // which points at Render rather than at the key.
+    const fixture = createGuardFixture({
+      fix: "miss-then-rewrite",
+      renderApiKey: "revoked-key",
+      renderProbeStatus: "401",
+    });
+    const { status, output } = runBaselineStep(fixture, baseline);
+
+    expect(status).toBe(1);
+    expect(output).toContain("cannot read the deploys for srv-test (HTTP 401)");
+    expect(output).toContain("revoked, or it does not grant access to that service");
+    // The lag message must not be what fired, and no attempt may be spent.
+    expect(output).not.toContain("no deploy that shipped the live commit");
+    expect(existsSync(fixture.npmLog)).toBe(false);
+
+    // The probe is authenticated and asks for a single deploy.
+    const curlCalls = readFileSync(fixture.curlLog, "utf8");
+    expect(curlCalls).toContain("authorization: Bearer revoked-key");
+    expect(curlCalls).toContain("/deploys?limit=1");
+
+    expectRedAndIssueFiled(fixture, baseline, runbook, issue);
+  });
+
+  it("keeps going when the deploy-list probe is briefly unavailable", () => {
+    // A 503 is the transient case the retry loop exists for; it must warn, not
+    // fail the release before the loop has tried.
+    const fixture = createGuardFixture({
+      fix: "miss-then-rewrite",
+      renderApiKey: "test-render-key",
+      renderProbeStatus: "503",
+    });
+    const { status, output } = runBaselineStep(fixture, baseline);
+
+    expect(status).toBe(0);
+    expect(output).toContain("Could not confirm RENDER_API_KEY can read the deploys");
+    expect(output).toContain("HTTP 503");
+    expect(output).toContain("retrying the baseline lookup");
+    expect(readFileSync(fixture.runbookPath, "utf8")).toContain("| Last deploy | `dep-recovered`");
   });
 
   it("fails the run and files the issue when --fix rewrites nothing", () => {
