@@ -11,6 +11,10 @@
  * allowed to be ahead of the recorded one when every commit in between touches
  * documentation only: editing the runbook itself deploys a new commit, and the
  * check must not invalidate the table it just wrote.
+ *
+ * The `Last deploy` row names the deploy that shipped the live commit. The
+ * newest deploy in Render's list can still be starting with a different
+ * commit, so it is never paired with the live commit just for being newest.
  */
 
 export type RecordedBaseline = {
@@ -36,6 +40,12 @@ export type LiveBaseline = {
   recordedDeploy?: DeployRecord | null;
   /** The newest deploy in the list, when Render was consulted. */
   latestDeploy?: DeployRecord | null;
+  /**
+   * The newest deploy that actually shipped the live commit, when the Render
+   * deploy list was read. `null` means it was read and no deploy in the list
+   * shipped it; `undefined` means Render was not consulted.
+   */
+  liveDeploy?: DeployRecord | null;
   /**
    * Whether the gap between the recorded and live commits is documentation
    * only. `null` means it could not be proven either way.
@@ -146,10 +156,21 @@ function clockTime(value: string | null): string {
   return Number.isNaN(parsed.getTime()) ? value : `${parsed.toISOString().slice(11, 19)}Z`;
 }
 
+/**
+ * The deploy that shipped the live commit. A newer deploy may still be
+ * starting with a different commit, so it only counts when its own commit is
+ * the live one: recording it otherwise would make the two rows describe
+ * different releases.
+ */
+function deployForLiveCommit(live: LiveBaseline): DeployRecord | null {
+  const candidates = [live.liveDeploy, live.recordedDeploy, live.latestDeploy];
+  return candidates.find((deploy) => deploy && sameCommit(deploy.commit, live.commit)) ?? null;
+}
+
 /** The hosted-settings rows a current record would contain. */
 export function suggestedRows(live: LiveBaseline): string[] {
   const rows = [`| Deployed commit | \`${live.commit}\` |`];
-  const deploy = live.latestDeploy ?? live.recordedDeploy ?? null;
+  const deploy = deployForLiveCommit(live);
   if (deploy) {
     rows.push(
       `| Last deploy | \`${deploy.id}\`, created \`${isoSeconds(deploy.createdAt)}\`, live \`${clockTime(deploy.finishedAt)}\` |`,

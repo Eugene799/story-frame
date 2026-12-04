@@ -299,7 +299,7 @@ jobs:
               exit 1
             fi
             if [ "$deploy_before" = "$deploy_after" ]; then
-              echo "::error::The \`Last deploy\` row was not rewritten, so RENDER_API_KEY could not read the service's deploys; no baseline pull request was opened."
+              echo "::error::The \`Last deploy\` row was not rewritten, so no deploy that shipped the live commit could be named; no baseline pull request was opened."
               exit 1
             fi
 

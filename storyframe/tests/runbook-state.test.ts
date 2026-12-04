@@ -179,6 +179,39 @@ describe("suggested rows", () => {
   it("omits the deploy row when no deploy is known", () => {
     expect(suggestedRows({ commit: "8442ca6" })).toEqual(["| Deployed commit | `8442ca6` |"]);
   });
+
+  it("pairs the live commit with the deploy that shipped it, not a newer deploy still starting", () => {
+    const rows = suggestedRows({
+      commit: recorded.commit!,
+      liveDeploy: deploy,
+      recordedDeploy: deploy,
+      latestDeploy: {
+        id: "dep-dc8io4kipgvc73c2lthg",
+        commit: "46999994e67dd079a014ab8ee1314086cbcdbdef",
+        createdAt: "2026-12-04T06:25:43Z",
+        finishedAt: null,
+      },
+    });
+    expect(rows[1]).toContain("dep-dc8i6ktg1s2s73e625ng");
+    expect(rows[1]).toContain("2026-12-03T08:07:47Z");
+    expect(rows.join("\n")).not.toContain("dep-dc8io4kipgvc73c2lthg");
+  });
+
+  it("omits the deploy row when no recent deploy shipped the live commit", () => {
+    expect(
+      suggestedRows({
+        commit: recorded.commit!,
+        liveDeploy: null,
+        recordedDeploy: null,
+        latestDeploy: {
+          id: "dep-dc8io4kipgvc73c2lthg",
+          commit: "46999994e67dd079a014ab8ee1314086cbcdbdef",
+          createdAt: "2026-12-04T06:25:43Z",
+          finishedAt: null,
+        },
+      }),
+    ).toEqual(["| Deployed commit | `e22d22f92699a74a6dcc2fc2939a3ca81717c305` |"]);
+  });
 });
 
 describe("repository slug", () => {

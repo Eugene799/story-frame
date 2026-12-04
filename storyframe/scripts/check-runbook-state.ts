@@ -8,6 +8,7 @@ import {
   isDocumentationPath,
   parseRecordedBaseline,
   repoSlugFromUrl,
+  sameCommit,
   type DeployRecord,
   type LiveBaseline,
 } from "./runbook-state";
@@ -199,17 +200,19 @@ function toDeployRecord(entry: RenderDeploy): DeployRecord | null {
 
 /**
  * Read the service's recent deploys so the recorded id can be tied to the
- * recorded commit. Without both values the check says the deploy was not
- * checked rather than guessing.
+ * recorded commit, and so `--fix` can name the deploy that shipped the live
+ * commit. Without both values the check says the deploy was not checked rather
+ * than guessing.
  */
-async function readDeploys(recordedId: string | null): Promise<{
+async function readDeploys(recordedId: string | null, liveCommit: string): Promise<{
   checked: boolean;
   latest: DeployRecord | null;
   recorded: DeployRecord | null;
+  liveDeploy: DeployRecord | null;
 }> {
   const key = value("RENDER_API_KEY");
   const service = value("RENDER_SERVICE_ID");
-  if (!key || !service) return { checked: false, latest: null, recorded: null };
+  if (!key || !service) return { checked: false, latest: null, recorded: null, liveDeploy: null };
   try {
     const response = await fetch(
       `https://api.render.com/v1/services/${service}/deploys?limit=20`,
@@ -218,9 +221,9 @@ async function readDeploys(recordedId: string | null): Promise<{
         signal: AbortSignal.timeout(20_000),
       },
     );
-    if (!response.ok) return { checked: false, latest: null, recorded: null };
+    if (!response.ok) return { checked: false, latest: null, recorded: null, liveDeploy: null };
     const body = (await response.json()) as unknown;
-    if (!Array.isArray(body)) return { checked: false, latest: null, recorded: null };
+    if (!Array.isArray(body)) return { checked: false, latest: null, recorded: null, liveDeploy: null };
     const deploys = body
       .map((entry) => toDeployRecord(entry as RenderDeploy))
       .filter((deploy): deploy is DeployRecord => deploy !== null);
@@ -228,9 +231,10 @@ async function readDeploys(recordedId: string | null): Promise<{
       checked: true,
       latest: deploys[0] ?? null,
       recorded: recordedId ? (deploys.find((deploy) => deploy.id === recordedId) ?? null) : null,
+      liveDeploy: deploys.find((deploy) => sameCommit(deploy.commit, liveCommit)) ?? null,
     };
   } catch {
-    return { checked: false, latest: null, recorded: null };
+    return { checked: false, latest: null, recorded: null, liveDeploy: null };
   }
 }
 
@@ -243,13 +247,15 @@ if (!liveCommit) {
 const commitsDiffer = recorded.commit !== null && recorded.commit !== liveCommit;
 const [docsOnly, render] = await Promise.all([
   commitsDiffer ? docsOnlyBetween(recorded.commit!, liveCommit) : Promise.resolve<DocsOnly>({ value: null, detail: null }),
-  readDeploys(recorded.deployId),
+  readDeploys(recorded.deployId, liveCommit),
 ]);
 
 const live: LiveBaseline = {
   commit: liveCommit,
   docsOnlyAhead: docsOnly.value,
-  ...(render.checked ? { latestDeploy: render.latest, recordedDeploy: render.recorded } : {}),
+  ...(render.checked
+    ? { latestDeploy: render.latest, recordedDeploy: render.recorded, liveDeploy: render.liveDeploy }
+    : {}),
 };
 
 const comparison = compareBaseline(recorded, live);
@@ -274,7 +280,9 @@ if (fix) {
   for (const name of applied.replaced) console.log(`      updated the ${name} row`);
   if (recorded.deployId && !applied.replaced.includes("Last deploy")) {
     console.log(
-      "NOTE  the `Last deploy` row was left unchanged; set RENDER_API_KEY and RENDER_SERVICE_ID to rewrite it",
+      render.checked
+        ? "NOTE  the `Last deploy` row was left unchanged; no deploy in the service's recent history shipped the live commit"
+        : "NOTE  the `Last deploy` row was left unchanged; set RENDER_API_KEY and RENDER_SERVICE_ID to rewrite it",
     );
   }
   console.log("NEXT  commit the runbook and land it through a pull request");
