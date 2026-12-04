@@ -19,8 +19,11 @@ name: Deploy preflight
 # deploy. A stale recorded baseline is the exception: the workflow runs the
 # runbook check with `--fix`, opens the docs pull request itself, approves its
 # held CI run, and squash-merges it once that check is green, closing any older
-# baseline pull request it supersedes. A release costs no hand-written second
-# pull request, no approval click, no manual merge, and no hand-closed issue.
+# baseline pull request it supersedes. That path finishes green and files no
+# issue, because the stale record was handled rather than left broken; only a
+# step that could not finish is red and files one. A release costs no
+# hand-written second pull request, no approval click, no manual merge, and no
+# hand-closed issue.
 on:
   workflow_run:
     workflows: ["CI"]
@@ -236,13 +239,20 @@ jobs:
           npm run preflight:deploy -- "$PREFLIGHT_ORIGIN" | tee preflight.log
       - name: Check the release runbook against the live deploy
         id: runbook
+        # A stale record is not this run's failure: the next step rewrites the
+        # rows and merges the pull request it opens. Record the outcome without
+        # failing the job, and let that step decide; anything it cannot finish
+        # fails there and keeps the issue below.
+        continue-on-error: true
         run: npm run check:runbook -- "$PREFLIGHT_ORIGIN"
       - name: Record the release baseline and open the docs pull request
         id: baseline
-        # Only a stale record is automated. A failed probe, or a commit that
-        # never became live, still needs a person, so it keeps the issue below.
+        # Only a stale record is automated. Its success is this job's result:
+        # the record now matches the deploy, so the run finishes green. A
+        # failed probe, or a commit that never became live, still needs a
+        # person, so it keeps the issue below.
         if: >-
-          failure() &&
+          !cancelled() &&
           steps.preflight.outcome == 'success' &&
           steps.runbook.outcome == 'failure'
         env:
@@ -409,10 +419,16 @@ jobs:
       - name: File an issue instead of failing silently
         # The baseline step records a stale baseline itself and merges its pull
         # request once the required check is green, so a finished automation
-        # does not also need an issue that someone has to close by hand. Only a
-        # step that could not finish (missing key, failed check, refused merge)
-        # reaches this issue.
-        if: failure() && steps.baseline.outcome != 'success'
+        # does not also need an issue that someone has to close by hand. This
+        # step runs even after a failure, so it names the conditions instead of
+        # asking `failure()`: a verification that did not pass (the preflight
+        # failed, was skipped, or never ran), or a baseline step that could not
+        # finish (missing key, a check that does not fail on the record, a
+        # refused merge).
+        if: >-
+          !cancelled() &&
+          (steps.preflight.outcome != 'success' ||
+          (steps.runbook.outcome == 'failure' && steps.baseline.outcome != 'success'))
         env:
           PREFLIGHT_RESULT: ${{ steps.preflight.outcome || 'skipped' }}
           RUNBOOK_RESULT: ${{ steps.runbook.outcome || 'skipped' }}

@@ -62,9 +62,10 @@ request's own held CI run, waits for branch protection to report
 head is green), squash-merges the pull request, and closes any older open
 `Record the <short> release baseline` pull request the merge supersedes. A
 release therefore costs no hand-written pull request, no approval click, and no
-manual merge. A failing check, or a head that never becomes mergeable, fails the
-step with the pull request number and files the issue, so a person is involved
-only when the automation could not finish.
+manual merge. When that pull request merges, the run finishes green: the stale
+record was handled, not a failed verification. A failing check, or a head that
+never becomes mergeable, fails the step with the pull request number and files
+the issue, so a person is involved only when the automation could not finish.
 
 A merge made with `GITHUB_TOKEN` is a push GitHub starts no workflows from, so
 the workflow dispatches `Deploy preflight` for the merge commit. That run
@@ -350,8 +351,9 @@ Accept the release only when all of these hold:
 - The recorded baseline is current. The post-deploy workflow checks it after
   every release; when a release moved it, the workflow rewrites the two rows,
   opens a `Record the <short> release baseline` pull request, and merges it once
-  its required check is green. That merge deploys a documentation-only commit,
-  which the check accepts as ahead of the row it just wrote. Run
+  its required check is green. That is a handled stale record, so the run
+  finishes green and files no issue. The merge deploys a documentation-only
+  commit, which the check accepts as ahead of the row it just wrote. Run
   `npm run check:runbook -- https://storyframe-nse9.onrender.com --fix` by hand
   only when that pull request was not opened or not merged.
 
@@ -363,9 +365,10 @@ commit id in that case; treat the release as unverified.
 A failed step in `.github/workflows/deploy-preflight.yml` opens an issue titled
 `Post-deploy verification failed for <short sha>`, or comments on the open one
 for that commit, with the run URL and which check failed. **A stale recorded
-baseline alone does not file an issue**: the workflow rewrites the rows, opens
-`Record the <short> release baseline`, and merges it itself once its required
-check is green, so the release needs no click. Every other failure — a failed
+baseline alone neither fails the run nor files an issue**: the workflow records
+the check's failure without failing the job, rewrites the rows, opens `Record
+the <short> release baseline`, and merges it itself once its required check is
+green, so the release needs no click. Every other failure — a failed
 probe, a commit that never became live, a rewrite that could not read the
 deploys, or a pull request that never turned green or could not be merged —
 still files the issue, and its body names the `GH_TOKEN` requirement and the
