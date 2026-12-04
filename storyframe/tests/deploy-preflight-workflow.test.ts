@@ -1,0 +1,337 @@
+import { execFileSync, spawnSync } from "node:child_process";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { describe, expect, it } from "vitest";
+
+// This test executes the real `run` scripts from the deploy-preflight workflow
+// against a throwaway git repository, with `gh` and `npm` replaced by stubs. It
+// forces the baseline step's no-matching-deploy guard, then evaluates the
+// workflow's own `if` expressions for the resulting outcomes and runs the issue
+// step against a recording stub. It makes no network call and touches no real
+// pull request or issue.
+
+const REPO_ROOT = fileURLToPath(new URL("../..", import.meta.url));
+const WORKFLOW = readFileSync(join(REPO_ROOT, ".github/workflows/deploy-preflight.yml"), "utf8");
+const SHA = "668c1fbf680e3270c3eea8ec01fc3eaabd46c1c9";
+const SHORT = SHA.slice(0, 7);
+const NEW_COMMIT = "a".repeat(40);
+
+type WorkflowStep = {
+  name: string;
+  if: string | null;
+  run: string | null;
+  continueOnError: boolean;
+};
+
+/**
+ * Read the step properties this test needs. The file is a regular Actions
+ * workflow, and extracting four properties avoids adding a YAML dependency for
+ * one test while still running the exact script the runner would execute.
+ */
+function readSteps(source: string): Map<string, WorkflowStep> {
+  const lines = source.split("\n");
+  const steps = new Map<string, WorkflowStep>();
+  let index = 0;
+
+  while (index < lines.length) {
+    const header = /^ {6}- name: (.+)$/.exec(lines[index]);
+    if (!header) {
+      index += 1;
+      continue;
+    }
+
+    const step: WorkflowStep = {
+      name: header[1].trim(),
+      if: null,
+      run: null,
+      continueOnError: false,
+    };
+    index += 1;
+
+    while (index < lines.length) {
+      const line = lines[index];
+      if (/^ {6}- name: /.test(line)) break;
+
+      const property = /^ {8}([a-z-]+):(?:[ \t]+(.*))?$/.exec(line);
+      if (property) {
+        const [, key, inline = ""] = property;
+        if ((key === "if" || key === "run") && /^[|>][-+]?$/.test(inline.trim())) {
+          index += 1;
+          const block: string[] = [];
+          while (index < lines.length) {
+            const inner = lines[index];
+            if (inner.trim().length === 0) {
+              block.push("");
+              index += 1;
+              continue;
+            }
+            if (!inner.startsWith("          ")) break;
+            block.push(inner.slice(10));
+            index += 1;
+          }
+          if (key === "if") {
+            step.if = block
+              .map((value) => value.trim())
+              .filter((value) => value.length > 0)
+              .join(" ");
+          } else {
+            step.run = block.join("\n");
+          }
+          continue;
+        }
+        if (key === "if") step.if = inline.trim();
+        if (key === "run") step.run = inline;
+        if (key === "continue-on-error") step.continueOnError = inline.trim() === "true";
+      }
+      index += 1;
+    }
+
+    steps.set(step.name, step);
+  }
+
+  return steps;
+}
+
+type ConditionValue = string | boolean;
+
+/**
+ * Evaluate the subset of GitHub's expression syntax the workflow uses:
+ * `!cancelled()`, `steps.<id>.outcome` comparisons, `&&`, `||`, `!`, and
+ * parentheses. A condition the evaluator cannot read throws instead of
+ * silently passing.
+ */
+function evaluateCondition(expression: string, outcomes: Record<string, string>): boolean {
+  const tokens =
+    expression.match(/'(?:[^']*)'|[A-Za-z_][A-Za-z0-9_.]*|==|!=|&&|\|\||!|\(|\)/g) ?? [];
+  let position = 0;
+
+  function peek(): string | undefined {
+    return tokens[position];
+  }
+
+  function take(expected?: string): string {
+    const token = tokens[position];
+    if (token === undefined || (expected !== undefined && token !== expected)) {
+      throw new Error(
+        `unexpected token ${token ?? "<end>"}, expected ${expected ?? "a token"} in ${expression}`,
+      );
+    }
+    position += 1;
+    return token;
+  }
+
+  function primary(): ConditionValue {
+    const token = peek();
+    if (token === "(") {
+      take("(");
+      const value = or();
+      take(")");
+      return value;
+    }
+    if (token === "cancelled") {
+      take("cancelled");
+      take("(");
+      take(")");
+      return false;
+    }
+    if (token?.startsWith("'")) return take().slice(1, -1);
+    if (token !== undefined) {
+      take();
+      const match = /^steps\.([A-Za-z0-9_-]+)\.outcome$/.exec(token);
+      if (!match) throw new Error(`unsupported identifier ${token} in ${expression}`);
+      const outcome = outcomes[match[1]];
+      if (outcome === undefined) throw new Error(`no outcome for ${match[1]} in ${expression}`);
+      return outcome;
+    }
+    throw new Error(`unexpected end of ${expression}`);
+  }
+
+  function comparison(): ConditionValue {
+    const left = primary();
+    const operator = peek();
+    if (operator === "==" || operator === "!=") {
+      take();
+      const right = primary();
+      return operator === "==" ? String(left) === String(right) : String(left) !== String(right);
+    }
+    return left;
+  }
+
+  function unary(): ConditionValue {
+    if (peek() === "!") {
+      take("!");
+      return !unary();
+    }
+    return comparison();
+  }
+
+  function and(): ConditionValue {
+    let value = unary();
+    while (peek() === "&&") {
+      take("&&");
+      value = Boolean(value) && Boolean(unary());
+    }
+    return value;
+  }
+
+  function or(): ConditionValue {
+    let value = and();
+    while (peek() === "||") {
+      take("||");
+      value = Boolean(value) || Boolean(and());
+    }
+    return value;
+  }
+
+  const result = or();
+  if (position !== tokens.length) {
+    throw new Error(`unconsumed tokens in ${expression}: ${tokens.slice(position).join(" ")}`);
+  }
+  return Boolean(result);
+}
+
+function step(steps: Map<string, WorkflowStep>, name: string): WorkflowStep & { run: string } {
+  const found = steps.get(name);
+  if (!found?.run) throw new Error(`the workflow has no runnable step named ${name}`);
+  return { ...found, run: found.run };
+}
+
+describe("deploy preflight baseline guard", () => {
+  const steps = readSteps(WORKFLOW);
+  const baseline = step(steps, "Record the release baseline and open the docs pull request");
+  const runbook = step(steps, "Check the release runbook against the live deploy");
+  const issue = step(steps, "File an issue instead of failing silently");
+
+  it("fails the run and files the issue when no deploy shipped the live commit", () => {
+    expect(baseline.continueOnError).toBe(false);
+    expect(runbook.continueOnError).toBe(true);
+    expect(baseline.if).toBeTruthy();
+    expect(issue.if).toBeTruthy();
+
+    const directory = mkdtempSync(join(tmpdir(), "preflight-guard-"));
+    mkdirSync(join(directory, "docs/runbooks"), { recursive: true });
+    mkdirSync(join(directory, "bin"));
+    const runbookPath = join(directory, "docs/runbooks/release.md");
+    writeFileSync(
+      runbookPath,
+      [
+        "# Release runbook",
+        "",
+        "| Setting | Value verified read-only on 2026-12-04 |",
+        "| --- | --- |",
+        `| Deployed commit | \`${SHA}\` |`,
+        "| Last deploy | `dep-recorded`, created `2026-12-04T06:25:43Z`, live `06:26:48Z` |",
+        "",
+      ].join("\n"),
+    );
+    execFileSync("git", ["init", "-q"], { cwd: directory });
+    execFileSync("git", ["config", "user.email", "preflight-test@example.com"], { cwd: directory });
+    execFileSync("git", ["config", "user.name", "Preflight test"], { cwd: directory });
+    execFileSync("git", ["add", "-A"], { cwd: directory });
+    execFileSync("git", ["commit", "-qm", "fixture"], { cwd: directory });
+
+    const ghLog = join(directory, "gh.log");
+    const npmLog = join(directory, "npm.log");
+    const gh = join(directory, "bin/gh");
+    writeFileSync(
+      gh,
+      [
+        "#!/usr/bin/env bash",
+        `printf 'gh %s\\n' "$*" >> ${JSON.stringify(ghLog)}`,
+        'case "$1 $2" in',
+        '  "pr list") exit 0 ;;',
+        '  "issue list") exit 0 ;;',
+        '  "issue create") exit 0 ;;',
+        '  *) echo "unexpected gh call: $*" >&2; exit 99 ;;',
+        "esac",
+        "",
+      ].join("\n"),
+    );
+    // Reproduces `--fix` when `suggestedRows` has no deploy row to offer: the
+    // commit row is rewritten and the recorded `Last deploy` row is untouched.
+    const npm = join(directory, "bin/npm");
+    writeFileSync(
+      npm,
+      [
+        "#!/usr/bin/env bash",
+        `printf 'npm %s\\n' "$*" >> ${JSON.stringify(npmLog)}`,
+        'if [ "$1" = "run" ] && [ "$2" = "check:runbook" ]; then',
+        `  awk -v commit="$NEW_COMMIT" '/^\\| Deployed commit \\|/ { print "| Deployed commit | \`" commit "\` |"; next } { print }' "$RUNBOOK" > "$RUNBOOK.tmp"`,
+        '  mv "$RUNBOOK.tmp" "$RUNBOOK"',
+        "  exit 0",
+        "fi",
+        'echo "unexpected npm call: $*" >&2',
+        "exit 99",
+        "",
+      ].join("\n"),
+    );
+    chmodSync(gh, 0o755);
+    chmodSync(npm, 0o755);
+
+    const env: NodeJS.ProcessEnv = {
+      ...process.env,
+      PATH: `${join(directory, "bin")}:${process.env.PATH ?? ""}`,
+      HOME: directory,
+      RENDER_API_KEY: "test-render-key",
+      RENDER_SERVICE_ID: "srv-test",
+      EXPECTED_COMMIT: SHA,
+      PREFLIGHT_ORIGIN: "https://origin.invalid",
+      GITHUB_SERVER_URL: "https://github.com",
+      GITHUB_REPOSITORY: "Eugene799/story-frame",
+      GITHUB_RUN_ID: "1",
+      BASE_BRANCH: "story-frame",
+      RUNBOOK: runbookPath,
+      NEW_COMMIT,
+    };
+
+    const baselineRun = spawnSync("bash", ["-c", baseline.run], {
+      cwd: directory,
+      env,
+      encoding: "utf8",
+    });
+    const output = `${baselineRun.stdout ?? ""}\n${baselineRun.stderr ?? ""}`;
+
+    expect(baselineRun.status).toBe(1);
+    expect(output).toContain("no deploy that shipped the live commit could be named");
+    // The earlier guard must not be what fired: --fix did rewrite the runbook.
+    expect(output).not.toContain("rewrote nothing");
+
+    const rewritten = readFileSync(runbookPath, "utf8");
+    expect(rewritten).toContain(`| Deployed commit | \`${NEW_COMMIT}\` |`);
+    expect(rewritten).toContain("| Last deploy | `dep-recorded`");
+
+    // The baseline step has no `continue-on-error`, so its failure is the
+    // job's failure; the issue condition then selects the issue step.
+    const outcomes = { preflight: "success", runbook: "failure", baseline: "failure" };
+    expect(evaluateCondition(baseline.if!, outcomes)).toBe(true);
+    expect(evaluateCondition(issue.if!, outcomes)).toBe(true);
+    expect(issue.run).toContain("gh issue create");
+
+    const issueRun = spawnSync("bash", ["-c", issue.run], {
+      cwd: directory,
+      env: { ...env, PREFLIGHT_RESULT: "success", RUNBOOK_RESULT: "failure" },
+      encoding: "utf8",
+    });
+    expect(issueRun.status).toBe(0);
+    const ghCalls = readFileSync(ghLog, "utf8");
+    expect(ghCalls).toContain("gh issue create");
+    expect(ghCalls).toContain(`Post-deploy verification failed for ${SHORT}`);
+    expect(ghCalls).toContain("Release runbook check: failure");
+  });
+
+  it("keeps the issue step off when the baseline step handled the stale record", () => {
+    expect(
+      evaluateCondition(issue.if!, {
+        preflight: "success",
+        runbook: "failure",
+        baseline: "success",
+      }),
+    ).toBe(false);
+    // A passing runbook check also leaves the baseline step unselected.
+    expect(
+      evaluateCondition(baseline.if!, { preflight: "success", runbook: "success" }),
+    ).toBe(false);
+  });
+});

@@ -179,6 +179,33 @@ export function suggestedRows(live: LiveBaseline): string[] {
   return rows;
 }
 
+export type DeploySelection = {
+  /** The newest deploy in the service's list. */
+  latest: DeployRecord | null;
+  /** The deploy whose id the runbook records, when it is still in the list. */
+  recorded: DeployRecord | null;
+  /** The newest deploy that shipped the live commit. */
+  liveDeploy: DeployRecord | null;
+};
+
+/**
+ * Select the deploys the baseline needs from the service's newest-first list.
+ * The live lookup is keyed by the commit it is given for a reason: passing the
+ * recorded, expected, or newest commit would name a deploy that shipped a
+ * different release, which is the pairing `--fix` must never write.
+ */
+export function pickDeploys(
+  deploys: DeployRecord[],
+  recordedId: string | null,
+  liveCommit: string,
+): DeploySelection {
+  return {
+    latest: deploys[0] ?? null,
+    recorded: recordedId ? (deploys.find((deploy) => deploy.id === recordedId) ?? null) : null,
+    liveDeploy: deploys.find((deploy) => sameCommit(deploy.commit, liveCommit)) ?? null,
+  };
+}
+
 /**
  * Compare the recorded baseline with the live deployment. A pass needs the
  * recorded commit to be the live commit, or the live commit to be ahead by

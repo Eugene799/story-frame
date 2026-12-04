@@ -5,6 +5,7 @@ import {
   compareBaseline,
   isDocumentationPath,
   parseRecordedBaseline,
+  pickDeploys,
   repoSlugFromUrl,
   sameCommit,
   suggestedRows,
@@ -211,6 +212,47 @@ describe("suggested rows", () => {
         },
       }),
     ).toEqual(["| Deployed commit | `e22d22f92699a74a6dcc2fc2939a3ca81717c305` |"]);
+  });
+});
+
+describe("deploy selection", () => {
+  const liveCommit = "668c1fbf680e3270c3eea8ec01fc3eaabd46c1c9";
+  const nextCommit = "46999994e67dd079a014ab8ee1314086cbcdbdef";
+  const oldCommit = "633b3313daf43aebf4f14c7b6a99d64c4935ac4d";
+  const newest = { id: "dep-newest", commit: nextCommit, createdAt: "2026-12-04T07:20:00Z", finishedAt: null };
+  const live = { id: "dep-live", commit: liveCommit, createdAt: "2026-12-04T07:11:27Z", finishedAt: "2026-12-04T07:12:32Z" };
+  const old = { id: "dep-recorded", commit: oldCommit, createdAt: "2026-12-04T06:25:43Z", finishedAt: "2026-12-04T06:26:48Z" };
+  const deploys = [newest, live, old];
+
+  it("names the newest deploy that shipped the commit, not the newest deploy", () => {
+    const picked = pickDeploys(deploys, old.id, liveCommit);
+    expect(picked.latest?.id).toBe("dep-newest");
+    expect(picked.recorded?.id).toBe("dep-recorded");
+    expect(picked.liveDeploy?.id).toBe("dep-live");
+  });
+
+  it("does not return the live deploy when the lookup is keyed to the recorded commit", () => {
+    const picked = pickDeploys(deploys, old.id, oldCommit);
+    expect(picked.liveDeploy?.id).toBe("dep-recorded");
+    expect(picked.liveDeploy?.id).not.toBe("dep-live");
+  });
+
+  it("returns no deploy when no deploy shipped the commit it was given", () => {
+    expect(pickDeploys(deploys, old.id, "ffffffffffffffffffffffffffffffffffffffff").liveDeploy).toBeNull();
+    expect(pickDeploys(deploys, "dep-unknown", liveCommit).recorded).toBeNull();
+    expect(pickDeploys([], old.id, liveCommit)).toEqual({ latest: null, recorded: null, liveDeploy: null });
+  });
+
+  it("cannot pair the live commit with a deploy selected by a wrong key", () => {
+    const wrong = pickDeploys(deploys, old.id, oldCommit);
+    expect(
+      suggestedRows({
+        commit: liveCommit,
+        liveDeploy: wrong.liveDeploy,
+        recordedDeploy: wrong.recorded,
+        latestDeploy: wrong.latest,
+      }),
+    ).toEqual(["| Deployed commit | `668c1fbf680e3270c3eea8ec01fc3eaabd46c1c9` |"]);
   });
 });
 

@@ -8,10 +8,9 @@ import {
   isDocumentationPath,
   parseRecordedBaseline,
   repoSlugFromUrl,
-  sameCommit,
-  type DeployRecord,
   type LiveBaseline,
 } from "./runbook-state";
+import { readDeploys } from "./render-deploys";
 
 /**
  * Compare the release runbook's recorded deploy baseline with the live
@@ -175,69 +174,6 @@ async function docsOnlyBetween(base: string, head: string): Promise<DocsOnly> {
   }
 }
 
-type RenderDeploy = {
-  deploy?: {
-    id?: unknown;
-    status?: unknown;
-    commit?: { id?: unknown };
-    createdAt?: unknown;
-    finishedAt?: unknown;
-  };
-};
-
-function toDeployRecord(entry: RenderDeploy): DeployRecord | null {
-  const deploy = entry.deploy;
-  const id = typeof deploy?.id === "string" ? deploy.id : null;
-  const commit = typeof deploy?.commit?.id === "string" ? deploy.commit.id.toLowerCase() : null;
-  if (!id || !commit) return null;
-  return {
-    id,
-    commit,
-    createdAt: typeof deploy?.createdAt === "string" ? deploy.createdAt : null,
-    finishedAt: typeof deploy?.finishedAt === "string" ? deploy.finishedAt : null,
-  };
-}
-
-/**
- * Read the service's recent deploys so the recorded id can be tied to the
- * recorded commit, and so `--fix` can name the deploy that shipped the live
- * commit. Without both values the check says the deploy was not checked rather
- * than guessing.
- */
-async function readDeploys(recordedId: string | null, liveCommit: string): Promise<{
-  checked: boolean;
-  latest: DeployRecord | null;
-  recorded: DeployRecord | null;
-  liveDeploy: DeployRecord | null;
-}> {
-  const key = value("RENDER_API_KEY");
-  const service = value("RENDER_SERVICE_ID");
-  if (!key || !service) return { checked: false, latest: null, recorded: null, liveDeploy: null };
-  try {
-    const response = await fetch(
-      `https://api.render.com/v1/services/${service}/deploys?limit=20`,
-      {
-        headers: { accept: "application/json", authorization: `Bearer ${key}` },
-        signal: AbortSignal.timeout(20_000),
-      },
-    );
-    if (!response.ok) return { checked: false, latest: null, recorded: null, liveDeploy: null };
-    const body = (await response.json()) as unknown;
-    if (!Array.isArray(body)) return { checked: false, latest: null, recorded: null, liveDeploy: null };
-    const deploys = body
-      .map((entry) => toDeployRecord(entry as RenderDeploy))
-      .filter((deploy): deploy is DeployRecord => deploy !== null);
-    return {
-      checked: true,
-      latest: deploys[0] ?? null,
-      recorded: recordedId ? (deploys.find((deploy) => deploy.id === recordedId) ?? null) : null,
-      liveDeploy: deploys.find((deploy) => sameCommit(deploy.commit, liveCommit)) ?? null,
-    };
-  } catch {
-    return { checked: false, latest: null, recorded: null, liveDeploy: null };
-  }
-}
-
 const liveCommit = await readLiveCommit();
 if (!liveCommit) {
   console.error(`FAIL  ${origin}/api/version did not return a commit id.`);
@@ -247,7 +183,12 @@ if (!liveCommit) {
 const commitsDiffer = recorded.commit !== null && recorded.commit !== liveCommit;
 const [docsOnly, render] = await Promise.all([
   commitsDiffer ? docsOnlyBetween(recorded.commit!, liveCommit) : Promise.resolve<DocsOnly>({ value: null, detail: null }),
-  readDeploys(recorded.deployId, liveCommit),
+  readDeploys({
+    recordedId: recorded.deployId,
+    liveCommit,
+    apiKey: value("RENDER_API_KEY"),
+    serviceId: value("RENDER_SERVICE_ID"),
+  }),
 ]);
 
 const live: LiveBaseline = {
