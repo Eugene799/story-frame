@@ -179,7 +179,6 @@ export function StudioPanel({ getAccessToken, onBusyChange, onProjectCreated }: 
   const [brandName, setBrandName] = useState("House style");
   const [brandAccent, setBrandAccent] = useState("#ff9900");
 
-  const [formatPlan, setFormatPlan] = useState<FormatPlan | null>(null);
   const [formatPlans, setFormatPlans] = useState<FormatPlan[]>([]);
   const [languageVariant, setLanguageVariant] = useState<LanguageVariant | null>(null);
   const [languageVariants, setLanguageVariants] = useState<LanguageVariant[]>([]);
@@ -221,6 +220,7 @@ export function StudioPanel({ getAccessToken, onBusyChange, onProjectCreated }: 
     () => projects.find((project) => project.id === selectedProjectId) ?? null,
     [projects, selectedProjectId],
   );
+  const activeFormatPlan = formatPlans[0] ?? null;
 
   async function withBusy(work: () => Promise<void>) {
     if (busy) return;
@@ -390,6 +390,7 @@ export function StudioPanel({ getAccessToken, onBusyChange, onProjectCreated }: 
   async function loadProjectTools(projectId = selectedProjectId) {
     if (!projectId) return;
     await withBusy(async () => {
+      setFormatPlans([]);
       const token = await getAccessToken();
       const [nextFormats, nextLanguages] = await Promise.all([
         listProjectFormats(token, projectId),
@@ -405,7 +406,6 @@ export function StudioPanel({ getAccessToken, onBusyChange, onProjectCreated }: 
     await withBusy(async () => {
       const token = await getAccessToken();
       const created = await planProjectFormat(token, selectedProjectId, next);
-      setFormatPlan(created);
       setFormatPlans((current) => [created, ...current.filter((entry) => entry.id !== created.id)]);
     });
   }
@@ -1068,18 +1068,24 @@ export function StudioPanel({ getAccessToken, onBusyChange, onProjectCreated }: 
                   Back up project
                 </button>
               </div>
-              {formatPlan && (
-                <p className="hint">
-                  {formatPlan.format} · {formatPlan.aspectRatio} · {formatPlan.width}×{formatPlan.height} ·{" "}
-                  {formatPlan.warnings.length} warning{formatPlan.warnings.length === 1 ? "" : "s"}
-                </p>
-              )}
               {formatPlans.length > 0 && (
                 <div className="studio-list">
                   <h4>Saved format plans</h4>
+                  {activeFormatPlan && (
+                    <p className="hint">
+                      Next export canvas:{" "}
+                      <strong>
+                        {activeFormatPlan.format} · {activeFormatPlan.aspectRatio}
+                      </strong>
+                      . The newest saved plan drives it; creating a new plan makes it active.
+                    </p>
+                  )}
                   {formatPlans.map((plan) => (
                     <article className="source-card" key={plan.id}>
-                      <strong>{plan.format}</strong>
+                      <div className="source-card-header">
+                        <strong>{plan.format}</strong>
+                        {plan.id === activeFormatPlan?.id && <span className="badge">Next export</span>}
+                      </div>
                       <p className="hint">
                         {plan.aspectRatio} · {plan.width}×{plan.height} · {plan.scenePlans.length} scene
                         {plan.scenePlans.length === 1 ? "" : "s"} · {plan.warnings.length} warning

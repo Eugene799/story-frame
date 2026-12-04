@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import type { MediaRecord } from "../shared/media-contract";
 import type { ProjectDocumentV2 } from "../shared/project-contract";
+import type { FormatPlan } from "../shared/studio-contract";
 import {
   JSON2VIDEO_RATE_VERSION,
   VIDEO_CREDITS_PER_SECOND,
@@ -39,6 +40,7 @@ import {
 import type { NarrationStore } from "./narration";
 import { narrationFingerprint } from "./narration";
 import type { ProjectStore } from "./projects";
+import type { StudioRow, StudioStore } from "./studio-store";
 import type { RowClaim } from "./job-lease";
 import type { R2Client } from "./r2";
 import { R2Error } from "./r2";
@@ -874,6 +876,8 @@ export interface VideoExportDeps {
   media: MediaStore;
   narration: NarrationStore;
   projects: ProjectStore;
+  /** Latest saved project format plan; when present it sets the render canvas. */
+  formatPlans?: Pick<StudioStore, "list">;
   objects: R2Client;
   settings: Json2VideoSettings;
   limits: VideoLimits;
@@ -885,6 +889,45 @@ export interface VideoExportDeps {
   fetchImpl?: typeof fetch;
   now?: () => number;
   logger?: { error(message: string): void };
+}
+
+const FORMAT_PLAN_ASPECT_RATIOS: Record<FormatPlan["format"], FormatPlan["aspectRatio"]> = {
+  vertical: "9:16",
+  square: "1:1",
+  horizontal: "16:9",
+};
+
+/** A saved format plan, reduced to the fields the renderer needs. */
+function formatPlanFromRow(
+  row: StudioRow,
+  projectId: string,
+): Pick<FormatPlan, "id" | "format" | "aspectRatio"> | null {
+  if (row.data.projectId !== projectId) return null;
+  const format = row.data.format;
+  if (typeof format !== "string" || !Object.prototype.hasOwnProperty.call(FORMAT_PLAN_ASPECT_RATIOS, format)) {
+    return null;
+  }
+  const formatName = format as FormatPlan["format"];
+  return {
+    id: row.id,
+    format: formatName,
+    aspectRatio: FORMAT_PLAN_ASPECT_RATIOS[formatName],
+  };
+}
+
+/** The store lists newest first; ownerId is the resolved workspace owner, not the acting member. */
+async function currentFormatPlan(
+  source: Pick<StudioStore, "list"> | undefined,
+  ownerId: string,
+  projectId: string,
+): Promise<Pick<FormatPlan, "id" | "format" | "aspectRatio"> | null> {
+  if (!source) return null;
+  const rows = await source.list(ownerId, "format_plan");
+  for (const row of rows) {
+    const plan = formatPlanFromRow(row, projectId);
+    if (plan) return plan;
+  }
+  return null;
 }
 
 export interface VideoExportSubmitResult {
@@ -1727,8 +1770,10 @@ export function createVideoExportService(deps: VideoExportDeps): VideoExportServ
       // Approval and duration gates run before any reservation or provider call.
       const timelineSeconds = assertRenderableDocument(project.document, limits.maxSeconds);
       const inputs = await resolveInputs(ownerId, projectId, project.document, timelineSeconds);
-      const resolution =
-        resolutionForAspectRatio(project.document.productAd?.aspectRatio ?? "") ?? limits.resolution;
+      const formatPlan = await currentFormatPlan(deps.formatPlans, ownerId, projectId);
+      const aspectRatio =
+        formatPlan?.aspectRatio ?? project.document.productAd?.aspectRatio ?? "";
+      const resolution = resolutionForAspectRatio(aspectRatio) ?? limits.resolution;
 
       const exportId = randomUUID();
       const creditsEstimate = Math.ceil(timelineSeconds * VIDEO_CREDITS_PER_SECOND);
@@ -1780,6 +1825,13 @@ export function createVideoExportService(deps: VideoExportDeps): VideoExportServ
             kind: EXPORT_KIND,
             projectRevision: input.projectRevision,
             resolution,
+            ...(formatPlan
+              ? {
+                  formatPlanId: formatPlan.id,
+                  format: formatPlan.format,
+                  aspectRatio: formatPlan.aspectRatio,
+                }
+              : {}),
             durationSeconds: built.durationSeconds,
             scenesWithoutVisual: built.scenesWithoutVisual,
             movieBytes: built.byteSize,
