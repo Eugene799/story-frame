@@ -511,10 +511,15 @@ jobs:
           set -euo pipefail
           sha="${EXPECTED_COMMIT:-unknown}"
           run_url="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+          # The body is base64 so that one issue stays one record: the issue
+          # this workflow files spans several lines, and a tab-separated loop
+          # reads line by line, so a raw body would make every line after the
+          # first look like another issue.
           issues="$(gh issue list --state open --limit 100 --json number,title,body \
-            --jq '.[] | select(.title | startswith("Post-deploy verification failed for ")) | "\(.number)\t\(.body)"' || true)"
-          while IFS=$'\t' read -r issue issue_body; do
+            --jq '.[] | select(.title | startswith("Post-deploy verification failed for ")) | "\(.number)\t\(.body | @base64)"' || true)"
+          while IFS=$'\t' read -r issue issue_body_encoded; do
             if [ -z "${issue:-}" ]; then continue; fi
+            issue_body="$(printf '%s' "${issue_body_encoded:-}" | base64 -d 2>/dev/null || true)"
             issue_sha="$(printf '%s' "$issue_body" | grep -oE '[0-9a-f]{40}' | head -1 || true)"
             if [ -z "$issue_sha" ]; then
               echo "::warning::Issue #${issue} does not name a commit; not closing it automatically."

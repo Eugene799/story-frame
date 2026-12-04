@@ -303,7 +303,17 @@ function createGuardFixture(options: {
       '  "pr merge") exit 0 ;;',
       `  "run list") echo '[{"databaseId":1,"conclusion":"success"}]' ;;`,
       '  "workflow run") exit 0 ;;',
-      '  "issue list") if [ -n "${EXISTING_ISSUE:-}" ]; then issue_body="${EXISTING_ISSUE_BODY:-The post-deploy verification of ${EXPECTED_COMMIT} failed.}"; printf "%s\\t%s\\n" "$EXISTING_ISSUE" "$issue_body"; fi; exit 0 ;;',
+      '  "issue list")',
+      '    if [ -n "${EXISTING_ISSUE:-}" ]; then',
+      '      issue_body="${EXISTING_ISSUE_BODY:-The post-deploy verification of ${EXPECTED_COMMIT} failed.}"',
+      '      # The close step asks for the body as @base64 so one issue stays one',
+      '      # record; answer the way jq would rather than guessing.',
+      '      case "$*" in',
+      '        *@base64*) issue_body="$(printf "%s" "$issue_body" | base64 | tr -d "\\n")" ;;',
+      '      esac',
+      '      printf "%s\\t%s\\n" "$EXISTING_ISSUE" "$issue_body"',
+      '    fi',
+      '    exit 0 ;;',
       '  "issue create") exit 0 ;;',
       '  "issue comment") exit 0 ;;',
       '  "issue close") if [ "${FAIL_ISSUE_CLOSE:-}" = "1" ]; then echo "simulated close failure" >&2; exit 1; fi; exit 0 ;;',
@@ -571,6 +581,49 @@ describe("deploy preflight baseline guard", () => {
       `gh api repos/Eugene799/story-frame/compare/${newer}...${SHA}`,
     );
     expect(ghCalls).not.toContain("gh issue close 73");
+  });
+
+  it("treats a multi-line issue body as one record", () => {
+    // The issue this workflow files is a multi-line report. A tab-separated
+    // loop that reads the raw body turns every line after the first into
+    // another issue, so the body has to arrive as one field.
+    const body = [
+      `The post-deploy verification of \`${SHA}\` failed.`,
+      "",
+      "- Run: https://github.com/Eugene799/story-frame/actions/runs/123456",
+      "- Failed step: Run the deploy preflight",
+      "- Annotation: The deploy preflight failed (exit 1); inspect the uploaded preflight.log.",
+      "- Step results: wait=success, preflight=failure, runbook=skipped, baseline=skipped",
+      "",
+      "The commit is still live: the preflight verifies a deploy, it does not gate one.",
+    ].join("\n");
+    const fixture = createGuardFixture({
+      fix: "rewrite-nothing",
+      renderApiKey: "test-render-key",
+      existingIssue: 75,
+      existingIssueBody: body,
+      compareStatus: "identical",
+    });
+
+    const closeRun = spawnSync("bash", ["-c", close.run], {
+      cwd: fixture.directory,
+      env: fixture.env,
+      encoding: "utf8",
+    });
+
+    expect(closeRun.status).toBe(0);
+    expect(closeRun.stdout).toContain("Closed issue #75");
+    // No line of the body may be mistaken for an issue of its own.
+    expect(closeRun.stdout).not.toContain("does not name a commit");
+    expect(closeRun.stdout).not.toContain("Could not determine");
+
+    const ghCalls = readFileSync(fixture.ghLog, "utf8").trim().split("\n");
+    const compares = ghCalls.filter((call) => call.startsWith("gh api "));
+    expect(compares).toHaveLength(1);
+    expect(compares[0]).toContain(`/compare/${SHA}...${SHA}`);
+    const closes = ghCalls.filter((call) => call.startsWith("gh issue close"));
+    expect(closes).toHaveLength(1);
+    expect(closes[0]).toContain("gh issue close 75");
   });
 
   it("warns but keeps the passing run green when closing an issue fails", () => {
