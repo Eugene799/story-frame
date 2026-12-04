@@ -45,8 +45,11 @@ and the check fails, saying so. `RENDER_API_KEY` and `RENDER_SERVICE_ID` also
 require that the recorded deploy id shipped the recorded commit.
 
 `--fix` rewrites the two rows from the live values instead of pasting the output
-by hand; the runbook edit still goes through a pull request. Without Render
-credentials it leaves the `Last deploy` row alone and says so.
+by hand: the commit `/api/version` serves, and the newest deploy that shipped
+that commit, which is not always the newest deploy while one is still starting.
+The runbook edit still goes through a pull request. Without Render credentials,
+or when no recent deploy shipped the live commit, it leaves the `Last deploy`
+row alone and says so.
 
 The post-deploy workflow runs this check on every release. When only the record
 is stale it runs `--fix` itself and opens a pull request titled
