@@ -291,15 +291,35 @@ jobs:
             git switch --create "$branch"
 
             deploy_before="$(grep -m1 -E '^\|[[:space:]]*Last deploy' "$runbook" || true)"
-            npm run check:runbook -- "$PREFLIGHT_ORIGIN" --fix
-            deploy_after="$(grep -m1 -E '^\|[[:space:]]*Last deploy' "$runbook" || true)"
+            # Render's deploy list can lag the public /api/version by seconds.
+            # Retry when --fix wrote the commit row but could not yet name the
+            # deploy that shipped it; stop immediately if --fix changed nothing.
+            attempts=5
+            attempt=0
+            while :; do
+              attempt=$((attempt + 1))
+              npm run check:runbook -- "$PREFLIGHT_ORIGIN" --fix
+              deploy_after="$(grep -m1 -E '^\|[[:space:]]*Last deploy' "$runbook" || true)"
+              if [ "$deploy_before" != "$deploy_after" ]; then
+                break
+              fi
+              if git diff --quiet -- "$runbook"; then
+                break
+              fi
+              if [ "$attempt" -ge "$attempts" ]; then
+                break
+              fi
+              retry_delay="${BASELINE_RETRY_DELAY_SECONDS:-15}"
+              echo "::warning::The Render deploy list did not yet name the deploy for ${sha}; retrying the baseline lookup (${attempt}/${attempts}) in ${retry_delay}s."
+              sleep "$retry_delay"
+            done
 
             if git diff --quiet -- "$runbook"; then
               echo "::error::The runbook check failed but --fix rewrote nothing, so the recorded rows are not the cause; fix the cause in the code instead."
               exit 1
             fi
             if [ "$deploy_before" = "$deploy_after" ]; then
-              echo "::error::The \`Last deploy\` row was not rewritten, so no deploy that shipped the live commit could be named; no baseline pull request was opened."
+              echo "::error::The \`Last deploy\` row was not rewritten after ${attempts} attempts, so no deploy that shipped the live commit could be named; no baseline pull request was opened."
               exit 1
             fi
 

@@ -24,6 +24,7 @@ const WORKFLOW = readFileSync(join(REPO_ROOT, ".github/workflows/deploy-prefligh
 const SHA = "668c1fbf680e3270c3eea8ec01fc3eaabd46c1c9";
 const SHORT = SHA.slice(0, 7);
 const NEW_COMMIT = "a".repeat(40);
+const MERGE_SHA = "c".repeat(40);
 
 const RUNBOOK_FIXTURE = [
   "# Release runbook",
@@ -34,6 +35,11 @@ const RUNBOOK_FIXTURE = [
   "| Last deploy | `dep-recorded`, created `2026-12-04T06:25:43Z`, live `06:26:48Z` |",
   "",
 ].join("\n");
+
+const RUNBOOK_RECOVERED = RUNBOOK_FIXTURE.replace(SHA, NEW_COMMIT).replace(
+  "dep-recorded",
+  "dep-recovered",
+);
 
 type WorkflowStep = {
   name: string;
@@ -218,7 +224,7 @@ function step(steps: Map<string, WorkflowStep>, name: string): RunnableStep {
 }
 
 /** What the `npm run check:runbook --fix` stub does. */
-type FixBehavior = "rewrite-commit-row" | "rewrite-nothing";
+type FixBehavior = "rewrite-commit-row" | "rewrite-nothing" | "miss-then-rewrite";
 
 type GuardFixture = {
   directory: string;
@@ -244,12 +250,17 @@ function createGuardFixture(options: {
   mkdirSync(join(directory, "docs/runbooks"), { recursive: true });
   mkdirSync(join(directory, "bin"));
   const runbookPath = join(directory, "docs/runbooks/release.md");
+  const recoveredRunbookPath = join(directory, "docs/runbooks/release-recovered.md");
   writeFileSync(runbookPath, RUNBOOK_FIXTURE);
+  writeFileSync(recoveredRunbookPath, RUNBOOK_RECOVERED);
   execFileSync("git", ["init", "-q"], { cwd: directory });
   execFileSync("git", ["config", "user.email", "preflight-test@example.com"], { cwd: directory });
   execFileSync("git", ["config", "user.name", "Preflight test"], { cwd: directory });
   execFileSync("git", ["add", "-A"], { cwd: directory });
   execFileSync("git", ["commit", "-qm", "fixture"], { cwd: directory });
+  const remote = join(directory, "remote.git");
+  execFileSync("git", ["init", "--bare", "-q", remote]);
+  execFileSync("git", ["remote", "add", "origin", remote], { cwd: directory });
 
   const ghLog = join(directory, "gh.log");
   const npmLog = join(directory, "npm.log");
@@ -261,6 +272,18 @@ function createGuardFixture(options: {
       `printf 'gh %s\\n' "$*" >> ${JSON.stringify(ghLog)}`,
       'case "$1 $2" in',
       '  "pr list") exit 0 ;;',
+      '  "pr create") echo "https://github.com/Eugene799/story-frame/pull/1"; exit 0 ;;',
+      '  "pr view")',
+      '    case "$*" in',
+      '      *"--json number"*) echo 1 ;;',
+      '      *"--json mergeStateStatus,statusCheckRollup"*) printf "CLEAN\\n" ;;',
+      '      *"--json mergeCommit"*) echo "$MERGE_SHA" ;;',
+      '      *) echo "unexpected pr view: $*" >&2; exit 99 ;;',
+      '    esac',
+      '    exit 0 ;;',
+      '  "pr merge") exit 0 ;;',
+      `  "run list") echo '[{"databaseId":1,"conclusion":"success"}]' ;;`,
+      '  "workflow run") exit 0 ;;',
       '  "issue list") exit 0 ;;',
       '  "issue create") exit 0 ;;',
       '  *) echo "unexpected gh call: $*" >&2; exit 99 ;;',
@@ -268,10 +291,15 @@ function createGuardFixture(options: {
       "",
     ].join("\n"),
   );
+  const npmCount = join(directory, "npm.count");
   const npmLines = [
     "#!/usr/bin/env bash",
     `printf 'npm %s\\n' "$*" >> ${JSON.stringify(npmLog)}`,
     'if [ "$1" = "run" ] && [ "$2" = "check:runbook" ]; then',
+    '  count=0',
+    '  if [ -f "$NPM_COUNT" ]; then count="$(cat "$NPM_COUNT")"; fi',
+    '  count=$((count + 1))',
+    '  printf "%s\\n" "$count" > "$NPM_COUNT"',
   ];
   if (options.fix === "rewrite-commit-row") {
     // Reproduces `--fix` when `suggestedRows` has no deploy row to offer: the
@@ -279,6 +307,18 @@ function createGuardFixture(options: {
     npmLines.push(
       `  awk -v commit="$NEW_COMMIT" '/^\\| Deployed commit \\|/ { print "| Deployed commit | \`" commit "\` |"; next } { print }' "$RUNBOOK" > "$RUNBOOK.tmp"`,
       '  mv "$RUNBOOK.tmp" "$RUNBOOK"',
+    );
+  } else if (options.fix === "miss-then-rewrite") {
+    // The first lookup sees only the commit row; the retry sees the deploy that
+    // shipped it. This is the transient Render list miss that must not fail the
+    // baseline step.
+    npmLines.push(
+      '  if [ "$count" -eq 1 ]; then',
+      `    awk -v commit="$NEW_COMMIT" '/^\\| Deployed commit \\|/ { print "| Deployed commit | \`" commit "\` |"; next } { print }' "$RUNBOOK" > "$RUNBOOK.tmp"`,
+      '    mv "$RUNBOOK.tmp" "$RUNBOOK"',
+      '  else',
+      '    cp "$RUNBOOK_RECOVERED" "$RUNBOOK"',
+      '  fi',
     );
   }
   npmLines.push(
@@ -305,7 +345,11 @@ function createGuardFixture(options: {
     GITHUB_RUN_ID: "1",
     BASE_BRANCH: "story-frame",
     RUNBOOK: runbookPath,
+    RUNBOOK_RECOVERED: recoveredRunbookPath,
+    NPM_COUNT: npmCount,
     NEW_COMMIT,
+    MERGE_SHA,
+    BASELINE_RETRY_DELAY_SECONDS: "0",
   };
   if (options.renderApiKey === null) delete env.RENDER_API_KEY;
   else env.RENDER_API_KEY = options.renderApiKey;
@@ -373,6 +417,26 @@ describe("deploy preflight baseline guard", () => {
     expect(rewritten).toContain("| Last deploy | `dep-recorded`");
 
     expectRedAndIssueFiled(fixture, baseline, runbook, issue);
+  });
+
+  it("retries a transient deploy-list miss before opening the pull request", () => {
+    const fixture = createGuardFixture({
+      fix: "miss-then-rewrite",
+      renderApiKey: "test-render-key",
+    });
+    const { status, output } = runBaselineStep(fixture, baseline);
+
+    expect(status).toBe(0);
+    expect(output).toContain("retrying the baseline lookup");
+    expect(output).not.toContain("no deploy that shipped the live commit could be named");
+
+    const npmCalls = readFileSync(fixture.npmLog, "utf8").trim().split("\n");
+    expect(npmCalls).toHaveLength(2);
+    expect(readFileSync(fixture.runbookPath, "utf8")).toContain("| Last deploy | `dep-recovered`");
+
+    const ghCalls = readFileSync(fixture.ghLog, "utf8");
+    expect(ghCalls).toContain("gh pr create");
+    expect(ghCalls).toContain("gh pr merge");
   });
 
   it("fails the run and files the issue when --fix rewrites nothing", () => {
