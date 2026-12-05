@@ -8,6 +8,7 @@ import type {
   BackupBundle,
   BrandRecipe,
   DiscoveryAccountView,
+  DiscoveryEvidence,
   DiscoveryFormat,
   DiscoveryIdea,
   DiscoveryPreferences,
@@ -152,6 +153,51 @@ function seconds(idea: DiscoveryIdea): string {
   return `${Math.round(idea.durationSeconds / 60)} min`;
 }
 
+/** Client-side filters over the cards that are already loaded. */
+type IdeaFilters = {
+  keyword: string;
+  duration: "all" | "short" | "long";
+  region: string;
+  language: string;
+  goal: string;
+  evidence: "all" | "demo" | "none";
+};
+
+const EMPTY_IDEA_FILTERS: IdeaFilters = {
+  keyword: "",
+  duration: "all",
+  region: "all",
+  language: "all",
+  goal: "all",
+  evidence: "all",
+};
+
+/**
+ * What the cited sources currently mean for the card: how many are still
+ * present and unexpired, so a card cannot imply a current signal from a stale
+ * or missing source.
+ */
+function evidenceStatus(
+  idea: DiscoveryIdea,
+  byId: Map<string, DiscoveryEvidence>,
+  now: number,
+): string {
+  if (idea.evidenceIds.length === 0) return "No evidence linked";
+  const label = idea.evidenceClass === "demo" ? "Demo evidence" : "Evidence";
+  const cited = idea.evidenceIds.map((id) => byId.get(id));
+  const current = cited.filter(
+    (item): item is DiscoveryEvidence => item !== undefined && Date.parse(item.expiresAt) > now,
+  ).length;
+  const total = idea.evidenceIds.length;
+  if (current === total) return `${label} · ${current}/${total} sources current`;
+  const missing = cited.filter((item) => !item).length;
+  const expired = total - current - missing;
+  const reasons = [expired > 0 ? `${expired} expired` : "", missing > 0 ? `${missing} unavailable` : ""]
+    .filter(Boolean)
+    .join(", ");
+  return `${label} · ${current}/${total} sources current (${reasons})`;
+}
+
 function youTubeReturnFromLocation(): { result: string; reason: string | null } | null {
   if (typeof window === "undefined") return null;
   const params = new URLSearchParams(window.location.search);
@@ -179,6 +225,7 @@ export function StudioPanel({ getAccessToken, onBusyChange, onProjectCreated }: 
   const [discovery, setDiscovery] = useState<DiscoveryStateResponse | null>(null);
   const [savedIdeas, setSavedIdeas] = useState<DiscoveryIdea[]>([]);
   const [showSaved, setShowSaved] = useState(false);
+  const [ideaFilters, setIdeaFilters] = useState<IdeaFilters>(EMPTY_IDEA_FILTERS);
   const [format, setFormat] = useState<DiscoveryFormat>("short");
   const [editingPreferences, setEditingPreferences] = useState(false);
   const [preferences, setPreferences] = useState<DiscoveryPreferences>(EMPTY_PREFERENCES);
@@ -229,6 +276,60 @@ export function StudioPanel({ getAccessToken, onBusyChange, onProjectCreated }: 
     [projects, selectedProjectId],
   );
   const activeFormatPlan = formatPlans[0] ?? null;
+
+  const evidenceById = useMemo(
+    () => new Map((discovery?.evidence ?? []).map((item) => [item.id, item])),
+    [discovery],
+  );
+  const filterOptions = useMemo(() => {
+    const regions = new Set<string>();
+    const languages = new Set<string>();
+    const goals = new Set<string>();
+    for (const idea of discovery?.ideas ?? []) {
+      if (idea.contentGoal) goals.add(idea.contentGoal);
+      for (const id of idea.evidenceIds) {
+        const source = evidenceById.get(id);
+        if (!source) continue;
+        if (source.region) regions.add(source.region);
+        if (source.language) languages.add(source.language);
+      }
+    }
+    return {
+      regions: [...regions].sort(),
+      languages: [...languages].sort(),
+      goals: [...goals].sort(),
+    };
+  }, [discovery, evidenceById]);
+  const filteredIdeas = useMemo(() => {
+    const keyword = ideaFilters.keyword.trim().toLowerCase();
+    return (discovery?.ideas ?? []).filter((idea) => {
+      if (keyword) {
+        const haystack = `${idea.title} ${idea.hook} ${idea.angle} ${idea.audienceFit ?? ""}`.toLowerCase();
+        if (!haystack.includes(keyword)) return false;
+      }
+      if (ideaFilters.duration === "short" && idea.durationSeconds > 60) return false;
+      if (ideaFilters.duration === "long" && idea.durationSeconds <= 60) return false;
+      if (ideaFilters.goal !== "all" && idea.contentGoal !== ideaFilters.goal) return false;
+      if (ideaFilters.evidence !== "all" && idea.evidenceClass !== ideaFilters.evidence) return false;
+      if (ideaFilters.region !== "all" || ideaFilters.language !== "all") {
+        const matches = idea.evidenceIds.some((id) => {
+          const source = evidenceById.get(id);
+          if (!source) return false;
+          if (ideaFilters.region !== "all" && source.region !== ideaFilters.region) return false;
+          if (ideaFilters.language !== "all" && source.language !== ideaFilters.language) return false;
+          return true;
+        });
+        if (!matches) return false;
+      }
+      return true;
+    });
+  }, [discovery, ideaFilters, evidenceById]);
+  const filtersActive = ideaFilters.keyword.trim() !== "" ||
+    ideaFilters.duration !== "all" ||
+    ideaFilters.region !== "all" ||
+    ideaFilters.language !== "all" ||
+    ideaFilters.goal !== "all" ||
+    ideaFilters.evidence !== "all";
 
   async function withBusy(work: () => Promise<void>) {
     if (busy) return;
@@ -938,6 +1039,99 @@ export function StudioPanel({ getAccessToken, onBusyChange, onProjectCreated }: 
             </form>
           )}
 
+          {!discovery?.needsPreferences && (discovery?.ideas.length ?? 0) > 0 && (
+            <div role="group" aria-label="Idea filters" className="studio-form">
+              <label className="field">
+                <span className="field-label">Filter by niche or keyword</span>
+                <input
+                  value={ideaFilters.keyword}
+                  onChange={(event) => setIdeaFilters({ ...ideaFilters, keyword: event.target.value })}
+                  placeholder="coffee"
+                />
+              </label>
+              <label className="field">
+                <span className="field-label">Duration</span>
+                <select
+                  value={ideaFilters.duration}
+                  onChange={(event) =>
+                    setIdeaFilters({ ...ideaFilters, duration: event.target.value as IdeaFilters["duration"] })
+                  }
+                >
+                  <option value="all">Any duration</option>
+                  <option value="short">Short-form (60s or less)</option>
+                  <option value="long">Long-form (over 60s)</option>
+                </select>
+              </label>
+              <label className="field">
+                <span className="field-label">Evidence region</span>
+                <select
+                  value={ideaFilters.region}
+                  onChange={(event) => setIdeaFilters({ ...ideaFilters, region: event.target.value })}
+                  disabled={filterOptions.regions.length === 0}
+                >
+                  <option value="all">Any region</option>
+                  {filterOptions.regions.map((region) => (
+                    <option key={region} value={region}>
+                      {region}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label className="field">
+                <span className="field-label">Evidence language</span>
+                <select
+                  value={ideaFilters.language}
+                  onChange={(event) => setIdeaFilters({ ...ideaFilters, language: event.target.value })}
+                  disabled={filterOptions.languages.length === 0}
+                >
+                  <option value="all">Any language</option>
+                  {filterOptions.languages.map((language) => (
+                    <option key={language} value={language}>
+                      {language}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label className="field">
+                <span className="field-label">Goal</span>
+                <select
+                  value={ideaFilters.goal}
+                  onChange={(event) => setIdeaFilters({ ...ideaFilters, goal: event.target.value })}
+                  disabled={filterOptions.goals.length === 0}
+                >
+                  <option value="all">Any goal</option>
+                  {filterOptions.goals.map((goal) => (
+                    <option key={goal} value={goal}>
+                      {goal}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label className="field">
+                <span className="field-label">Evidence type</span>
+                <select
+                  value={ideaFilters.evidence}
+                  onChange={(event) =>
+                    setIdeaFilters({ ...ideaFilters, evidence: event.target.value as IdeaFilters["evidence"] })
+                  }
+                >
+                  <option value="all">Any evidence</option>
+                  <option value="demo">Demo evidence</option>
+                  <option value="none">No evidence linked</option>
+                </select>
+              </label>
+              {filtersActive && (
+                <button
+                  type="button"
+                  className="button-secondary button-small"
+                  onClick={() => setIdeaFilters(EMPTY_IDEA_FILTERS)}
+                >
+                  Clear filters
+                </button>
+              )}
+            </div>
+          )}
+
           {discovery?.needsPreferences && (
             <p className="empty-state">Set a niche and audience to see clearly labeled demo idea cards.</p>
           )}
@@ -966,8 +1160,17 @@ export function StudioPanel({ getAccessToken, onBusyChange, onProjectCreated }: 
             </div>
           )}
 
+          {!showSaved && (discovery?.ideas.length ?? 0) > 0 && filteredIdeas.length === 0 && (
+            <p className="empty-state">No cards match these filters. Clear the filters to see the whole batch.</p>
+          )}
+          {!showSaved && (discovery?.ideas.length ?? 0) > 0 && (
+            <p className="hint">
+              Showing {filteredIdeas.length} of {discovery?.ideas.length ?? 0} cards.
+            </p>
+          )}
+
           <div className="studio-idea-grid">
-            {!showSaved && discovery?.ideas.map((idea) => (
+            {!showSaved && filteredIdeas.map((idea) => (
               <article className="studio-idea-card" key={idea.id}>
                 <div className="studio-idea-heading">
                   <span className="status">Demo idea</span>
@@ -976,15 +1179,19 @@ export function StudioPanel({ getAccessToken, onBusyChange, onProjectCreated }: 
                 <h4>{idea.title}</h4>
                 <p>{idea.hook}</p>
                 <p className="hint">{idea.angle}</p>
+                {idea.audienceFit && <p className="hint">Audience fit: {idea.audienceFit}</p>}
                 <ul>
                   {idea.outline.slice(0, 3).map((line) => (
                     <li key={line}>{line}</li>
                   ))}
                 </ul>
                 <p className="hint">
-                  {idea.evidenceIds.length} demo evidence link{idea.evidenceIds.length === 1 ? "" : "s"} · state:{" "}
-                  {idea.state}
+                  {evidenceStatus(idea, evidenceById, Date.now())} · state: {idea.state}
                 </p>
+                <details>
+                  <summary>Prompt</summary>
+                  <p className="hint">{idea.prompt}</p>
+                </details>
                 <div className="button-row">
                   <button type="button" className="button-small" onClick={() => void handleCreateProject(idea)} disabled={busy}>
                     Create project

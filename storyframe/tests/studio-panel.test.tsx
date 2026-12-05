@@ -6,6 +6,7 @@ import type {
   AnalyticsObservation,
   ApiKeyCreated,
   ApiKeyView,
+  DiscoveryEvidence,
   DiscoveryStateResponse,
   FormatPlan,
   LanguageVariant,
@@ -233,6 +234,79 @@ const NEEDS_BATCH: DiscoveryStateResponse = {
   staleBatch: true,
   account: null,
   ideas: [],
+};
+
+const FILTER_EVIDENCE: DiscoveryEvidence[] = [
+  {
+    id: "evidence-us-en",
+    provider: "fake-demo",
+    sourceUrl: "https://example.invalid/demo/us",
+    sourceId: "demo-us",
+    title: "US survey",
+    publishedAt: null,
+    retrievedAt: NOW,
+    region: "US",
+    language: "en",
+    metrics: {},
+    metricObservedAt: null,
+    expiresAt: "2099-01-01T00:00:00.000Z",
+    demo: true,
+  },
+  {
+    id: "evidence-de-de",
+    provider: "fake-demo",
+    sourceUrl: "https://example.invalid/demo/de",
+    sourceId: "demo-de",
+    title: "DE survey",
+    publishedAt: null,
+    retrievedAt: NOW,
+    region: "DE",
+    language: "de",
+    metrics: {},
+    metricObservedAt: null,
+    expiresAt: "2000-01-01T00:00:00.000Z",
+    demo: true,
+  },
+];
+
+const FILTER_DISCOVERY: DiscoveryStateResponse = {
+  ...DISCOVERY,
+  evidence: FILTER_EVIDENCE,
+  ideas: [
+    {
+      ...DISCOVERY.ideas[0],
+      id: "idea-filter-a",
+      title: "Espresso for beginners",
+      durationSeconds: 45,
+      contentGoal: "educate",
+      audienceFit: "New home baristas",
+      prompt: "Open on a scale and a warm cup.",
+      evidenceIds: ["evidence-us-en"],
+      evidenceClass: "demo",
+    },
+    {
+      ...DISCOVERY.ideas[0],
+      id: "idea-filter-b",
+      title: "The ten-minute pour-over ritual",
+      durationSeconds: 600,
+      contentGoal: "entertain",
+      audienceFit: "Weekend hobbyists",
+      prompt: "Cold open on a kettle.",
+      evidenceIds: ["evidence-de-de"],
+      evidenceClass: "demo",
+    },
+    {
+      ...DISCOVERY.ideas[0],
+      id: "idea-filter-c",
+      title: "Milk steaming mistakes",
+      durationSeconds: 30,
+      contentGoal: "educate",
+      audienceFit: "",
+      prompt: "Show curdled milk first.",
+      evidenceIds: [],
+      evidenceClass: "none",
+    },
+  ],
 };
 
 describe("StudioPanel fake expansion", () => {
@@ -518,5 +592,75 @@ describe("StudioPanel fake expansion", () => {
     );
     expect(await screen.findByText(/Demo analytics/)).toBeTruthy();
     expect(screen.getByText(/Demo impressions counted once/)).toBeTruthy();
+  });
+
+  it("shows audience fit, prompt, and evidence status on each card", async () => {
+    apiMocks.getDiscovery.mockResolvedValue(FILTER_DISCOVERY);
+    render(<StudioPanel getAccessToken={async () => "token"} />);
+
+    const current = (await screen.findByText("Espresso for beginners")).closest("article");
+    expect(current).not.toBeNull();
+    expect(within(current!).getByText("Audience fit: New home baristas")).toBeTruthy();
+    expect(within(current!).getByText("Open on a scale and a warm cup.")).toBeTruthy();
+    expect(within(current!).getByText(/Demo evidence · 1\/1 sources current/)).toBeTruthy();
+
+    const expired = screen.getByText("The ten-minute pour-over ritual").closest("article");
+    expect(within(expired!).getByText(/Demo evidence · 0\/1 sources current \(1 expired\)/)).toBeTruthy();
+
+    const bare = screen.getByText("Milk steaming mistakes").closest("article");
+    expect(within(bare!).getByText(/No evidence linked/)).toBeTruthy();
+    expect(within(bare!).queryByText(/Audience fit/)).toBeNull();
+  });
+
+  it("filters the loaded cards by duration, goal, and evidence type", async () => {
+    apiMocks.getDiscovery.mockResolvedValue(FILTER_DISCOVERY);
+    render(<StudioPanel getAccessToken={async () => "token"} />);
+    await screen.findByText("Espresso for beginners");
+    expect(screen.getByText("Showing 3 of 3 cards.")).toBeTruthy();
+
+    fireEvent.change(screen.getByLabelText("Duration"), { target: { value: "long" } });
+    expect(screen.getByText("Showing 1 of 3 cards.")).toBeTruthy();
+    expect(screen.getByText("The ten-minute pour-over ritual")).toBeTruthy();
+    expect(screen.queryByText("Espresso for beginners")).toBeNull();
+
+    fireEvent.click(screen.getByRole("button", { name: "Clear filters" }));
+    fireEvent.change(screen.getByLabelText("Goal"), { target: { value: "entertain" } });
+    expect(screen.getByText("Showing 1 of 3 cards.")).toBeTruthy();
+    expect(screen.getByText("The ten-minute pour-over ritual")).toBeTruthy();
+    expect(screen.queryByText("Milk steaming mistakes")).toBeNull();
+
+    fireEvent.click(screen.getByRole("button", { name: "Clear filters" }));
+    fireEvent.change(screen.getByLabelText("Evidence type"), { target: { value: "none" } });
+    expect(screen.getByText("Showing 1 of 3 cards.")).toBeTruthy();
+    expect(screen.getByText("Milk steaming mistakes")).toBeTruthy();
+    expect(screen.queryByText("Espresso for beginners")).toBeNull();
+  });
+
+  it("filters by keyword, evidence region, and evidence language", async () => {
+    apiMocks.getDiscovery.mockResolvedValue(FILTER_DISCOVERY);
+    render(<StudioPanel getAccessToken={async () => "token"} />);
+    await screen.findByText("Espresso for beginners");
+
+    fireEvent.change(screen.getByLabelText("Filter by niche or keyword"), { target: { value: "milk" } });
+    expect(screen.getByText("Showing 1 of 3 cards.")).toBeTruthy();
+    expect(screen.getByText("Milk steaming mistakes")).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: "Clear filters" }));
+    fireEvent.change(screen.getByLabelText("Evidence region"), { target: { value: "DE" } });
+    expect(screen.getByText("Showing 1 of 3 cards.")).toBeTruthy();
+    expect(screen.getByText("The ten-minute pour-over ritual")).toBeTruthy();
+
+    fireEvent.change(screen.getByLabelText("Evidence language"), { target: { value: "de" } });
+    expect(screen.getByText("The ten-minute pour-over ritual")).toBeTruthy();
+
+    // A region and language that no single cited source satisfies empties the grid.
+    fireEvent.change(screen.getByLabelText("Evidence region"), { target: { value: "US" } });
+    expect(screen.getByText("Showing 0 of 3 cards.")).toBeTruthy();
+    expect(
+      screen.getByText("No cards match these filters. Clear the filters to see the whole batch."),
+    ).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: "Clear filters" }));
+    expect(screen.getByText("Showing 3 of 3 cards.")).toBeTruthy();
   });
 });
