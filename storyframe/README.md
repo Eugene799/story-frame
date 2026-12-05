@@ -1579,7 +1579,11 @@ for comments and exact-fingerprint approval.
   explicit `confirmed: true` plus the current project fingerprint before posting,
   stale-draft refusal, and demo analytics with definitions and windows. The
   **Publishing** tab lists recent fake publications and loads those clearly
-  labeled demo analytics. Nothing auto-publishes after rendering.
+  labeled demo analytics. Nothing auto-publishes after rendering. A real
+  resumable-upload adapter exists in `server/youtube-publish.ts` with an
+  injected transport, a bounded MP4 size, upload-session host pinning, and
+  tests against a fake transport; no route selects it and no channel is
+  authorized, so publishing remains demo.
 - **21 API/templates:** one-time API tokens are stored only as SHA-256 digests;
   scoped `POST /api/public/projects` and `GET /api/public/projects/:id` work for an
   external client, and revoking the key rejects it. Public keys are strictly
