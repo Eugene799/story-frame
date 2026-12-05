@@ -7,6 +7,10 @@ name: Deploy preflight
 # while the process still serves the previous build; the wait starts that commit
 # again with the build cache cleared instead of timing out.
 #
+# A failed CI run still reaches this workflow, because Render deploys the commit
+# either way. The verify job stops at its first step and the issue step records
+# that the push deployed without a verified build.
+#
 # Do not switch Render back to `checksPass`: it would wait for every check on
 # the commit, including this workflow's check, while this workflow waits for the
 # commit to be live. That ordering deadlocks and no deploy ever starts.
@@ -70,8 +74,7 @@ jobs:
     name: Verify the public origin after deploy
     if: >-
       github.event_name == 'workflow_dispatch' ||
-      (github.event.workflow_run.conclusion == 'success' &&
-      github.event.workflow_run.event == 'push')
+      github.event.workflow_run.event == 'push'
     runs-on: ubuntu-latest
     timeout-minutes: 25
     defaults:
@@ -88,6 +91,20 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: ${{ github.event.workflow_run.head_sha || inputs.commit }}
+      - name: Stop when CI failed on the pushed commit
+        # Render deploys on the commit even when CI is red, so a skipped verify
+        # job would leave that deploy with no record. The checkout above makes
+        # the failure helper available; failing here skips every verification
+        # step below, and the issue step at the end files the record.
+        if: >-
+          github.event_name == 'workflow_run' &&
+          github.event.workflow_run.conclusion != 'success'
+        env:
+          CI_RESULT: ${{ github.event.workflow_run.conclusion }}
+        run: |
+          step_name="Stop when CI failed on the pushed commit"
+          source scripts/workflow-failure.sh
+          fail "CI ${CI_RESULT} on ${EXPECTED_COMMIT}; Render deploys the commit regardless of CI, so this push may be live without any post-deploy verification. Fix CI, then re-run the Deploy preflight for ${EXPECTED_COMMIT}."
       - uses: actions/setup-node@v4
         with:
           node-version: 26
@@ -518,6 +535,7 @@ jobs:
           PREFLIGHT_RESULT: ${{ steps.preflight.outcome || 'skipped' }}
           RUNBOOK_RESULT: ${{ steps.runbook.outcome || 'skipped' }}
           BASELINE_RESULT: ${{ steps.baseline.outcome || 'skipped' }}
+          CI_RESULT: ${{ github.event.workflow_run.conclusion || 'not a CI run' }}
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
@@ -526,6 +544,7 @@ jobs:
           export TITLE="Post-deploy verification failed for ${short}"
           run_url="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
           failed_step="${POST_DEPLOY_FAILED_STEP:-not recorded}"
+          ci_result="${CI_RESULT:-not recorded}"
           # A cancelled run never reaches the step that records a failure; the
           # job limit interrupts it. Name the cancellation instead of leaving
           # the reason blank.
@@ -547,6 +566,7 @@ jobs:
             "The post-deploy verification of \`${sha}\` failed." \
             "" \
             "- Run: ${run_url}" \
+            "- CI result: ${ci_result}" \
             "- Failed step: ${failed_step}" \
             "- Annotation: ${annotation}" \
             "- Step results: wait=${WAIT_RESULT}, preflight=${PREFLIGHT_RESULT}, runbook=${RUNBOOK_RESULT}, baseline=${BASELINE_RESULT}" \
