@@ -114,9 +114,10 @@ function confirm(app: TestApp, publication: Publication) {
   });
 }
 
-function reconcile(app: TestApp, publication: Publication) {
+function reconcile(app: TestApp, publication: Publication, body?: unknown) {
   return apiRequest(app.url, `/api/studio/publications/${publication.id}/reconcile`, {
     method: "POST",
+    ...(body === undefined ? {} : { body: JSON.stringify(body) }),
   });
 }
 
@@ -489,6 +490,48 @@ describe("YouTube publication confirmation", () => {
     );
     expect(captured).toHaveLength(1);
     expect(calls.reconciled).toHaveLength(1);
+  });
+
+  it("reopens only when the owner confirms the upload was not created", async () => {
+    let clock = Date.parse("2026-12-05T12:00:00.000Z");
+    let renderRevision = 1;
+    const captured: StudioPublishInput[] = [];
+    const calls = await liveApp({
+      captured,
+      now: () => clock,
+      failures: [new ApiError(502, "PUBLICATION_AMBIGUOUS", "YouTube did not confirm the upload.")],
+      reconcile: async () => ({ status: "not-found" }),
+      records: (projectId) => [
+        render(projectId, "render-ready", renderRevision, "ready", "2026-12-01T12:00:00.000Z"),
+      ],
+    });
+
+    const project = await createProject(app);
+    renderRevision = project.version;
+    const account = await connectAccount(app);
+    const publication = await draftPublication(app, project.id, account.id);
+    expect((await confirm(app, publication)).status).toBe(502);
+
+    clock += 61_000;
+    const unresolved = await reconcile(app, publication);
+    expect(unresolved.status).toBe(409);
+    expect(((await unresolved.json()) as { error: { code: string } }).error.code).toBe(
+      "PUBLICATION_AMBIGUOUS",
+    );
+
+    const confirmed = await reconcile(app, publication, { confirmedNotUploaded: true });
+    expect(confirmed.status).toBe(200);
+    const result = (await confirmed.json()) as {
+      publication: Publication;
+      reconciled: "published" | "not-uploaded";
+    };
+    expect(result.reconciled).toBe("not-uploaded");
+    expect(result.publication.status).toBe("draft");
+
+    const retried = await confirm(app, publication);
+    expect(retried.status).toBe(200);
+    expect(captured).toHaveLength(2);
+    expect(calls.reconciled).toHaveLength(2);
   });
 
   it("leaves the publication ambiguous when several uploads match", async () => {

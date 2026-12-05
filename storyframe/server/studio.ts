@@ -339,8 +339,8 @@ export interface StudioPublicationDeps {
 
 export interface PublicationReconciliation {
   publication: Publication;
-  /** Reconciliation only returns a row after it finds the upload. */
-  reconciled: "published";
+  /** `not-uploaded` is returned only after the owner explicitly confirms it. */
+  reconciled: "published" | "not-uploaded";
 }
 
 export interface BackupImportResult {
@@ -431,6 +431,7 @@ export interface StudioService {
     accessForProject: ProjectAccessResolver,
     actorId: string,
     id: string,
+    input?: unknown,
   ): Promise<PublicationReconciliation>;
   analytics(ownerId: string, id: string): Promise<AnalyticsObservation[]>;
   apiKeys(ownerId: string): Promise<ApiKeyView[]>;
@@ -2757,7 +2758,19 @@ async function recentIdeaSignatures(
     accessForProject: ProjectAccessResolver,
     actorId: string,
     id: string,
+    body: unknown = {},
   ): Promise<PublicationReconciliation> {
+    if (!isRecord(body)) {
+      throw new ApiError(400, "INVALID_PUBLICATION_RECONCILIATION", "A reconciliation request must be a JSON object.");
+    }
+    if (body.confirmedNotUploaded !== undefined && typeof body.confirmedNotUploaded !== "boolean") {
+      throw new ApiError(
+        400,
+        "INVALID_PUBLICATION_RECONCILIATION",
+        "confirmedNotUploaded must be a boolean when present.",
+      );
+    }
+    const confirmedNotUploaded = body.confirmedNotUploaded === true;
     const row = await input.store.get(actorId, "publication", id);
     if (!row) throw new ApiError(404, "PUBLICATION_NOT_FOUND", "No publication with that id belongs to this account.");
     if (row.data.status === "published") {
@@ -2769,6 +2782,13 @@ async function recentIdeaSignatures(
     const projectId = String(row.data.projectId);
     const access = await accessForProject(projectId);
     access.require("edit");
+    if (confirmedNotUploaded && access.role !== "owner") {
+      throw new ApiError(
+        403,
+        "PUBLICATION_OWNER_CONFIRMATION_REQUIRED",
+        "Only the project owner can confirm that an upload was not created.",
+      );
+    }
     // Re-resolve the project so a deleted or reassigned project cannot be
     // reconciled from a stale publication row.
     await input.projects.get(access.ownerId, projectId);
@@ -2828,13 +2848,23 @@ async function recentIdeaSignatures(
     if (outcome.status === "not-found") {
       // A missing listing does not prove the upload failed: it may still be
       // processing, or a scheduled video may list a future time. Reopening the
-      // draft would allow a retry that creates a duplicate, so the publication
-      // stays ambiguous and can be reconciled again later.
-      throw new ApiError(
-        409,
-        "PUBLICATION_AMBIGUOUS",
-        "No matching upload was found; the publication stays ambiguous so a retry cannot create a duplicate. Reconcile again later.",
-      );
+      // draft would allow a retry that creates a duplicate, so it takes an
+      // explicit owner confirmation for this attempt.
+      if (!confirmedNotUploaded) {
+        throw new ApiError(
+          409,
+          "PUBLICATION_AMBIGUOUS",
+          "No matching upload was found; the publication stays ambiguous so a retry cannot create a duplicate. The owner can reconcile again with confirmedNotUploaded: true if the upload is certain not to exist.",
+        );
+      }
+      const updated = await input.store.update(actorId, "publication", row.id, {
+        ...row.data,
+        status: "draft",
+        publishClaimId: null,
+        publishClaimExpiresAt: null,
+        publishAttemptedAt: null,
+      }, row.version);
+      return { publication: publicationFrom(updated), reconciled: "not-uploaded" };
     }
     throw new ApiError(
       409,

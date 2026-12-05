@@ -3771,9 +3771,15 @@ export function createStoryframeServer(options: ServerOptions = {}): Server {
         return;
       }
       if (segments[2] === "reconcile" && method === "POST") {
+        const hasBody = Number(request.headers["content-length"] ?? "0") > 0;
         sendJson(response, 200, {
           ok: true,
-          ...(await service.reconcilePublication(accessForProject, user.id, segments[1])),
+          ...(await service.reconcilePublication(
+            accessForProject,
+            user.id,
+            segments[1],
+            hasBody ? await json() : {},
+          )),
         });
         return;
       }
