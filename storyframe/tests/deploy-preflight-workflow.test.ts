@@ -298,6 +298,12 @@ function createGuardFixture(options: {
   failWorkflowDispatch?: boolean;
   /** Makes the open-issue listing fail. */
   failIssueListing?: boolean;
+  /** How many `gh issue create` calls fail before one succeeds. */
+  failIssueCreate?: number;
+  /** How many `gh issue comment` calls fail before one succeeds. */
+  failIssueComment?: number;
+  /** Makes a failed create leave a record behind, as a lost response would. */
+  issueCreatedOnFailedCreate?: boolean;
   /** Makes the open-pull listing fail. */
   failPullListing?: boolean;
   /** Merge states the pull request reports, in order; the last one repeats. */
@@ -333,6 +339,9 @@ function createGuardFixture(options: {
   const ghLog = join(directory, "gh.log");
   const npmLog = join(directory, "npm.log");
   const curlLog = join(directory, "curl.log");
+  const issueCreateCount = join(directory, "issue-create.count");
+  const issueCommentCount = join(directory, "issue-comment.count");
+  const issueCreatedFile = join(directory, "issue-created.number");
   const curl = join(directory, "bin/curl");
   writeFileSync(
     curl,
@@ -379,8 +388,24 @@ function createGuardFixture(options: {
       '  "pr merge") exit 0 ;;',
       `  "run list") echo '[{"databaseId":1,"conclusion":"success"}]' ;;`,
       '  "workflow run") if [ "${FAIL_WORKFLOW_DISPATCH:-}" = "1" ]; then echo "simulated dispatch failure" >&2; exit 1; fi; exit 0 ;;',
-      '  "issue create") exit 0 ;;',
-      '  "issue comment") exit 0 ;;',
+      '  "issue create")',
+      '    count=0',
+      '    if [ -f "$ISSUE_CREATE_COUNT" ]; then count="$(cat "$ISSUE_CREATE_COUNT")"; fi',
+      '    count=$((count + 1))',
+      '    printf "%s\\n" "$count" > "$ISSUE_CREATE_COUNT"',
+      '    if [ "$count" -le "${FAIL_ISSUE_CREATE:-0}" ]; then',
+      '      if [ "${ISSUE_LANDS_ON_FAILURE:-}" = "1" ]; then printf "77\\n" > "$ISSUE_CREATED_FILE"; fi',
+      '      echo "simulated create failure" >&2',
+      '      exit 1',
+      '    fi',
+      '    exit 0 ;;',
+      '  "issue comment")',
+      '    count=0',
+      '    if [ -f "$ISSUE_COMMENT_COUNT" ]; then count="$(cat "$ISSUE_COMMENT_COUNT")"; fi',
+      '    count=$((count + 1))',
+      '    printf "%s\\n" "$count" > "$ISSUE_COMMENT_COUNT"',
+      '    if [ "$count" -le "${FAIL_ISSUE_COMMENT:-0}" ]; then echo "simulated comment failure" >&2; exit 1; fi',
+      '    exit 0 ;;',
       '  "issue edit") exit 0 ;;',
       '  "label create") exit 0 ;;',
       '  "issue close") if [ "${FAIL_ISSUE_CLOSE:-}" = "1" ]; then echo "simulated close failure" >&2; exit 1; fi; exit 0 ;;',
@@ -391,7 +416,10 @@ function createGuardFixture(options: {
       '      *"/compare/"*) echo "${COMPARE_STATUS:-ahead}" ;;',
       '      *"/issues?state=open"*)',
       '        if [ "${FAIL_ISSUE_LISTING:-}" = "1" ]; then echo "simulated issue listing failure" >&2; exit 1; fi',
-      '        if [ -n "${EXISTING_ISSUE:-}" ]; then',
+      '        if [ -f "$ISSUE_CREATED_FILE" ]; then',
+      '          short="${EXPECTED_COMMIT:0:7}"',
+      `          jq -cn --argjson number "$(cat "$ISSUE_CREATED_FILE")" --arg title "Post-deploy verification failed for $short" --arg body "The post-deploy verification of $EXPECTED_COMMIT failed." '[{number:$number,title:$title,body:$body}]'`,
+      '        elif [ -n "${EXISTING_ISSUE:-}" ]; then',
       '          short="${EXPECTED_COMMIT:0:7}"',
       '          issue_body="${EXISTING_ISSUE_BODY:-The post-deploy verification of ${EXPECTED_COMMIT} failed.}"',
       `          jq -cn --argjson number "$EXISTING_ISSUE" --arg title "Post-deploy verification failed for $short" --arg body "$issue_body" '[{number:$number,title:$title,body:$body}]'`,
@@ -489,6 +517,16 @@ function createGuardFixture(options: {
   else delete env.FAIL_WORKFLOW_DISPATCH;
   if (options.failIssueListing) env.FAIL_ISSUE_LISTING = "1";
   else delete env.FAIL_ISSUE_LISTING;
+  if (options.failIssueCreate === undefined) delete env.FAIL_ISSUE_CREATE;
+  else env.FAIL_ISSUE_CREATE = String(options.failIssueCreate);
+  if (options.failIssueComment === undefined) delete env.FAIL_ISSUE_COMMENT;
+  else env.FAIL_ISSUE_COMMENT = String(options.failIssueComment);
+  if (options.issueCreatedOnFailedCreate) env.ISSUE_LANDS_ON_FAILURE = "1";
+  else delete env.ISSUE_LANDS_ON_FAILURE;
+  env.ISSUE_CREATE_COUNT = issueCreateCount;
+  env.ISSUE_COMMENT_COUNT = issueCommentCount;
+  env.ISSUE_CREATED_FILE = issueCreatedFile;
+  env.ISSUE_RETRY_DELAY_SECONDS = "0";
   if (options.failPullListing) env.FAIL_PULL_LISTING = "1";
   else delete env.FAIL_PULL_LISTING;
   if (options.mergeStates === undefined) delete env.MERGE_STATE_SEQUENCE;
@@ -1004,8 +1042,10 @@ describe("deploy preflight baseline guard", () => {
     expect(WORKFLOW).not.toMatch(/^ {2}record:$/m);
     expect(issue.if).toContain("always()");
     expect(issue.if).not.toContain("!cancelled()");
-    // One step files the issue, so a cancelled run cannot file it twice.
-    expect(WORKFLOW.match(/^ +gh issue create /gm)).toHaveLength(1);
+    // One step files the issue, so a cancelled run cannot file it twice. The
+    // call sits inside the retry loop's `elif`; comments that mention it are
+    // not executable lines.
+    expect(WORKFLOW.match(/^ +(?:elif )?gh issue create /gm)).toHaveLength(1);
 
     // A passing run still leaves the step off.
     expect(
@@ -1446,6 +1486,94 @@ describe("deploy preflight baseline guard", () => {
     expect(
       evaluateCondition(baseline.if!, { preflight: "success", runbook: "success" }),
     ).toBe(false);
+  });
+});
+
+describe("deploy preflight issue filing", () => {
+  const steps = readSteps(WORKFLOW);
+  const issue = step(steps, "File an issue instead of failing silently");
+
+  /** Run the real issue step with the outcomes a failed verification leaves. */
+  function fileIssue(fixture: GuardFixture) {
+    return spawnSync("bash", ["-c", issue.run], {
+      cwd: fixture.directory,
+      env: {
+        ...fixture.env,
+        ...readRecordedEnv(fixture.env.GITHUB_ENV),
+        WAIT_RESULT: "success",
+        PREFLIGHT_RESULT: "success",
+        RUNBOOK_RESULT: "failure",
+        BASELINE_RESULT: "failure",
+        CLOSE_RESULT: "skipped",
+      },
+      encoding: "utf8",
+    });
+  }
+
+  it("retries a failed issue create instead of losing the record", () => {
+    const fixture = createGuardFixture({
+      fix: "rewrite-commit-row",
+      renderApiKey: "test-render-key",
+      failIssueCreate: 2,
+    });
+
+    const result = fileIssue(fixture);
+    expect(result.status).toBe(0);
+    const calls = readFileSync(fixture.ghLog, "utf8");
+    expect(calls.match(/gh issue create/g)).toHaveLength(3);
+    expect(result.stdout).toContain("Issue attempt 1/3 failed; retrying in 0s.");
+    expect(calls).toContain(`Post-deploy verification failed for ${SHORT}`);
+  });
+
+  it("comments on a record a failed create already opened instead of opening a second", () => {
+    // GitHub can accept a create and still fail its response. The retry must
+    // find that record and comment on it, not open a duplicate for one failure.
+    const fixture = createGuardFixture({
+      fix: "rewrite-commit-row",
+      renderApiKey: "test-render-key",
+      failIssueCreate: 1,
+      issueCreatedOnFailedCreate: true,
+    });
+
+    const result = fileIssue(fixture);
+    expect(result.status).toBe(0);
+    const calls = readFileSync(fixture.ghLog, "utf8");
+    expect(calls.match(/gh issue create/g)).toHaveLength(1);
+    expect(calls).toContain("gh issue comment 77");
+    expect(calls).toContain("gh issue edit 77 --add-label post-deploy");
+    expect(result.stdout).toContain("Commented on issue #77.");
+  });
+
+  it("fails with an actionable error when the record cannot be filed", () => {
+    const fixture = createGuardFixture({
+      fix: "rewrite-commit-row",
+      renderApiKey: "test-render-key",
+      failIssueCreate: 3,
+    });
+
+    const result = fileIssue(fixture);
+    expect(result.status).toBe(1);
+    expect(result.stdout).toContain(
+      `Could not file or comment on the post-deploy failure record for ${SHORT} after 3 attempts`,
+    );
+    expect(readFileSync(fixture.ghLog, "utf8").match(/gh issue create/g)).toHaveLength(3);
+  });
+
+  it("retries a failed comment on an existing record", () => {
+    const fixture = createGuardFixture({
+      fix: "rewrite-commit-row",
+      renderApiKey: "test-render-key",
+      existingIssue: 71,
+      existingIssueBody: issueBody(SHA),
+      compareStatus: "identical",
+      failIssueComment: 1,
+    });
+
+    const result = fileIssue(fixture);
+    expect(result.status).toBe(0);
+    const calls = readFileSync(fixture.ghLog, "utf8");
+    expect(calls.match(/gh issue comment 71/g)).toHaveLength(2);
+    expect(result.stdout).toContain("Commented on issue #71.");
   });
 });
 

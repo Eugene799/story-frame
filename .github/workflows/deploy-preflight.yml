@@ -702,13 +702,50 @@ jobs:
             echo "::error::Could not list the open issues to find the record for ${short}; no issue was filed or commented. Fix the token's access and re-run this workflow."
             exit 1
           fi
-          if [ -n "${existing:-}" ]; then
-            gh issue comment "$existing" --body "$body"
+          # The issue is the only signal a red run leaves behind, so a
+          # transient API failure here must not lose it. Creating an issue is
+          # not idempotent: when GitHub accepts a create but its response is
+          # lost, a naive retry opens a second record for one failure. Each
+          # retry therefore looks the record up again and comments on what a
+          # retried create may already have made, instead of creating again.
+          find_issue() {
+            gh api --paginate \
+              "repos/${GITHUB_REPOSITORY}/issues?state=open&per_page=100" \
+              | jq -s -r --arg title "$TITLE" \
+                'add // [] | map(select(.title == $title))[0].number // empty'
+          }
+          filed=""
+          attempt=1
+          attempts=3
+          delay="${ISSUE_RETRY_DELAY_SECONDS:-5}"
+          while [ "$attempt" -le "$attempts" ]; do
+            if [ -n "${existing:-}" ]; then
+              if gh issue comment "$existing" --body "$body"; then
+                filed="comment:${existing}"
+                break
+              fi
+            elif gh issue create --title "$TITLE" --body "$body" --label "$LABEL"; then
+              filed="created"
+              break
+            else
+              # The create may have landed before its response failed; only a
+              # fresh read can tell, and it is also what a retry comments on.
+              if existing="$(find_issue)" && [ -n "${existing:-}" ]; then
+                echo "::warning::The issue create failed but the record exists as #${existing}; commenting on it instead of opening a second issue."
+              fi
+            fi
+            echo "::warning::Issue attempt ${attempt}/${attempts} failed; retrying in ${delay}s."
+            attempt=$((attempt + 1))
+            if [ "$attempt" -le "$attempts" ]; then sleep "$delay"; fi
+          done
+          if [ -z "$filed" ]; then
+            echo "::error::Could not file or comment on the post-deploy failure record for ${short} after ${attempts} attempts. Fix the token's access and re-run this workflow."
+            exit 1
+          fi
+          if [ -n "${existing:-}" ] && [ "$filed" != "created" ]; then
             # Issues filed before the label existed still carry it after a
             # recurrence; failing to add it must not fail the run.
             gh issue edit "$existing" --add-label "$LABEL" > /dev/null \
               || echo "::warning::Could not add the ${LABEL} label to issue #${existing}."
             echo "Commented on issue #${existing}."
-          else
-            gh issue create --title "$TITLE" --body "$body" --label "$LABEL"
           fi
