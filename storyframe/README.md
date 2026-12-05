@@ -1626,10 +1626,14 @@ for comments and exact-fingerprint approval.
   or refresh slot through the release RPCs while leaving its quota reservation
   spent. A new batch refuses cards that repeat the last two batches of the same
   format and preferences: titles and angles are compared after case, accent,
-  punctuation, and spacing are normalized, a title is a near-duplicate when at
+  punctuation, and spacing are normalized with letters and digits kept from
+  every script, so a Cyrillic, Arabic, or Japanese card still collides (Han and
+  kana runs are compared per character); a title is a near-duplicate when at
   least 80% of its shorter title's content words appear in the other, and an
   angle is one when its content words overlap by at least 80%. The provider is
-  also told which titles and angles were shown recently, short and long tabs
+  also told which titles and angles were shown recently, with the angle list
+  clipped to a character budget so long angles cannot push the reply schema out
+  of the prompt; short and long tabs
   keep separate windows, a preference change starts a fresh one, and a batch
   with no distinct card is refused with `DISCOVERY_IDEAS_REPEATED` instead of
   reopening the same cards.
