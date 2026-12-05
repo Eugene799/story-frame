@@ -1107,8 +1107,15 @@ async function recentIdeaSignatures(
       evidence,
       format,
       count: 6,
-      avoid: [...preferences.avoidTopics, String(row.data.title ?? "")],
-      // A replacement must not repeat an angle the account is looking at.
+      avoid: [
+        ...new Set([
+          ...preferences.avoidTopics,
+          ...recent.map((item) => item.title).filter((title) => title.length > 0),
+          String(row.data.title ?? ""),
+        ]),
+      ]
+        .filter((title) => title.length > 0)
+        .slice(0, 40),
       avoidAngles: [
         ...new Set([
           ...recent.map((item) => item.angle),
@@ -1118,8 +1125,19 @@ async function recentIdeaSignatures(
         .filter((angle) => angle.length > 0)
         .slice(0, 40),
     });
-    const fresh = drafts.find((draft) => draft.title !== row.data.title) ?? drafts[0];
-    if (!fresh) throw new ApiError(503, "IDEA_GENERATION_FAILED", "The fake provider returned no replacement idea.");
+    // The provider is told which titles and angles the account is looking at,
+    // but a model can still reword one of them. The recent window includes this
+    // batch, so the same normalized comparison a new batch uses also stops a
+    // replacement from bringing back the card being replaced, one of its
+    // siblings, or a card from the previous batch.
+    const fresh = drafts.find((draft) => !ideaRepeats(draft, recent));
+    if (!fresh) {
+      throw new ApiError(
+        409,
+        "DISCOVERY_IDEAS_REPEATED",
+        "Every replacement idea repeated a title or angle from the last two batches, so the card was not replaced. Update the trend data or change the niche, then try again.",
+      );
+    }
     const batchId = String(row.data.batchId ?? "");
     const created = await storeIdeas(ownerId, { id: batchId, format }, [fresh]);
     await input.store.update(ownerId, "idea", row.id, { ...row.data, state: "dismissed" }, row.version);

@@ -1636,7 +1636,10 @@ for comments and exact-fingerprint approval.
   of the prompt; short and long tabs
   keep separate windows, a preference change starts a fresh one, and a batch
   with no distinct card is refused with `DISCOVERY_IDEAS_REPEATED` instead of
-  reopening the same cards.
+  reopening the same cards. **Replace** is filtered against the same window,
+  including the card being replaced and its siblings, so it cannot bring one
+  of them back; if every candidate repeats, the card is left in place with
+  `DISCOVERY_IDEAS_REPEATED`.
   `npm run verify:youtube-gate -- --discovery` checks the mode, key,
   migration 41–42 readability, and release RPCs before live is enabled. The
   2026-12-02 readiness run passed 6/6 with a configured `AIza` key, but live mode

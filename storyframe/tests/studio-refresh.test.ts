@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { DiscoveryStateResponse } from "../shared/studio-contract";
+import type { DiscoveryIdea, DiscoveryStateResponse } from "../shared/studio-contract";
 import { DiscoveryQuotaError } from "../server/discovery-quota";
 import {
   createFakeStudioProviders,
@@ -535,6 +535,86 @@ describe("discovery refresh", () => {
     expect(state.ideas).toHaveLength(5);
     expect(state.ideas.map((idea) => idea.title)).not.toContain("A completely different title");
     expect(app.supabase.studioRecords.filter((row) => row.kind === "idea_batch")).toHaveLength(2);
+  });
+
+  it("refuses a replacement that repeats the batch and keeps the card active", async () => {
+    const first = Array.from({ length: 6 }, (_, index) => ideaDraft(index + 1));
+    const second = [
+      // Case, punctuation, and a sibling title are all the same card after
+      // normalization; the angles are new so the titles are what is compared.
+      ideaDraft(10, { title: "ORIGINAL ANGLE 1!", angle: "Первый новый угол." }),
+      ideaDraft(11, { title: "Original angle 2", angle: "Второй новый угол." }),
+      ideaDraft(12, { title: "Original angle 3", angle: "Третий новый угол." }),
+      ideaDraft(13, { title: "Original angle 4", angle: "Четвёртый новый угол." }),
+      ideaDraft(14, { title: "Original angle 5", angle: "Пятый новый угол." }),
+      ideaDraft(15, { title: "Original angle 6", angle: "Шестой новый угол." }),
+    ];
+    const scripted = scriptedIdeas([first, second]);
+
+    await app.close();
+    app = await startTestServer({ studioProviders: scripted.providers });
+    await apiRequest(app.url, "/api/studio/preferences", {
+      method: "PUT",
+      body: JSON.stringify(PREFERENCES),
+    });
+    const state = (await (
+      await apiRequest(app.url, "/api/studio/discover/refresh", { method: "POST" })
+    ).json()) as DiscoveryStateResponse;
+    const target = state.ideas.find((idea) => idea.title === "Original angle 1")!;
+
+    const replaced = await apiRequest(app.url, `/api/studio/ideas/${target.id}/replace`, {
+      method: "POST",
+    });
+    expect(replaced.status).toBe(409);
+    expect(((await replaced.json()) as { error: { code: string } }).error.code).toBe(
+      "DISCOVERY_IDEAS_REPEATED",
+    );
+
+    const ideaRows = app.supabase.studioRecords.filter((row) => row.kind === "idea");
+    expect(ideaRows).toHaveLength(6);
+    expect((ideaRows.find((row) => row.id === target.id)?.data as { state?: string } | undefined)?.state).not.toBe("dismissed");
+    // The provider was told the whole window, not only the card being replaced.
+    expect(new Set(scripted.calls[1]?.avoid)).toEqual(new Set(first.map((item) => item.title)));
+  });
+
+  it("skips a near-duplicate replacement and saves the first distinct card", async () => {
+    const first = Array.from({ length: 6 }, (_, index) => ideaDraft(index + 1));
+    const second = [
+      ideaDraft(10, { title: "ORIGINAL ANGLE 1!", angle: "Первый новый угол." }),
+      ideaDraft(11, { title: "Original angle 2", angle: "Второй новый угол." }),
+      ideaDraft(12, { title: "Original angle 3", angle: "Третий новый угол." }),
+      ideaDraft(13, { title: "Original angle 4", angle: "Четвёртый новый угол." }),
+      ideaDraft(14, { title: "Original angle 5", angle: "Пятый новый угол." }),
+      ideaDraft(15, {
+        title: "A distinct replacement",
+        angle: "A distinct replacement angle.",
+      }),
+    ];
+    const scripted = scriptedIdeas([first, second]);
+
+    await app.close();
+    app = await startTestServer({ studioProviders: scripted.providers });
+    await apiRequest(app.url, "/api/studio/preferences", {
+      method: "PUT",
+      body: JSON.stringify(PREFERENCES),
+    });
+    const state = (await (
+      await apiRequest(app.url, "/api/studio/discover/refresh", { method: "POST" })
+    ).json()) as DiscoveryStateResponse;
+    const target = state.ideas.find((idea) => idea.title === "Original angle 1")!;
+
+    const replaced = await apiRequest(app.url, `/api/studio/ideas/${target.id}/replace`, {
+      method: "POST",
+    });
+    expect(replaced.status).toBe(200);
+    const replacement = ((await replaced.json()) as { idea: DiscoveryIdea }).idea;
+    expect(replacement.title).toBe("A distinct replacement");
+    expect(replacement.angle).toContain("A distinct replacement angle");
+
+    const ideaRows = app.supabase.studioRecords.filter((row) => row.kind === "idea");
+    expect(ideaRows).toHaveLength(7);
+    expect((ideaRows.find((row) => row.id === target.id)?.data as { state?: string } | undefined)?.state).toBe("dismissed");
+    expect(new Set(scripted.calls[1]?.avoidAngles)).toEqual(new Set(IDEA_ANGLES));
   });
 
   it("keeps the short and long refresh windows separate", async () => {

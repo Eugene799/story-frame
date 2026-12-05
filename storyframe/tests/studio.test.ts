@@ -19,6 +19,11 @@ import type {
   TeamMember,
 } from "../shared/studio-contract";
 import { discoveryPreferencesFingerprint } from "../server/studio";
+import {
+  createFakeStudioProviders,
+  type IdeaDraft,
+  type StudioProviders,
+} from "../server/fake-studio";
 import { USER_A, USER_B, USER_UNVERIFIED } from "./fake-supabase";
 import { apiRequest, startTestServer, type TestApp } from "./server-helpers";
 
@@ -686,6 +691,36 @@ describe("studio fake expansion", () => {
   });
 
   it("supports feedback, replacement, saving, and project creation from an idea", async () => {
+    // The deterministic fake offers two distinct sets, so the replacement (its
+    // third idea call) gets a scripted fresh card that the dedupe accepts.
+    const base = createFakeStudioProviders();
+    let ideaCalls = 0;
+    const replacementDrafts: IdeaDraft[] = Array.from({ length: 6 }, (_, index) => ({
+      title: `A fresh replacement direction ${index + 1}`,
+      hook: "A direct opening for the replacement.",
+      angle: `Replacement angle ${index + 1} explains a distinct trade-off.`,
+      audienceFit: "For first-time buyers in the same region.",
+      durationSeconds: 60,
+      contentGoal: "educate",
+      prompt: "Make a short video about the replacement direction.",
+      outline: ["Open with the question.", "Show one bounded test.", "Close with a next step."],
+      evidenceIds: [],
+      evidenceClass: "demo",
+      demo: true,
+      limitations: ["Demo content: no live trend provider was queried."],
+    }));
+    const providers: StudioProviders = {
+      ...base,
+      ideas: async (input) => {
+        ideaCalls += 1;
+        if (ideaCalls < 3) return base.ideas(input);
+        const evidenceIds = input.evidence.slice(0, 2).map((item) => item.id);
+        return replacementDrafts.map((item) => ({ ...item, evidenceIds }));
+      },
+    };
+    await app.close();
+    app = await startTestServer({ studioProviders: providers });
+
     await apiRequest(app.url, "/api/studio/preferences", {
       method: "PUT",
       body: JSON.stringify(PREFERENCES),
@@ -710,7 +745,7 @@ describe("studio fake expansion", () => {
     expect(replace.status).toBe(200);
     const replacement = ((await replace.json()) as { idea: DiscoveryIdea }).idea;
     expect(replacement.id).not.toBe(idea.id);
-    expect(replacement.title).not.toBe(idea.title);
+    expect(replacement.title).toBe("A fresh replacement direction 1");
 
     const project = await apiRequest(app.url, `/api/studio/ideas/${replacement.id}/project`, { method: "POST" });
     expect(project.status).toBe(201);
