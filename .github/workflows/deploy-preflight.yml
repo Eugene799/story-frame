@@ -425,11 +425,14 @@ jobs:
             # GitHub can report `statusCheckRollup: null` while it recomputes
             # mergeability after a check finishes. That is not a failure, so
             # tolerate both the null and a transient `gh` error and poll again.
-            readout="$(gh pr view "$pr" --json mergeStateStatus,statusCheckRollup \
-              --jq '[.mergeStateStatus, ((.statusCheckRollup // [])
+            # Read the head with the state: the green check that turns the
+            # pull request CLEAN belongs to that commit, not to whatever the
+            # branch points at when the merge runs.
+            readout="$(gh pr view "$pr" --json mergeStateStatus,headRefOid,statusCheckRollup \
+              --jq '[.mergeStateStatus, (.headRefOid // ""), ((.statusCheckRollup // [])
                 | map(select(.conclusion == "FAILURE" or .conclusion == "CANCELLED" or .conclusion == "TIMED_OUT") | .name)
                 | join(", "))] | @tsv' || true)"
-            IFS=$'\t' read -r merge_state failed <<< "$readout"
+            IFS=$'\t' read -r merge_state head_sha failed <<< "$readout"
             if [ -n "$failed" ]; then
               fail "The baseline pull request #${pr} has a failing check (${failed}), so it was not merged."
             fi
@@ -439,8 +442,14 @@ jobs:
             fi
             sleep 15
           done
-          if ! gh pr merge "$pr" --squash; then
-            fail "Baseline pull request #${pr} reported CLEAN but the squash merge failed; merge it in GitHub."
+          if [ -z "$head_sha" ]; then
+            fail "Baseline pull request #${pr} reported CLEAN without a head SHA, so the merge cannot be pinned to the commit its check approved; merge it in GitHub after checking the branch head."
+          fi
+          # A push can land on the branch while this run polls. Pinning the
+          # merge to the head whose check passed makes GitHub refuse it if that
+          # head moved, instead of merging a commit that has no green run yet.
+          if ! gh pr merge "$pr" --squash --match-head-commit "$head_sha"; then
+            fail "Baseline pull request #${pr} reported CLEAN at ${head_sha}, but the squash merge failed; if a newer commit landed on the branch, its check has not run, so re-run this workflow once it is green. Otherwise merge it in GitHub."
           fi
           merge_sha="$(gh pr view "$pr" --json mergeCommit --jq '.mergeCommit.oid')"
           echo "Merged #${pr} as ${merge_sha}; the documentation-only deploy it triggers keeps the record current."
