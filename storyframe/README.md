@@ -1584,10 +1584,12 @@ for comments and exact-fingerprint approval.
   injected transport, bounded MP4 size, upload-session host pinning) only when
   `YOUTUBE_PUBLISH_MODE=live`, OAuth is configured, and the owner has
   authorized a channel: confirmation checks the channel token first, takes the
-  newest `ready` render, resolves its signed playback URL, and uploads it.
-  Without those inputs the fake publisher stays selected and every publication
-  remains demo-labeled; a missing render or unconnected channel is refused
-  before any upload.
+  newest `ready` render for the draft's project version, resolves its signed
+  playback URL, and uploads it. A version claim makes concurrent confirmations
+  single-upload; an ambiguous or expired claim must be reconciled rather than
+  retried. Without those inputs the fake publisher stays selected and every
+  publication remains demo-labeled; a missing or stale render or an
+  unconnected channel is refused before any upload.
 - **21 API/templates:** one-time API tokens are stored only as SHA-256 digests;
   scoped `POST /api/public/projects` and `GET /api/public/projects/:id` work for an
   external client, and revoking the key rejects it. Public keys are strictly

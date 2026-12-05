@@ -74,6 +74,8 @@ const FORMAT_SPECS = {
   square: { aspectRatio: "1:1", width: 1080, height: 1080, textMaxChars: 60 },
   horizontal: { aspectRatio: "16:9", width: 1920, height: 1080, textMaxChars: 90 },
 } as const;
+/** A confirmation owns its draft for this long; an expired claim is ambiguous. */
+const PUBLICATION_CLAIM_MS = 10 * 60_000;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -2574,6 +2576,8 @@ async function recentIdeaSignatures(
       providerUrl: null,
       confirmedAt: null,
       demo: true,
+      publishClaimId: null,
+      publishClaimExpiresAt: null,
     });
     return publicationFrom(row);
   }
@@ -2591,6 +2595,32 @@ async function recentIdeaSignatures(
     const row = await input.store.get(actorId, "publication", id);
     if (!row) throw new ApiError(404, "PUBLICATION_NOT_FOUND", "No publication draft with that id belongs to this account.");
     if (row.data.status === "published") return publicationFrom(row);
+    if (row.data.status === "ambiguous") {
+      throw new ApiError(409, "PUBLICATION_AMBIGUOUS", "This publication's outcome is unknown; reconcile it before retrying.");
+    }
+    const claimExpiresAt =
+      typeof row.data.publishClaimExpiresAt === "string"
+        ? Date.parse(row.data.publishClaimExpiresAt)
+        : Number.NaN;
+    if (row.data.publishClaimId) {
+      if (Number.isFinite(claimExpiresAt) && claimExpiresAt > now()) {
+        throw new ApiError(409, "PUBLICATION_IN_PROGRESS", "Another confirmation is already publishing this draft.");
+      }
+      // The claim expired without a terminal state. The upload may already
+      // have reached YouTube, so require reconciliation instead of retrying.
+      try {
+        await input.store.update(actorId, "publication", row.id, {
+          ...row.data,
+          status: "ambiguous",
+          publishClaimId: null,
+          publishClaimExpiresAt: null,
+        }, row.version);
+      } catch {
+        const current = await input.store.get(actorId, "publication", row.id);
+        if (current?.data.status === "published") return publicationFrom(current);
+      }
+      throw new ApiError(409, "PUBLICATION_AMBIGUOUS", "The earlier confirmation did not finish; reconcile it before retrying.");
+    }
     const projectId = String(row.data.projectId);
     const access = await accessForProject(projectId);
     access.require("edit");
@@ -2615,13 +2645,43 @@ async function recentIdeaSignatures(
         throw new ApiError(409, "YOUTUBE_NOT_CONNECTED", "Connect a YouTube channel before publishing.");
       }
       const { exports } = await input.publication.videoExports.list(access.ownerId, projectId);
-      const newestReady = exports
-        .filter((item) => item.status === "ready")
+      const projectVersion = Number(row.data.projectVersion);
+      const ready = exports.filter((item) => item.status === "ready");
+      const newestReady = ready
+        .filter((item) => item.projectRevision === projectVersion)
         .sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt))[0];
       if (!newestReady) {
+        if (ready.length > 0) {
+          throw new ApiError(
+            409,
+            "PUBLICATION_RENDER_STALE",
+            "The finished render is for a different project version; render this version before publishing.",
+          );
+        }
         throw new ApiError(409, "PUBLICATION_RENDER_REQUIRED", "Render and finish a video before publishing to YouTube.");
       }
       videoUrl = (await input.publication.videoExports.playback(access.ownerId, projectId, newestReady.id)).url;
+    }
+    // Claim the draft atomically before uploading. The version predicate is the
+    // mutex: of two concurrent confirmations, only one can move this draft.
+    const claimId = randomUUID();
+    let claimed: StudioRow;
+    try {
+      claimed = await input.store.update(actorId, "publication", row.id, {
+        ...row.data,
+        publishClaimId: claimId,
+        publishClaimExpiresAt: new Date(now() + PUBLICATION_CLAIM_MS).toISOString(),
+      }, row.version);
+    } catch (error) {
+      if (error instanceof ApiError && error.code === "STUDIO_RECORD_STALE") {
+        const current = await input.store.get(actorId, "publication", row.id);
+        if (current?.data.status === "published") return publicationFrom(current);
+        if (current?.data.status === "ambiguous") {
+          throw new ApiError(409, "PUBLICATION_AMBIGUOUS", "This publication's outcome is unknown; reconcile it before retrying.");
+        }
+        throw new ApiError(409, "PUBLICATION_IN_PROGRESS", "Another confirmation is already publishing this draft.");
+      }
+      throw error;
     }
     let providerSettled = false;
     try {
@@ -2638,25 +2698,35 @@ async function recentIdeaSignatures(
       });
       providerSettled = true;
       const updated = await input.store.update(actorId, "publication", row.id, {
-        ...row.data,
+        ...claimed.data,
         status: "published",
         providerPostId: published.postId,
         providerUrl: published.url,
         confirmedAt: stamp(),
         demo: !live,
-      }, row.version);
+        publishClaimId: null,
+        publishClaimExpiresAt: null,
+      }, claimed.version);
       return publicationFrom(updated);
     } catch (error) {
-      // A refusal before any provider upload is safe to retry and must not
-      // poison the draft. Only an ambiguous outcome or a post-upload write
-      // failure needs reconciliation.
+      // A refusal before any provider upload is safe to retry. Release the
+      // claim so a retry after fixing the cause remains possible.
       if (!providerSettled && error instanceof ApiError && error.code !== "PUBLICATION_AMBIGUOUS") {
+        await input.store.update(actorId, "publication", row.id, {
+          ...claimed.data,
+          publishClaimId: null,
+          publishClaimExpiresAt: null,
+        }, claimed.version).catch(() => undefined);
         throw error;
       }
+      // The provider may have uploaded. Mark the publication ambiguous so a
+      // retry cannot create a second video; reconciliation comes later.
       await input.store.update(actorId, "publication", row.id, {
-        ...row.data,
+        ...claimed.data,
         status: "ambiguous",
-      }, row.version).catch(() => undefined);
+        publishClaimId: null,
+        publishClaimExpiresAt: null,
+      }, claimed.version).catch(() => undefined);
       if (error instanceof ApiError && error.code === "PUBLICATION_AMBIGUOUS") throw error;
       throw new ApiError(502, "PUBLICATION_AMBIGUOUS", "The publishing provider did not confirm the publication; reconcile before retrying.");
     }
