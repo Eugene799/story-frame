@@ -60,7 +60,12 @@ import { loadBillingPlans } from "./billing-plans";
 import { resolveBillingProvider } from "./billing-selection";
 import type { BillingStateResponse } from "../shared/billing-contract";
 import { BACKUP_BUNDLE_MAX_BYTES } from "../shared/studio-contract";
-import { createStudioService, type BackupMediaAdapter, type StudioService } from "./studio";
+import {
+  createStudioService,
+  isDiscoveryRefreshAction,
+  type BackupMediaAdapter,
+  type StudioService,
+} from "./studio";
 import {
   assertLongFormMinimumDuration,
   assertLongFormReady,
@@ -3482,7 +3487,14 @@ export function createStoryframeServer(options: ServerOptions = {}): Server {
     }
 
     if (segments[0] === "discover" && segments[1] === "refresh" && method === "POST") {
-      sendJson(response, 200, await service.refresh(user.id, format()));
+      // `ideas` reuses stored evidence, `evidence` re-reads the saved sources
+      // and keeps the cards, and `all` is the pre-split combination. An
+      // unknown action is refused instead of silently spending quota.
+      const action = url.searchParams.get("action") ?? "all";
+      if (!isDiscoveryRefreshAction(action)) {
+        throw new HttpError(400, "INVALID_DISCOVERY_ACTION", "action must be ideas, evidence, or all.");
+      }
+      sendJson(response, 200, await service.refresh(user.id, format(), action));
       return;
     }
 

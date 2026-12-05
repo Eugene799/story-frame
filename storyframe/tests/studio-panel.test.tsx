@@ -297,15 +297,33 @@ describe("StudioPanel fake expansion", () => {
     await waitFor(() => expect(apiMocks.getDiscovery).toHaveBeenCalledTimes(2));
     expect(apiMocks.refreshDiscovery).not.toHaveBeenCalled();
     expect(
-      await screen.findByText("Preferences saved. No batch was generated; use Generate new ideas when ready."),
+      await screen.findByText("Preferences saved. No batch was generated; use New ideas when ready."),
     ).toBeTruthy();
     expect(
-      screen.getByText("No batch is ready. Use Generate new ideas when you are ready to spend quota."),
+      screen.getByText("No batch is ready. Use New ideas when you are ready to spend quota."),
     ).toBeTruthy();
-    expect(screen.getByRole("button", { name: "Generate new ideas" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "New ideas" })).toBeTruthy();
   });
 
-  it("disables generation when the account refresh cap is exhausted", async () => {
+  it("asks for new ideas and trend data as separate actions", async () => {
+    apiMocks.refreshDiscovery.mockResolvedValue(DISCOVERY);
+    render(<StudioPanel getAccessToken={async () => "token"} />);
+    await screen.findByText("The three-minute coffee ritual");
+
+    fireEvent.click(screen.getByRole("button", { name: "New ideas" }));
+    await waitFor(() =>
+      expect(apiMocks.refreshDiscovery).toHaveBeenCalledWith("token", "short", "ideas"),
+    );
+    expect(await screen.findByText(/New ideas generated from the saved trend data/)).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: "Update trend data" }));
+    await waitFor(() =>
+      expect(apiMocks.refreshDiscovery).toHaveBeenCalledWith("token", "short", "evidence"),
+    );
+    expect(await screen.findByText(/Your cards are unchanged/)).toBeTruthy();
+  });
+
+  it("keeps new ideas available when only the trend-data refresh cap is exhausted", async () => {
     apiMocks.getDiscovery.mockResolvedValue({
       ...DISCOVERY,
       account: {
@@ -326,7 +344,10 @@ describe("StudioPanel fake expansion", () => {
     render(<StudioPanel getAccessToken={async () => "token"} />);
 
     await screen.findByText("The three-minute coffee ritual");
-    expect(screen.getByRole("button", { name: "Generate new ideas" })).toBeDisabled();
+    // Building the next batch from stored evidence costs no provider call, so
+    // only the source re-read is refused at the cap.
+    expect(screen.getByRole("button", { name: "New ideas" })).toBeEnabled();
+    expect(screen.getByRole("button", { name: "Update trend data" })).toBeDisabled();
     expect(screen.getByText(/Account today: 0\/4 batches, 1\/1 refreshes/)).toBeTruthy();
   });
 

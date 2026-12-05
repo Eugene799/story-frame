@@ -189,4 +189,108 @@ describe("discovery refresh", () => {
       "DISCOVERY_ACCOUNT_LIMIT",
     );
   });
+
+  it("builds new ideas from saved evidence without a provider call", async () => {
+    // "New ideas" is the cheap action: it rebuilds the cards from evidence the
+    // account already stored, so no search and no videos.list is spent.
+    const base = createFakeStudioProviders();
+    const evidence = vi.fn(base.evidence);
+    const refreshEvidence = vi.fn(base.refreshEvidence);
+    const providers: StudioProviders = { ...base, evidence, refreshEvidence };
+
+    await app.close();
+    app = await startTestServer({ studioProviders: providers });
+    await apiRequest(app.url, "/api/studio/preferences", {
+      method: "PUT",
+      body: JSON.stringify(PREFERENCES),
+    });
+
+    const firstResponse = await apiRequest(app.url, "/api/studio/discover/refresh?action=ideas", {
+      method: "POST",
+    });
+    expect(firstResponse.status).toBe(200);
+    const first = (await firstResponse.json()) as DiscoveryStateResponse;
+    // No saved batch exists yet, so the first call is one search batch.
+    expect(evidence).toHaveBeenCalledTimes(1);
+
+    const secondResponse = await apiRequest(app.url, "/api/studio/discover/refresh?action=ideas", {
+      method: "POST",
+    });
+    expect(secondResponse.status).toBe(200);
+    const second = (await secondResponse.json()) as DiscoveryStateResponse;
+
+    expect(evidence).toHaveBeenCalledTimes(1);
+    expect(refreshEvidence).not.toHaveBeenCalled();
+    expect(second.ideas).toHaveLength(6);
+    // A second batch may not hand back the titles the first one showed.
+    const shown = new Set(first.ideas.map((idea) => idea.title.toLowerCase()));
+    for (const idea of second.ideas) {
+      expect(shown.has(idea.title.toLowerCase())).toBe(false);
+    }
+  });
+
+  it("updates the saved sources without replacing the cards", async () => {
+    const base = createFakeStudioProviders();
+    const refreshEvidence = vi.fn(base.refreshEvidence);
+
+    await app.close();
+    app = await startTestServer({ studioProviders: { ...base, refreshEvidence } });
+    await apiRequest(app.url, "/api/studio/preferences", {
+      method: "PUT",
+      body: JSON.stringify(PREFERENCES),
+    });
+    const first = (await (
+      await apiRequest(app.url, "/api/studio/discover/refresh", { method: "POST" })
+    ).json()) as DiscoveryStateResponse;
+    const evidenceIds = first.evidence.map((item) => item.id);
+
+    const updated = await apiRequest(app.url, "/api/studio/discover/refresh?action=evidence", {
+      method: "POST",
+    });
+    expect(updated.status).toBe(200);
+    const state = (await updated.json()) as DiscoveryStateResponse;
+
+    expect(refreshEvidence).toHaveBeenCalledTimes(1);
+    expect(refreshEvidence.mock.calls[0]?.[1]).toEqual(evidenceIds);
+    // The cards keep their ids and their citations; only the source rows moved.
+    // The store returns rows in its own order, so compare the ids as a set.
+    expect(state.ideas.map((idea) => idea.id)).toEqual(first.ideas.map((idea) => idea.id));
+    expect(state.evidence.map((item) => item.id).sort()).toEqual([...evidenceIds].sort());
+    expect(state.staleBatch).toBe(false);
+  });
+
+  it("refuses a batch whose titles all repeat recently shown ideas", async () => {
+    await apiRequest(app.url, "/api/studio/preferences", {
+      method: "PUT",
+      body: JSON.stringify(PREFERENCES),
+    });
+    // The deterministic provider can offer two distinct sets: the base angles,
+    // then the alternatives it returns for avoided topics. A third request
+    // repeats both, and the duplicate window refuses it instead of silently
+    // reopening the same cards.
+    expect((await apiRequest(app.url, "/api/studio/discover/refresh?action=ideas", { method: "POST" })).status).toBe(200);
+    expect((await apiRequest(app.url, "/api/studio/discover/refresh?action=ideas", { method: "POST" })).status).toBe(200);
+
+    const repeated = await apiRequest(app.url, "/api/studio/discover/refresh?action=ideas", {
+      method: "POST",
+    });
+    expect(repeated.status).toBe(409);
+    expect(((await repeated.json()) as { error: { code: string } }).error.code).toBe(
+      "DISCOVERY_IDEAS_REPEATED",
+    );
+  });
+
+  it("rejects an unknown refresh action instead of spending quota", async () => {
+    await apiRequest(app.url, "/api/studio/preferences", {
+      method: "PUT",
+      body: JSON.stringify(PREFERENCES),
+    });
+    const response = await apiRequest(app.url, "/api/studio/discover/refresh?action=search", {
+      method: "POST",
+    });
+    expect(response.status).toBe(400);
+    expect(((await response.json()) as { error: { code: string } }).error.code).toBe(
+      "INVALID_DISCOVERY_ACTION",
+    );
+  });
 });

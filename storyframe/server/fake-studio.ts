@@ -172,10 +172,21 @@ export function createFakeStudioProviders(): StudioProviders {
         const angle = angles[index % angles.length];
         const topic = `${angle[0]} — ${preferences.niche}`;
         if (avoidSet.has(topic.toLowerCase())) {
+          // A distinct alternative per slot: repeating one fallback title
+          // for every avoided topic would make the six cards identical and
+          // the duplicate filter would drop five of them.
+          const alternative = [
+            "An evergreen reset",
+            "The five-minute audit",
+            "A smaller first version",
+            "What the boring option costs",
+            "One number to watch",
+            "The question behind the question",
+          ][index % 6];
           return {
-            title: `An evergreen reset for ${preferences.niche}`,
+            title: `${alternative} — ${preferences.niche}`,
             hook: `A broader, useful angle when the specific topic is off-limits.`,
-            angle: "Offer a safe evergreen alternative instead of repeating an avoided topic.",
+            angle: `${alternative}. Offered because the specific topic was recently shown.`,
             audienceFit: `For ${preferences.audience || "a new viewer"} who needs the basics.`,
             durationSeconds: duration,
             contentGoal: preferences.contentGoal,
