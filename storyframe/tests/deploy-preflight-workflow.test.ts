@@ -24,6 +24,7 @@ const WORKFLOW = readFileSync(join(REPO_ROOT, ".github/workflows/deploy-prefligh
 const SHA = "668c1fbf680e3270c3eea8ec01fc3eaabd46c1c9";
 const SHORT = SHA.slice(0, 7);
 const NEW_COMMIT = "a".repeat(40);
+const MERGE_SHA = "c".repeat(40);
 
 const RUNBOOK_FIXTURE = [
   "# Release runbook",
@@ -34,6 +35,24 @@ const RUNBOOK_FIXTURE = [
   "| Last deploy | `dep-recorded`, created `2026-12-04T06:25:43Z`, live `06:26:48Z` |",
   "",
 ].join("\n");
+
+const RUNBOOK_RECOVERED = RUNBOOK_FIXTURE.replace(SHA, NEW_COMMIT).replace(
+  "dep-recorded",
+  "dep-recovered",
+);
+
+/** The issue body the workflow files, marker line included. */
+function issueBody(sha: string, extra: string[] = []): string {
+  return [
+    `The post-deploy verification of \`${sha}\` failed.`,
+    "",
+    ...extra,
+    ...(extra.length > 0 ? [""] : []),
+    `<!-- post-deploy-commit: ${sha} -->`,
+  ].join("\n");
+}
+
+const BASELINE_STEP = "Record the release baseline and open the docs pull request";
 
 type WorkflowStep = {
   name: string;
@@ -113,6 +132,20 @@ function readSteps(source: string): Map<string, WorkflowStep> {
   return steps;
 }
 
+/** Read the job-level `concurrency:` block's scalar keys. */
+function readConcurrency(source: string): Record<string, string> {
+  const lines = source.split("\n");
+  const start = lines.indexOf("concurrency:");
+  if (start < 0) throw new Error("the workflow has no concurrency block");
+  const block: Record<string, string> = {};
+  for (const line of lines.slice(start + 1)) {
+    if (!line.startsWith("  ")) break;
+    const entry = /^ {2}([a-z-]+): (.+)$/.exec(line);
+    if (entry) block[entry[1]] = entry[2].trim();
+  }
+  return block;
+}
+
 type ConditionValue = string | boolean;
 
 /**
@@ -190,7 +223,8 @@ function evaluateCondition(expression: string, outcomes: Record<string, string>)
     let value = unary();
     while (peek() === "&&") {
       take("&&");
-      value = Boolean(value) && Boolean(unary());
+      const right = unary();
+      value = Boolean(value) && Boolean(right);
     }
     return value;
   }
@@ -199,7 +233,8 @@ function evaluateCondition(expression: string, outcomes: Record<string, string>)
     let value = and();
     while (peek() === "||") {
       take("||");
-      value = Boolean(value) || Boolean(and());
+      const right = and();
+      value = Boolean(value) || Boolean(right);
     }
     return value;
   }
@@ -218,7 +253,7 @@ function step(steps: Map<string, WorkflowStep>, name: string): RunnableStep {
 }
 
 /** What the `npm run check:runbook --fix` stub does. */
-type FixBehavior = "rewrite-commit-row" | "rewrite-nothing";
+type FixBehavior = "rewrite-commit-row" | "rewrite-nothing" | "miss-then-rewrite";
 
 type GuardFixture = {
   directory: string;
@@ -227,6 +262,8 @@ type GuardFixture = {
   runbook: string;
   ghLog: string;
   npmLog: string;
+  /** Every `curl` the step made, as one line of arguments each. */
+  curlLog: string;
   env: NodeJS.ProcessEnv;
 };
 
@@ -239,20 +276,56 @@ function createGuardFixture(options: {
   fix: FixBehavior;
   /** `null` removes RENDER_API_KEY, including one inherited from the host. */
   renderApiKey: string | null;
+  /** HTTP status the `curl` stub answers the deploy-list probe with. */
+  renderProbeStatus?: string;
+  /** Makes the open-issue listing report this issue for the verified commit. */
+  existingIssue?: number;
+  /** The issue body; it must contain the full SHA the issue recorded. */
+  existingIssueBody?: string;
+  /** Compare API answer for the issue SHA -> verified SHA. */
+  compareStatus?: "ahead" | "identical" | "behind" | "diverged";
+  /** Makes `gh issue close` fail, as it can when GitHub is unavailable. */
+  failIssueClose?: boolean;
 }): GuardFixture {
   const directory = mkdtempSync(join(tmpdir(), "preflight-guard-"));
   mkdirSync(join(directory, "docs/runbooks"), { recursive: true });
   mkdirSync(join(directory, "bin"));
+  mkdirSync(join(directory, "scripts"));
+  writeFileSync(
+    join(directory, "scripts/workflow-failure.sh"),
+    readFileSync(join(REPO_ROOT, "storyframe/scripts/workflow-failure.sh")),
+  );
   const runbookPath = join(directory, "docs/runbooks/release.md");
+  const recoveredRunbookPath = join(directory, "docs/runbooks/release-recovered.md");
+  const githubEnvPath = join(directory, "github.env");
   writeFileSync(runbookPath, RUNBOOK_FIXTURE);
+  writeFileSync(recoveredRunbookPath, RUNBOOK_RECOVERED);
+  writeFileSync(githubEnvPath, "");
   execFileSync("git", ["init", "-q"], { cwd: directory });
   execFileSync("git", ["config", "user.email", "preflight-test@example.com"], { cwd: directory });
   execFileSync("git", ["config", "user.name", "Preflight test"], { cwd: directory });
   execFileSync("git", ["add", "-A"], { cwd: directory });
   execFileSync("git", ["commit", "-qm", "fixture"], { cwd: directory });
+  const remote = join(directory, "remote.git");
+  execFileSync("git", ["init", "--bare", "-q", remote]);
+  execFileSync("git", ["remote", "add", "origin", remote], { cwd: directory });
 
   const ghLog = join(directory, "gh.log");
   const npmLog = join(directory, "npm.log");
+  const curlLog = join(directory, "curl.log");
+  const curl = join(directory, "bin/curl");
+  writeFileSync(
+    curl,
+    [
+      "#!/usr/bin/env bash",
+      `printf 'curl %s\\n' "$*" >> ${JSON.stringify(curlLog)}`,
+      // The baseline step only uses curl for the deploy-list probe before the
+      // retry loop, and asks for the status alone (`-o /dev/null`), so print
+      // nothing else.
+      "printf '%s\\n' \"${RENDER_PROBE_STATUS:-200}\"",
+      "",
+    ].join("\n"),
+  );
   const gh = join(directory, "bin/gh");
   writeFileSync(
     gh,
@@ -261,17 +334,53 @@ function createGuardFixture(options: {
       `printf 'gh %s\\n' "$*" >> ${JSON.stringify(ghLog)}`,
       'case "$1 $2" in',
       '  "pr list") exit 0 ;;',
-      '  "issue list") exit 0 ;;',
+      '  "pr create") echo "https://github.com/Eugene799/story-frame/pull/1"; exit 0 ;;',
+      '  "pr view")',
+      '    case "$*" in',
+      '      *"--json number"*) echo 1 ;;',
+      '      *"--json mergeStateStatus,statusCheckRollup"*) printf "CLEAN\\n" ;;',
+      '      *"--json mergeCommit"*) echo "$MERGE_SHA" ;;',
+      '      *) echo "unexpected pr view: $*" >&2; exit 99 ;;',
+      '    esac',
+      '    exit 0 ;;',
+      '  "pr merge") exit 0 ;;',
+      `  "run list") echo '[{"databaseId":1,"conclusion":"success"}]' ;;`,
+      '  "workflow run") exit 0 ;;',
       '  "issue create") exit 0 ;;',
+      '  "issue comment") exit 0 ;;',
+      '  "issue edit") exit 0 ;;',
+      '  "label create") exit 0 ;;',
+      '  "issue close") if [ "${FAIL_ISSUE_CLOSE:-}" = "1" ]; then echo "simulated close failure" >&2; exit 1; fi; exit 0 ;;',
+      '  api*)',
+      '    # Listings arrive as paginated JSON pages, as `gh api --paginate` reads',
+      '    # them; the compare API answers with a single status word.',
+      '    case "$*" in',
+      '      *"/compare/"*) echo "${COMPARE_STATUS:-ahead}" ;;',
+      '      *"/issues?state=open"*)',
+      '        if [ -n "${EXISTING_ISSUE:-}" ]; then',
+      '          short="${EXPECTED_COMMIT:0:7}"',
+      '          issue_body="${EXISTING_ISSUE_BODY:-The post-deploy verification of ${EXPECTED_COMMIT} failed.}"',
+      `          jq -cn --argjson number "$EXISTING_ISSUE" --arg title "Post-deploy verification failed for $short" --arg body "$issue_body" '[{number:$number,title:$title,body:$body}]'`,
+      '        else',
+      '          echo "[]"',
+      '        fi ;;',
+      '      *"/pulls?state=open"*) echo "[]" ;;',
+      '    esac',
+      '    exit 0 ;;',
       '  *) echo "unexpected gh call: $*" >&2; exit 99 ;;',
       "esac",
       "",
     ].join("\n"),
   );
+  const npmCount = join(directory, "npm.count");
   const npmLines = [
     "#!/usr/bin/env bash",
     `printf 'npm %s\\n' "$*" >> ${JSON.stringify(npmLog)}`,
     'if [ "$1" = "run" ] && [ "$2" = "check:runbook" ]; then',
+    '  count=0',
+    '  if [ -f "$NPM_COUNT" ]; then count="$(cat "$NPM_COUNT")"; fi',
+    '  count=$((count + 1))',
+    '  printf "%s\\n" "$count" > "$NPM_COUNT"',
   ];
   if (options.fix === "rewrite-commit-row") {
     // Reproduces `--fix` when `suggestedRows` has no deploy row to offer: the
@@ -280,9 +389,25 @@ function createGuardFixture(options: {
       `  awk -v commit="$NEW_COMMIT" '/^\\| Deployed commit \\|/ { print "| Deployed commit | \`" commit "\` |"; next } { print }' "$RUNBOOK" > "$RUNBOOK.tmp"`,
       '  mv "$RUNBOOK.tmp" "$RUNBOOK"',
     );
+  } else if (options.fix === "miss-then-rewrite") {
+    // The first lookup sees only the commit row; the retry sees the deploy that
+    // shipped it. This is the transient Render list miss that must not fail the
+    // baseline step.
+    npmLines.push(
+      '  if [ "$count" -eq 1 ]; then',
+      `    awk -v commit="$NEW_COMMIT" '/^\\| Deployed commit \\|/ { print "| Deployed commit | \`" commit "\` |"; next } { print }' "$RUNBOOK" > "$RUNBOOK.tmp"`,
+      '    mv "$RUNBOOK.tmp" "$RUNBOOK"',
+      '  else',
+      '    cp "$RUNBOOK_RECOVERED" "$RUNBOOK"',
+      '  fi',
+    );
   }
   npmLines.push(
     "  exit 0",
+    "fi",
+    'if [ "$1" = "run" ] && [ "$2" = "preflight:deploy" ]; then',
+    '  echo "preflight exploded" >&2',
+    "  exit 42",
     "fi",
     'echo "unexpected npm call: $*" >&2',
     "exit 99",
@@ -292,6 +417,7 @@ function createGuardFixture(options: {
   writeFileSync(npm, npmLines.join("\n"));
   chmodSync(gh, 0o755);
   chmodSync(npm, 0o755);
+  chmodSync(curl, 0o755);
 
   const env: NodeJS.ProcessEnv = {
     ...process.env,
@@ -305,12 +431,27 @@ function createGuardFixture(options: {
     GITHUB_RUN_ID: "1",
     BASE_BRANCH: "story-frame",
     RUNBOOK: runbookPath,
+    RUNBOOK_RECOVERED: recoveredRunbookPath,
+    GITHUB_ENV: githubEnvPath,
+    NPM_COUNT: npmCount,
+    CURL_LOG: curlLog,
+    RENDER_PROBE_STATUS: options.renderProbeStatus ?? "200",
     NEW_COMMIT,
+    MERGE_SHA,
+    BASELINE_RETRY_DELAY_SECONDS: "0",
   };
   if (options.renderApiKey === null) delete env.RENDER_API_KEY;
   else env.RENDER_API_KEY = options.renderApiKey;
+  if (options.existingIssue === undefined) delete env.EXISTING_ISSUE;
+  else env.EXISTING_ISSUE = String(options.existingIssue);
+  if (options.existingIssueBody === undefined) delete env.EXISTING_ISSUE_BODY;
+  else env.EXISTING_ISSUE_BODY = options.existingIssueBody;
+  if (options.compareStatus === undefined) delete env.COMPARE_STATUS;
+  else env.COMPARE_STATUS = options.compareStatus;
+  if (options.failIssueClose) env.FAIL_ISSUE_CLOSE = "1";
+  else delete env.FAIL_ISSUE_CLOSE;
 
-  return { directory, runbookPath, runbook: RUNBOOK_FIXTURE, ghLog, npmLog, env };
+  return { directory, runbookPath, runbook: RUNBOOK_FIXTURE, ghLog, npmLog, curlLog, env };
 }
 
 function runBaselineStep(fixture: GuardFixture, baseline: RunnableStep): { status: number | null; output: string } {
@@ -320,6 +461,20 @@ function runBaselineStep(fixture: GuardFixture, baseline: RunnableStep): { statu
     encoding: "utf8",
   });
   return { status: result.status, output: `${result.stdout ?? ""}\n${result.stderr ?? ""}` };
+}
+
+/** Read the simple KEY=VALUE entries a failed step appends to `GITHUB_ENV`. */
+function readRecordedEnv(path: string | undefined): Record<string, string> {
+  if (!path || !existsSync(path)) return {};
+  return Object.fromEntries(
+    readFileSync(path, "utf8")
+      .split("\n")
+      .filter((line) => line.includes("="))
+      .map((line) => {
+        const separator = line.indexOf("=");
+        return [line.slice(0, separator), line.slice(separator + 1)];
+      }),
+  );
 }
 
 /**
@@ -336,28 +491,41 @@ function expectRedAndIssueFiled(
   expect(baseline.continueOnError).toBe(false);
   expect(runbook.continueOnError).toBe(true);
 
-  const outcomes = { preflight: "success", runbook: "failure", baseline: "failure" };
+  const outcomes = { wait: "success", preflight: "success", runbook: "failure", baseline: "failure" };
   expect(evaluateCondition(baseline.if!, outcomes)).toBe(true);
   expect(evaluateCondition(issue.if!, outcomes)).toBe(true);
   expect(issue.run).toContain("gh issue create");
 
   const issueRun = spawnSync("bash", ["-c", issue.run], {
     cwd: fixture.directory,
-    env: { ...fixture.env, PREFLIGHT_RESULT: "success", RUNBOOK_RESULT: "failure" },
+    env: {
+      ...fixture.env,
+      ...readRecordedEnv(fixture.env.GITHUB_ENV),
+      WAIT_RESULT: "success",
+      PREFLIGHT_RESULT: "success",
+      RUNBOOK_RESULT: "failure",
+      BASELINE_RESULT: "failure",
+    },
     encoding: "utf8",
   });
   expect(issueRun.status).toBe(0);
   const ghCalls = readFileSync(fixture.ghLog, "utf8");
   expect(ghCalls).toContain("gh issue create");
   expect(ghCalls).toContain(`Post-deploy verification failed for ${SHORT}`);
-  expect(ghCalls).toContain("Release runbook check: failure");
+  expect(ghCalls).toContain(`Failed step: ${BASELINE_STEP}`);
+  expect(ghCalls).toContain("- Annotation: ");
+  expect(ghCalls).toContain("Step results: wait=success, preflight=success, runbook=failure, baseline=failure");
+  expect(ghCalls).toContain("--label post-deploy");
+  expect(ghCalls).toContain(`<!-- post-deploy-commit: ${SHA} -->`);
 }
 
 describe("deploy preflight baseline guard", () => {
   const steps = readSteps(WORKFLOW);
   const baseline = step(steps, "Record the release baseline and open the docs pull request");
+  const preflight = step(steps, "Run the deploy preflight");
   const runbook = step(steps, "Check the release runbook against the live deploy");
   const issue = step(steps, "File an issue instead of failing silently");
+  const close = step(steps, "Close the post-deploy failure issues after a passing run");
 
   it("fails the run and files the issue when no deploy shipped the live commit", () => {
     const fixture = createGuardFixture({ fix: "rewrite-commit-row", renderApiKey: "test-render-key" });
@@ -373,6 +541,405 @@ describe("deploy preflight baseline guard", () => {
     expect(rewritten).toContain("| Last deploy | `dep-recorded`");
 
     expectRedAndIssueFiled(fixture, baseline, runbook, issue);
+    expect(readFileSync(fixture.ghLog, "utf8")).toContain(
+      "The `Last deploy` row was not rewritten after 5 attempts",
+    );
+  });
+
+  it("closes the issue once the baseline pull request merges", () => {
+    const fixture = createGuardFixture({
+      fix: "miss-then-rewrite",
+      renderApiKey: "test-render-key",
+      existingIssue: 71,
+      existingIssueBody: issueBody(SHA),
+      compareStatus: "identical",
+    });
+    const baselineRun = runBaselineStep(fixture, baseline);
+    expect(baselineRun.status).toBe(0);
+
+    expect(
+      evaluateCondition(close.if!, {
+        wait: "success",
+        preflight: "success",
+        runbook: "failure",
+        baseline: "success",
+      }),
+    ).toBe(true);
+
+    const closeRun = spawnSync("bash", ["-c", close.run], {
+      cwd: fixture.directory,
+      env: fixture.env,
+      encoding: "utf8",
+    });
+    expect(closeRun.status).toBe(0);
+    const ghCalls = readFileSync(fixture.ghLog, "utf8");
+    expect(ghCalls).toContain("gh issue close 71");
+    expect(ghCalls).toContain("Closed automatically");
+  });
+
+  it("closes the issue after a later run passes", () => {
+    const fixture = createGuardFixture({
+      fix: "rewrite-nothing",
+      renderApiKey: "test-render-key",
+      existingIssue: 72,
+      existingIssueBody: issueBody("1111111111111111111111111111111111111111"),
+      compareStatus: "ahead",
+    });
+
+    expect(
+      evaluateCondition(close.if!, {
+        wait: "success",
+        preflight: "success",
+        runbook: "success",
+        baseline: "skipped",
+      }),
+    ).toBe(true);
+
+    const closeRun = spawnSync("bash", ["-c", close.run], {
+      cwd: fixture.directory,
+      env: fixture.env,
+      encoding: "utf8",
+    });
+    expect(closeRun.status).toBe(0);
+    expect(readFileSync(fixture.ghLog, "utf8")).toContain("gh issue close 72");
+  });
+
+  it("does not close a newer issue from a passing older run", () => {
+    const newer = "d".repeat(40);
+    const fixture = createGuardFixture({
+      fix: "rewrite-nothing",
+      renderApiKey: "test-render-key",
+      existingIssue: 73,
+      existingIssueBody: issueBody(newer),
+      compareStatus: "behind",
+    });
+
+    expect(
+      evaluateCondition(close.if!, {
+        wait: "success",
+        preflight: "success",
+        runbook: "success",
+        baseline: "skipped",
+      }),
+    ).toBe(true);
+
+    const closeRun = spawnSync("bash", ["-c", close.run], {
+      cwd: fixture.directory,
+      env: fixture.env,
+      encoding: "utf8",
+    });
+    expect(closeRun.status).toBe(0);
+    expect(closeRun.stdout).toContain("newer commit");
+
+    const ghCalls = readFileSync(fixture.ghLog, "utf8");
+    expect(ghCalls).toContain(
+      `gh api repos/Eugene799/story-frame/compare/${newer}...${SHA}`,
+    );
+    expect(ghCalls).not.toContain("gh issue close 73");
+  });
+
+  it("treats a multi-line issue body as one record", () => {
+    // The issue this workflow files is a multi-line report. A tab-separated
+    // loop that reads the raw body turns every line after the first into
+    // another issue, so the body has to arrive as one field.
+    const body = [
+      `The post-deploy verification of \`${SHA}\` failed.`,
+      "",
+      "- Run: https://github.com/Eugene799/story-frame/actions/runs/123456",
+      "- Failed step: Run the deploy preflight",
+      "- Annotation: The deploy preflight failed (exit 1); inspect the uploaded preflight.log.",
+      "- Step results: wait=success, preflight=failure, runbook=skipped, baseline=skipped",
+      "",
+      "The commit is still live: the preflight verifies a deploy, it does not gate one.",
+      "",
+      `<!-- post-deploy-commit: ${SHA} -->`,
+    ].join("\n");
+    const fixture = createGuardFixture({
+      fix: "rewrite-nothing",
+      renderApiKey: "test-render-key",
+      existingIssue: 75,
+      existingIssueBody: body,
+      compareStatus: "identical",
+    });
+
+    const closeRun = spawnSync("bash", ["-c", close.run], {
+      cwd: fixture.directory,
+      env: fixture.env,
+      encoding: "utf8",
+    });
+
+    expect(closeRun.status).toBe(0);
+    expect(closeRun.stdout).toContain("Closed issue #75");
+    // No line of the body may be mistaken for an issue of its own.
+    expect(closeRun.stdout).not.toContain("does not name a commit");
+    expect(closeRun.stdout).not.toContain("Could not determine");
+
+    const ghCalls = readFileSync(fixture.ghLog, "utf8").trim().split("\n");
+    const compares = ghCalls.filter((call) => call.includes("/compare/"));
+    expect(compares).toHaveLength(1);
+    expect(compares[0]).toContain(`/compare/${SHA}...${SHA}`);
+    const closes = ghCalls.filter((call) => call.startsWith("gh issue close"));
+    expect(closes).toHaveLength(1);
+    expect(closes[0]).toContain("gh issue close 75");
+  });
+
+  it("closes on the marker line, not the first commit-like hex in the prose", () => {
+    // The body's prose also names other SHAs (a related commit, a run URL).
+    // Parsing the first 40-hex string in it can close the wrong issue.
+    const decoy = "e".repeat(40);
+    const body = [
+      `A related deploy ${decoy} is not the commit this issue reports.`,
+      "",
+      `The post-deploy verification of \`${SHA}\` failed.`,
+      "",
+      `<!-- post-deploy-commit: ${SHA} -->`,
+    ].join("\n");
+    const fixture = createGuardFixture({
+      fix: "rewrite-nothing",
+      renderApiKey: "test-render-key",
+      existingIssue: 78,
+      existingIssueBody: body,
+      compareStatus: "identical",
+    });
+
+    const closeRun = spawnSync("bash", ["-c", close.run], {
+      cwd: fixture.directory,
+      env: fixture.env,
+      encoding: "utf8",
+    });
+    expect(closeRun.status).toBe(0);
+
+    const ghCalls = readFileSync(fixture.ghLog, "utf8");
+    expect(ghCalls).toContain(`gh api repos/Eugene799/story-frame/compare/${SHA}...${SHA}`);
+    expect(ghCalls).not.toContain(decoy);
+    expect(ghCalls).toContain("gh issue close 78");
+  });
+
+  it("does not close an issue that carries no commit marker", () => {
+    const fixture = createGuardFixture({
+      fix: "rewrite-nothing",
+      renderApiKey: "test-render-key",
+      existingIssue: 79,
+      existingIssueBody: `The post-deploy verification of ${SHA} failed.`,
+      compareStatus: "ahead",
+    });
+
+    const closeRun = spawnSync("bash", ["-c", close.run], {
+      cwd: fixture.directory,
+      env: fixture.env,
+      encoding: "utf8",
+    });
+    expect(closeRun.status).toBe(0);
+    expect(closeRun.stdout).toContain("has no post-deploy commit marker");
+    expect(readFileSync(fixture.ghLog, "utf8")).not.toContain("gh issue close 79");
+  });
+
+  it("labels the issue it files and the one it comments on", () => {
+    const created = createGuardFixture({ fix: "rewrite-nothing", renderApiKey: "test-render-key" });
+    const createdRun = spawnSync("bash", ["-c", issue.run], {
+      cwd: created.directory,
+      env: {
+        ...created.env,
+        WAIT_RESULT: "success",
+        PREFLIGHT_RESULT: "failure",
+        RUNBOOK_RESULT: "skipped",
+        BASELINE_RESULT: "skipped",
+      },
+      encoding: "utf8",
+    });
+    expect(createdRun.status).toBe(0);
+    expect(readFileSync(created.ghLog, "utf8")).toContain("gh issue create");
+    expect(readFileSync(created.ghLog, "utf8")).toContain("--label post-deploy");
+
+    const commented = createGuardFixture({
+      fix: "rewrite-nothing",
+      renderApiKey: "test-render-key",
+      existingIssue: 77,
+    });
+    const commentedRun = spawnSync("bash", ["-c", issue.run], {
+      cwd: commented.directory,
+      env: {
+        ...commented.env,
+        WAIT_RESULT: "success",
+        PREFLIGHT_RESULT: "failure",
+        RUNBOOK_RESULT: "skipped",
+        BASELINE_RESULT: "skipped",
+      },
+      encoding: "utf8",
+    });
+    expect(commentedRun.status).toBe(0);
+    const commentedCalls = readFileSync(commented.ghLog, "utf8");
+    expect(commentedCalls).toContain("gh issue comment 77");
+    expect(commentedCalls).toContain("gh issue edit 77 --add-label post-deploy");
+    expect(commentedCalls).not.toContain("gh issue create");
+  });
+
+  it("pages through the open issues and pull requests instead of stopping at 100", () => {
+    // A listing capped at 100 silently skips the rest: a baseline pull request
+    // or a failure issue past the first page would never be handled.
+    const fixture = createGuardFixture({
+      fix: "miss-then-rewrite",
+      renderApiKey: "test-render-key",
+      existingIssue: 80,
+      existingIssueBody: issueBody(SHA),
+      compareStatus: "ahead",
+    });
+    expect(runBaselineStep(fixture, baseline).status).toBe(0);
+
+    const closeRun = spawnSync("bash", ["-c", close.run], {
+      cwd: fixture.directory,
+      env: fixture.env,
+      encoding: "utf8",
+    });
+    expect(closeRun.status).toBe(0);
+
+    const ghCalls = readFileSync(fixture.ghLog, "utf8").trim().split("\n");
+    expect(ghCalls).toContain(
+      "gh api --paginate repos/Eugene799/story-frame/issues?state=open&per_page=100",
+    );
+    expect(ghCalls).toContain(
+      "gh api --paginate repos/Eugene799/story-frame/pulls?state=open&per_page=100",
+    );
+    expect(ghCalls.some((call) => call.startsWith("gh issue list"))).toBe(false);
+    expect(ghCalls.some((call) => call.startsWith("gh pr list --state open"))).toBe(false);
+  });
+
+  it("warns but keeps the passing run green when closing an issue fails", () => {
+    const fixture = createGuardFixture({
+      fix: "rewrite-nothing",
+      renderApiKey: "test-render-key",
+      existingIssue: 74,
+      existingIssueBody: issueBody(SHA),
+      compareStatus: "ahead",
+      failIssueClose: true,
+    });
+
+    const closeRun = spawnSync("bash", ["-c", close.run], {
+      cwd: fixture.directory,
+      env: fixture.env,
+      encoding: "utf8",
+    });
+    expect(closeRun.status).toBe(0);
+    expect(closeRun.stdout).toContain("Could not close issue #74");
+    expect(readFileSync(fixture.ghLog, "utf8")).toContain("gh issue close 74");
+  });
+
+  it("records a failing deploy preflight before the runner's -e shell exits", () => {
+    const fixture = createGuardFixture({
+      fix: "rewrite-nothing",
+      renderApiKey: "test-render-key",
+    });
+    const result = spawnSync("bash", ["-e", "-c", preflight.run], {
+      cwd: fixture.directory,
+      env: fixture.env,
+      encoding: "utf8",
+    });
+
+    expect(result.status).toBe(1);
+    expect(`${result.stdout}${result.stderr}`).toContain("The deploy preflight failed (exit 42)");
+    expect(readRecordedEnv(fixture.env.GITHUB_ENV)).toMatchObject({
+      POST_DEPLOY_FAILED_STEP: "Run the deploy preflight",
+      POST_DEPLOY_ANNOTATION:
+        "The deploy preflight failed (exit 42); inspect the uploaded preflight.log.",
+    });
+    expect(readFileSync(fixture.npmLog, "utf8")).toContain("preflight:deploy");
+
+    const outcomes = {
+      wait: "success",
+      preflight: "failure",
+      runbook: "skipped",
+      baseline: "skipped",
+    };
+    expect(evaluateCondition(issue.if!, outcomes)).toBe(true);
+    const issueRun = spawnSync("bash", ["-c", issue.run], {
+      cwd: fixture.directory,
+      env: {
+        ...fixture.env,
+        ...readRecordedEnv(fixture.env.GITHUB_ENV),
+        WAIT_RESULT: "success",
+        PREFLIGHT_RESULT: "failure",
+        RUNBOOK_RESULT: "skipped",
+        BASELINE_RESULT: "skipped",
+      },
+      encoding: "utf8",
+    });
+    expect(issueRun.status).toBe(0);
+    const ghCalls = readFileSync(fixture.ghLog, "utf8");
+    expect(ghCalls).toContain("Failed step: Run the deploy preflight");
+    expect(ghCalls).toContain("The deploy preflight failed (exit 42)");
+  });
+
+  it("retries a transient deploy-list miss before opening the pull request", () => {
+    const fixture = createGuardFixture({
+      fix: "miss-then-rewrite",
+      renderApiKey: "test-render-key",
+    });
+    const { status, output } = runBaselineStep(fixture, baseline);
+
+    expect(status).toBe(0);
+    expect(output).toContain("retrying the baseline lookup");
+    expect(output).not.toContain("no deploy that shipped the live commit could be named");
+
+    const npmCalls = readFileSync(fixture.npmLog, "utf8").trim().split("\n");
+    expect(npmCalls).toHaveLength(2);
+    expect(readFileSync(fixture.runbookPath, "utf8")).toContain("| Last deploy | `dep-recovered`");
+
+    const ghCalls = readFileSync(fixture.ghLog, "utf8");
+    expect(ghCalls).toContain("gh pr create");
+    expect(ghCalls).toContain("gh pr merge");
+  });
+
+  it("queues a duplicate run instead of cancelling a baseline merge in flight", () => {
+    // Cancelling a run that is between `gh pr create` and `gh pr merge` leaves
+    // an open baseline pull request, no issue and no warning.
+    const concurrency = readConcurrency(WORKFLOW);
+    expect(concurrency["cancel-in-progress"]).toBe("false");
+    expect(concurrency.group).toBe(
+      "deploy-preflight-${{ github.event.workflow_run.head_sha || inputs.commit }}",
+    );
+  });
+
+  it("reports a revoked RENDER_API_KEY instead of retrying the deploy list", () => {
+    // A 401 means the key cannot read the deploys at all. Without the probe the
+    // retry loop spends every attempt and the run fails with the lag message,
+    // which points at Render rather than at the key.
+    const fixture = createGuardFixture({
+      fix: "miss-then-rewrite",
+      renderApiKey: "revoked-key",
+      renderProbeStatus: "401",
+    });
+    const { status, output } = runBaselineStep(fixture, baseline);
+
+    expect(status).toBe(1);
+    expect(output).toContain("cannot read the deploys for srv-test (HTTP 401)");
+    expect(output).toContain("revoked, or it does not grant access to that service");
+    // The lag message must not be what fired, and no attempt may be spent.
+    expect(output).not.toContain("no deploy that shipped the live commit");
+    expect(existsSync(fixture.npmLog)).toBe(false);
+
+    // The probe is authenticated and asks for a single deploy.
+    const curlCalls = readFileSync(fixture.curlLog, "utf8");
+    expect(curlCalls).toContain("authorization: Bearer revoked-key");
+    expect(curlCalls).toContain("/deploys?limit=1");
+
+    expectRedAndIssueFiled(fixture, baseline, runbook, issue);
+  });
+
+  it("keeps going when the deploy-list probe is briefly unavailable", () => {
+    // A 503 is the transient case the retry loop exists for; it must warn, not
+    // fail the release before the loop has tried.
+    const fixture = createGuardFixture({
+      fix: "miss-then-rewrite",
+      renderApiKey: "test-render-key",
+      renderProbeStatus: "503",
+    });
+    const { status, output } = runBaselineStep(fixture, baseline);
+
+    expect(status).toBe(0);
+    expect(output).toContain("Could not confirm RENDER_API_KEY can read the deploys");
+    expect(output).toContain("HTTP 503");
+    expect(output).toContain("retrying the baseline lookup");
+    expect(readFileSync(fixture.runbookPath, "utf8")).toContain("| Last deploy | `dep-recovered`");
   });
 
   it("fails the run and files the issue when --fix rewrites nothing", () => {
@@ -417,9 +984,18 @@ describe("deploy preflight baseline guard", () => {
   it("keeps the issue step off when the baseline step handled the stale record", () => {
     expect(
       evaluateCondition(issue.if!, {
+        wait: "success",
         preflight: "success",
         runbook: "failure",
         baseline: "success",
+      }),
+    ).toBe(false);
+    expect(
+      evaluateCondition(close.if!, {
+        wait: "success",
+        preflight: "success",
+        runbook: "failure",
+        baseline: "failure",
       }),
     ).toBe(false);
     // A passing runbook check also leaves the baseline step unselected.
