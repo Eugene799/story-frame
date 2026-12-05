@@ -307,7 +307,8 @@ export interface Publication {
   providerPostId: string | null;
   providerUrl: string | null;
   confirmedAt: string | null;
-  demo: true;
+  /** False only for a publication confirmed by a live provider. */
+  demo: boolean;
 }
 
 export interface AnalyticsObservation {

@@ -63,6 +63,7 @@ import {
   type LongFormProduction,
 } from "./longform";
 import type { StudioKind, StudioRow, StudioStore } from "./studio-store";
+import type { VideoExportService } from "./video-exports";
 import type { ProjectAccessContext, ProjectAccessResolver } from "./project-access";
 import type { IdeaDraft, StudioEvidenceMode, StudioProviders } from "./fake-studio";
 
@@ -327,6 +328,11 @@ export interface BackupMediaAdapter {
   ): Promise<string>;
 }
 
+export interface StudioPublicationDeps {
+  videoExports: Pick<VideoExportService, "list" | "playback">;
+  accessToken(ownerId: string): Promise<string>;
+}
+
 export interface BackupImportResult {
   project: ProjectRecord;
   warnings: string[];
@@ -460,6 +466,8 @@ export function createStudioService(input: {
   backupMedia?: BackupMediaAdapter;
   /** Bounds the whole JSON envelope; import refuses anything larger. */
   backupMaxBytes?: number;
+  /** Render lookup and channel token used only when the publisher is live. */
+  publication?: StudioPublicationDeps;
   now?: () => number;
 }): StudioService {
   const now = input.now ?? (() => Date.now());
@@ -2533,7 +2541,7 @@ async function recentIdeaSignatures(
       providerPostId: typeof data.providerPostId === "string" ? data.providerPostId : null,
       providerUrl: typeof data.providerUrl === "string" ? data.providerUrl : null,
       confirmedAt: typeof data.confirmedAt === "string" ? data.confirmedAt : null,
-      demo: true,
+      demo: data.demo !== false,
     };
   }
 
@@ -2565,6 +2573,7 @@ async function recentIdeaSignatures(
       providerPostId: null,
       providerUrl: null,
       confirmedAt: null,
+      demo: true,
     });
     return publicationFrom(row);
   }
@@ -2592,30 +2601,64 @@ async function recentIdeaSignatures(
     }
     const account = await input.store.get(actorId, "publish_account", String(row.data.accountId));
     if (!account) throw new ApiError(404, "PUBLISHING_ACCOUNT_NOT_FOUND", "The connected account no longer exists.");
+    const live = input.providers.publishMode === "youtube";
+    let videoUrl: string | null = null;
+    let accessToken: string | null = null;
+    if (live) {
+      if (!input.publication) {
+        throw new ApiError(503, "PUBLISHING_NOT_CONFIGURED", "Live YouTube publishing is not configured.");
+      }
+      // Check the channel before looking for a render: without an authorized
+      // channel there is nothing an upload could do with the playback URL.
+      accessToken = await input.publication.accessToken(access.ownerId);
+      if (!accessToken.trim()) {
+        throw new ApiError(409, "YOUTUBE_NOT_CONNECTED", "Connect a YouTube channel before publishing.");
+      }
+      const { exports } = await input.publication.videoExports.list(access.ownerId, projectId);
+      const newestReady = exports
+        .filter((item) => item.status === "ready")
+        .sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt))[0];
+      if (!newestReady) {
+        throw new ApiError(409, "PUBLICATION_RENDER_REQUIRED", "Render and finish a video before publishing to YouTube.");
+      }
+      videoUrl = (await input.publication.videoExports.playback(access.ownerId, projectId, newestReady.id)).url;
+    }
+    let providerSettled = false;
     try {
       const published = await input.providers.publish({
         accountRef: String(account.data.accountRef),
         title: String(row.data.title),
         description: String(row.data.description ?? ""),
-        visibility: String(row.data.visibility),
+        visibility: oneOf(row.data.visibility, "publication.visibility", ["private", "unlisted", "public"] as const),
         scheduledAt: String(row.data.scheduledAt),
         timezone: String(row.data.timezone),
         fingerprint: current,
+        videoUrl,
+        accessToken,
       });
+      providerSettled = true;
       const updated = await input.store.update(actorId, "publication", row.id, {
         ...row.data,
         status: "published",
         providerPostId: published.postId,
         providerUrl: published.url,
         confirmedAt: stamp(),
+        demo: !live,
       }, row.version);
       return publicationFrom(updated);
-    } catch {
+    } catch (error) {
+      // A refusal before any provider upload is safe to retry and must not
+      // poison the draft. Only an ambiguous outcome or a post-upload write
+      // failure needs reconciliation.
+      if (!providerSettled && error instanceof ApiError && error.code !== "PUBLICATION_AMBIGUOUS") {
+        throw error;
+      }
       await input.store.update(actorId, "publication", row.id, {
         ...row.data,
         status: "ambiguous",
       }, row.version).catch(() => undefined);
-      throw new ApiError(502, "PUBLICATION_AMBIGUOUS", "The fake provider did not confirm the publication; reconcile before retrying.");
+      if (error instanceof ApiError && error.code === "PUBLICATION_AMBIGUOUS") throw error;
+      throw new ApiError(502, "PUBLICATION_AMBIGUOUS", "The publishing provider did not confirm the publication; reconcile before retrying.");
     }
   }
 

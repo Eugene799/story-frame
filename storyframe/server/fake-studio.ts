@@ -25,6 +25,21 @@ export interface IdeaDraft {
 }
 
 export type StudioEvidenceMode = "demo" | "youtube";
+export type StudioPublishMode = "demo" | "youtube";
+
+export interface StudioPublishInput {
+  accountRef: string;
+  title: string;
+  description: string;
+  visibility: "private" | "unlisted" | "public";
+  scheduledAt: string;
+  timezone: string;
+  fingerprint: string;
+  /** Signed MP4 playback URL for a finished render, when publishing live. */
+  videoUrl: string | null;
+  /** The owner's authorized YouTube access token, when publishing live. */
+  accessToken: string | null;
+}
 
 export interface StudioProviders {
   readonly name: "fake";
@@ -33,6 +48,8 @@ export interface StudioProviders {
   readonly evidenceMode: StudioEvidenceMode;
   /** Which idea source wrote the cards this bundle returns. */
   readonly ideaMode: "demo" | "ollama";
+  /** Which publisher confirms a publication: the local fake or YouTube. */
+  readonly publishMode: StudioPublishMode;
   evidence(ownerId: string, preferences: DiscoveryPreferences, now: number): Promise<DiscoveryEvidence[]>;
   refreshEvidence(
     ownerId: string,
@@ -61,15 +78,7 @@ export interface StudioProviders {
     timingSeconds: number;
     translator: "fake";
   }>;
-  publish(input: {
-    accountRef: string;
-    title: string;
-    description: string;
-    visibility: string;
-    scheduledAt: string;
-    timezone: string;
-    fingerprint: string;
-  }): Promise<{ postId: string; url: string }>;
+  publish(input: StudioPublishInput): Promise<{ postId: string; url: string }>;
   analytics(postId: string, now: number): Promise<AnalyticsObservation[]>;
 }
 
@@ -129,6 +138,7 @@ export function createFakeStudioProviders(): StudioProviders {
     translator: "fake",
     evidenceMode: "demo",
     ideaMode: "demo",
+    publishMode: "demo",
 
     async evidence(_ownerId, preferences, now) {
       return fakeEvidence(preferences, now);
