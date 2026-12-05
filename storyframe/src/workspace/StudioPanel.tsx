@@ -111,6 +111,14 @@ function refreshBlocked(discovery: DiscoveryStateResponse): boolean {
   return discovery.account.nextBatchAt !== null && Date.parse(discovery.account.nextBatchAt) > Date.now();
 }
 
+/**
+ * A new batch built from stored evidence makes no provider call, so only the
+ * fallback search (no saved batch) is gated by the discovery quota.
+ */
+function ideasBlocked(discovery: DiscoveryStateResponse): boolean {
+  return discovery.savedBatch ? false : refreshBlocked(discovery);
+}
+
 function accountText(account: DiscoveryAccountView): string {
   const next =
     account.nextBatchAt === null
@@ -313,7 +321,7 @@ export function StudioPanel({ getAccessToken, onBusyChange, onProjectCreated }: 
       // the read-only state and leave generation to the explicit action.
       await loadDiscovery();
       setEditingPreferences(false);
-      setNotice("Preferences saved. No batch was generated; use Generate new ideas when ready.");
+      setNotice("Preferences saved. No batch was generated; use New ideas when ready.");
     });
   }
 
@@ -325,12 +333,16 @@ export function StudioPanel({ getAccessToken, onBusyChange, onProjectCreated }: 
     });
   }
 
-  async function refreshCards() {
+  async function refreshCards(action: "ideas" | "evidence") {
     await withBusy(async () => {
       const token = await getAccessToken();
-      const state = await refreshDiscovery(token, format);
+      const state = await refreshDiscovery(token, format, action);
       setDiscovery(state);
-      setNotice("New ideas generated from the same evidence. Saved ideas remain in your account.");
+      setNotice(
+        action === "ideas"
+          ? "New ideas generated from the saved trend data. The sources are unchanged; use Update trend data to re-read them."
+          : `Trend data updated from ${state.evidence.length} saved source${state.evidence.length === 1 ? "" : "s"}. Your cards are unchanged; use New ideas to build the next batch.`,
+      );
     });
   }
 
@@ -756,14 +768,24 @@ export function StudioPanel({ getAccessToken, onBusyChange, onProjectCreated }: 
               {editingPreferences ? "Hide preferences" : "Edit preferences"}
             </button>
             {discovery?.preferences && !editingPreferences && (
-              <button
-                type="button"
-                className="button-secondary button-small"
-                onClick={() => void refreshCards()}
-                disabled={busy || (discovery ? refreshBlocked(discovery) : false)}
-              >
-                Generate new ideas
-              </button>
+              <>
+                <button
+                  type="button"
+                  className="button-secondary button-small"
+                  onClick={() => void refreshCards("ideas")}
+                  disabled={busy || (discovery ? ideasBlocked(discovery) : false)}
+                >
+                  New ideas
+                </button>
+                <button
+                  type="button"
+                  className="button-secondary button-small"
+                  onClick={() => void refreshCards("evidence")}
+                  disabled={busy || (discovery ? refreshBlocked(discovery) : false)}
+                >
+                  Update trend data
+                </button>
+              </>
             )}
             <button type="button" className="button-secondary button-small" onClick={() => void loadSaved()} disabled={busy}>
               Saved ideas
@@ -923,8 +945,8 @@ export function StudioPanel({ getAccessToken, onBusyChange, onProjectCreated }: 
           {!discovery?.needsPreferences && discovery?.ideas.length === 0 && (
             <p className="empty-state">
               {discovery.needsBatch
-                ? "No batch is ready. Use Generate new ideas when you are ready to spend quota."
-                : "No cards in this batch. Generate new ideas or change preferences."}
+                ? "No batch is ready. Use New ideas when you are ready to spend quota."
+                : "No cards in this batch. Use New ideas or change preferences."}
             </p>
           )}
 

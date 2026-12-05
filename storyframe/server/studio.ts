@@ -297,11 +297,21 @@ export type InvitationActor = {
   emailVerified?: boolean;
 };
 
+export type DiscoveryRefreshAction = "all" | "ideas" | "evidence";
+
+export function isDiscoveryRefreshAction(value: unknown): value is DiscoveryRefreshAction {
+  return value === "all" || value === "ideas" || value === "evidence";
+}
+
 export interface StudioService {
   preferences(ownerId: string): Promise<DiscoveryPreferences | null>;
   putPreferences(ownerId: string, input: unknown): Promise<DiscoveryPreferences>;
   discover(ownerId: string, format: DiscoveryFormat): Promise<DiscoveryStateResponse>;
-  refresh(ownerId: string, format: DiscoveryFormat): Promise<DiscoveryStateResponse>;
+  refresh(
+    ownerId: string,
+    format: DiscoveryFormat,
+    action?: DiscoveryRefreshAction,
+  ): Promise<DiscoveryStateResponse>;
   savedIdeas(ownerId: string): Promise<DiscoveryIdea[]>;
   feedback(ownerId: string, ideaId: string, input: unknown): Promise<DiscoveryIdea>;
   replaceIdea(ownerId: string, ideaId: string): Promise<DiscoveryIdea>;
@@ -573,6 +583,36 @@ export function createStudioService(input: {
     return evidence;
   }
 
+/** A title compared without case, accents, punctuation, or spacing noise. */
+function normalizeIdeaTitle(value: string): string {
+  return value
+    .toLowerCase()
+    .normalize("NFKD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .replace(/[^a-z0-9]+/g, " ")
+    .trim();
+}
+
+/**
+ * Raw titles from the newest two batches. Dedupe is a window, not all
+ * history: a title may return much later, but never straight after it was
+ * shown.
+ */
+async function recentIdeaTitles(ownerId: string): Promise<string[]> {
+  const batches = (await list(ownerId, "idea_batch"))
+    .slice()
+    .sort((a, b) => String(b.data.createdAt ?? "").localeCompare(String(a.data.createdAt ?? "")))
+    .slice(0, 2);
+  if (batches.length === 0) return [];
+  const wanted = new Set(
+    batches.map((row) => (typeof row.data.id === "string" ? row.data.id : row.id)),
+  );
+  return (await list(ownerId, "idea"))
+    .filter((row) => wanted.has(String(row.data.batchId ?? "")))
+    .map((row) => (typeof row.data.title === "string" ? row.data.title : ""))
+    .filter((title) => title.length > 0);
+}
+
   async function createIdeaBatch(
     ownerId: string,
     preferences: DiscoveryPreferences,
@@ -588,13 +628,32 @@ export function createStudioService(input: {
     }
     const preferencesFingerprint = discoveryPreferencesFingerprint(preferences);
     const batchId = randomUUID();
+    // A new batch must not hand back the cards the account just saw. The
+    // provider receives the recent titles as avoided topics, and its output
+    // is filtered again on a normalized title so case, punctuation, or
+    // spacing cannot slip a repeat through.
+    const recent = await recentIdeaTitles(ownerId);
     const drafts = await input.providers.ideas({
       preferences,
       evidence,
       format,
       count: 6,
-      avoid: preferences.avoidTopics,
+      avoid: [...new Set([...preferences.avoidTopics, ...recent])].slice(0, 40),
     });
+    const seen = new Set(recent.map(normalizeIdeaTitle));
+    const distinct = drafts.filter((draft) => {
+      const key = normalizeIdeaTitle(draft.title);
+      if (key.length === 0 || seen.has(key)) return false;
+      seen.add(key);
+      return true;
+    });
+    if (distinct.length === 0) {
+      throw new ApiError(
+        409,
+        "DISCOVERY_IDEAS_REPEATED",
+        "Every generated idea repeated a title from the last two batches, so no new batch was saved. Update the trend data or change the niche, then generate again.",
+      );
+    }
     await input.store.create(ownerId, "idea_batch", batchId, {
       id: batchId,
       format,
@@ -602,7 +661,7 @@ export function createStudioService(input: {
       createdAt: stamp(),
       stale: false,
     });
-    return { ideas: await storeIdeas(ownerId, { id: batchId, format }, drafts), evidence };
+    return { ideas: await storeIdeas(ownerId, { id: batchId, format }, distinct), evidence };
   }
 
   async function generateBatch(ownerId: string, preferences: DiscoveryPreferences, format: DiscoveryFormat): Promise<{
@@ -704,77 +763,102 @@ export function createStudioService(input: {
     };
   }
 
-  async function refresh(ownerId: string, format: DiscoveryFormat): Promise<DiscoveryStateResponse> {
+  async function refresh(
+    ownerId: string,
+    format: DiscoveryFormat,
+    action: DiscoveryRefreshAction = "all",
+  ): Promise<DiscoveryStateResponse> {
     const preferences = await currentPreferences(ownerId);
     if (!preferences) throw new ApiError(400, "DISCOVERY_PREFERENCES_REQUIRED", "Set preferences before generating ideas.");
     const current = await currentBatch(ownerId, preferences, format);
-    let generated: { ideas: DiscoveryIdea[]; evidence: DiscoveryEvidence[] };
-    if (current) {
-      // The current batch already has the video ids. Re-read those ids with one
-      // videos.list call instead of spending another search, then generate the
-      // next set of cards from the refreshed evidence.
-      const batchId = typeof current.data.id === "string" ? current.data.id : current.id;
-      const ideas = await ideasFor(ownerId, batchId);
-      const ids = [...new Set(ideas.flatMap((idea) => idea.evidenceIds))];
-      const storedMode = await storedEvidenceMode(ownerId, ids);
-      const canReuseSaved =
-        ideas.length > 0 &&
-        ids.length > 0 &&
-        storedMode === input.providers.evidenceMode;
-      if (canReuseSaved) {
-        const at = now();
-        const evidenceDrafts = await input.providers.refreshEvidence(ownerId, ids, preferences, at);
-        const evidence = await storeEvidence(ownerId, evidenceDrafts, at, true);
-        if (evidence.length > 0) {
-          generated = await createIdeaBatch(ownerId, preferences, format, evidence);
-          // Keep the old cards saved but stop presenting their batch as current.
-          // A concurrent refresh may already have done this; either way the new
-          // batch is the newest record and becomes current.
-          await input.store
-            .update(ownerId, "idea_batch", current.id, { ...current.data, stale: true }, current.version)
-            .catch(() => undefined);
-          return {
-            ok: true,
-            demo: isDemoBatch(generated.ideas, generated.evidence),
-            preferences,
-            format,
-            ideas: generated.ideas,
-            evidence: generated.evidence,
-            needsPreferences: false,
-            needsBatch: false,
-            savedBatch: evidenceModeOf(generated.evidence) === input.providers.evidenceMode,
-            staleBatch: true,
-            account: await accountView(ownerId),
-            quota: await quotaView(),
-          };
-        }
-        // The saved videos are gone or private. Fall through to a new search
-        // rather than persisting an empty evidence batch.
-      }
-    }
+    const currentBatchId = current
+      ? typeof current.data.id === "string"
+        ? current.data.id
+        : current.id
+      : null;
+    const currentIdeas = currentBatchId ? await ideasFor(ownerId, currentBatchId) : [];
+    const savedIds = [...new Set(currentIdeas.flatMap((idea) => idea.evidenceIds))];
+    const storedMode = savedIds.length > 0 ? await storedEvidenceMode(ownerId, savedIds) : null;
+    // A saved-id refresh is only valid for evidence this bundle can re-read:
+    // the ids came from the same provider mode the deployment now runs.
+    const canReuseSaved =
+      currentIdeas.length > 0 &&
+      savedIds.length > 0 &&
+      storedMode === input.providers.evidenceMode;
 
-    // No saved batch exists (or it has no saved ids), so this is a new batch and
-    // must use search. The live provider counts it against the batch cap.
-    generated = await generateBatch(ownerId, preferences, format);
-    if (current) {
+    const state = async (
+      ideas: DiscoveryIdea[],
+      evidence: DiscoveryEvidence[],
+      staleBatch: boolean,
+    ): Promise<DiscoveryStateResponse> => ({
+      ok: true,
+      demo: isDemoBatch(ideas, evidence),
+      preferences,
+      format,
+      ideas,
+      evidence,
+      needsPreferences: false,
+      needsBatch: false,
+      savedBatch: evidenceModeOf(evidence) === input.providers.evidenceMode,
+      staleBatch,
+      account: await accountView(ownerId),
+      quota: await quotaView(),
+    });
+    const retireCurrent = async (): Promise<void> => {
+      if (!current) return;
+      // Keep the old cards saved but stop presenting their batch as current.
+      // A concurrent refresh may already have done this; either way the new
+      // batch is the newest record and becomes current.
       await input.store
         .update(ownerId, "idea_batch", current.id, { ...current.data, stale: true }, current.version)
         .catch(() => undefined);
-    }
-    return {
-      ok: true,
-      demo: isDemoBatch(generated.ideas, generated.evidence),
-      preferences,
-      format,
-      ideas: generated.ideas,
-      evidence: generated.evidence,
-      needsPreferences: false,
-      needsBatch: false,
-      savedBatch: evidenceModeOf(generated.evidence) === input.providers.evidenceMode,
-      staleBatch: true,
-      account: await accountView(ownerId),
-      quota: await quotaView(),
     };
+
+    // "Update trend data" re-reads the sources the cards already cite and
+    // keeps those cards: no new batch is written, so every citation id stays
+    // stable and the cards cannot silently change meaning.
+    if (action === "evidence" && canReuseSaved) {
+      const at = now();
+      const drafts = await input.providers.refreshEvidence(ownerId, savedIds, preferences, at);
+      const evidence = await storeEvidence(ownerId, drafts, at, true);
+      if (evidence.length > 0) {
+        const refreshed = await evidenceFor(ownerId, savedIds);
+        return state(currentIdeas, refreshed.length > 0 ? refreshed : evidence, false);
+      }
+      // Every saved source disappeared; the search below returns usable trend
+      // data instead of an action that did nothing.
+    }
+
+    // "New ideas" builds the next batch from the evidence already stored, so
+    // it makes no provider call and spends no discovery quota.
+    if (action === "ideas" && canReuseSaved) {
+      const evidence = await evidenceFor(ownerId, savedIds);
+      if (evidence.length === savedIds.length) {
+        const generated = await createIdeaBatch(ownerId, preferences, format, evidence);
+        await retireCurrent();
+        return state(generated.ideas, generated.evidence, true);
+      }
+      // Expired or missing evidence falls through to a new search batch.
+    }
+
+    // "all" is the pre-split behavior and the API default: refresh the saved
+    // sources, then build the next batch from them.
+    if (action === "all" && canReuseSaved) {
+      const at = now();
+      const drafts = await input.providers.refreshEvidence(ownerId, savedIds, preferences, at);
+      const evidence = await storeEvidence(ownerId, drafts, at, true);
+      if (evidence.length > 0) {
+        const generated = await createIdeaBatch(ownerId, preferences, format, evidence);
+        await retireCurrent();
+        return state(generated.ideas, generated.evidence, true);
+      }
+      // The saved videos are gone or private. Fall through to a new search
+      // rather than persisting an empty evidence batch.
+    }
+
+    const generated = await generateBatch(ownerId, preferences, format);
+    await retireCurrent();
+    return state(generated.ideas, generated.evidence, true);
   }
 
   async function ideaRow(ownerId: string, id: string): Promise<StudioRow> {

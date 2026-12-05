@@ -261,10 +261,13 @@ export async function getSavedIdeas(accessToken: string): Promise<DiscoveryIdea[
 export async function refreshDiscovery(
   accessToken: string,
   format: DiscoveryFormat,
+  action: "ideas" | "evidence" | "all" = "all",
 ): Promise<DiscoveryStateResponse> {
-  return authorizedJson<DiscoveryStateResponse>(`/api/studio/discover/refresh?format=${format}`, accessToken, {
-    method: "POST",
-  });
+  return authorizedJson<DiscoveryStateResponse>(
+    `/api/studio/discover/refresh?format=${format}&action=${action}`,
+    accessToken,
+    { method: "POST" },
+  );
 }
 
 export async function feedbackDiscoveryIdea(
