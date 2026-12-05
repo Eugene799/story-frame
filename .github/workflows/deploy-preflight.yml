@@ -52,6 +52,11 @@ permissions:
 # cancelling, and the queued run finds the pull request already open and
 # finishes it. Nothing is cancelled today anyway: a newer commit lands in a
 # different group, so `true` only ever cancelled same-commit work.
+#
+# Live proof for 2026-12-05 on c69ff734ad08ea19d36f473bf1f76c11ee1eb1b1: two
+# dispatches created in the same second queued instead of cancelling.
+#   47452922805: job ran 00:14:40Z-00:15:04Z, success
+#   47452922650: pending while that job ran, job ran 00:15:06Z-00:15:32Z, success
 concurrency:
   group: deploy-preflight-${{ github.event.workflow_run.head_sha || inputs.commit }}
   cancel-in-progress: false
@@ -320,6 +325,9 @@ jobs:
               -H "accept: application/json" \
               -H "authorization: Bearer ${RENDER_API_KEY}" 2>/dev/null || true)"
             case "$probe_status" in
+              200)
+                # A healthy read: the key works, so the step stays quiet.
+                ;;
               401|403|404)
                 fail "RENDER_API_KEY cannot read the deploys for ${RENDER_SERVICE_ID} (HTTP ${probe_status}); the key is revoked, or it does not grant access to that service. Fix the key's scope, then re-run the workflow."
                 ;;
