@@ -367,8 +367,9 @@ include `server/version.ts`. Do not fall back to the Render deploy record's
 commit id in that case; treat the release as unverified.
 
 A failed step in `.github/workflows/deploy-preflight.yml` opens an issue titled
-`Post-deploy verification failed for <short sha>`, or comments on the open one
-for that commit, with the run URL and which check failed. **A stale recorded
+`Post-deploy verification failed for <short sha>` and labelled `post-deploy`, or
+comments on the open one for that commit, with the run URL and which check
+failed. **A stale recorded
 baseline alone neither fails the run nor files an issue**: the workflow records
 the check's failure without failing the job, rewrites the rows, opens `Record
 the <short> release baseline`, and merges it itself once its required check is

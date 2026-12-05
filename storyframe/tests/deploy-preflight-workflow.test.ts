@@ -41,6 +41,17 @@ const RUNBOOK_RECOVERED = RUNBOOK_FIXTURE.replace(SHA, NEW_COMMIT).replace(
   "dep-recovered",
 );
 
+/** The issue body the workflow files, marker line included. */
+function issueBody(sha: string, extra: string[] = []): string {
+  return [
+    `The post-deploy verification of \`${sha}\` failed.`,
+    "",
+    ...extra,
+    ...(extra.length > 0 ? [""] : []),
+    `<!-- post-deploy-commit: ${sha} -->`,
+  ].join("\n");
+}
+
 const BASELINE_STEP = "Record the release baseline and open the docs pull request";
 
 type WorkflowStep = {
@@ -267,7 +278,7 @@ function createGuardFixture(options: {
   renderApiKey: string | null;
   /** HTTP status the `curl` stub answers the deploy-list probe with. */
   renderProbeStatus?: string;
-  /** Makes `gh issue list` report this open issue for the verified commit. */
+  /** Makes the open-issue listing report this issue for the verified commit. */
   existingIssue?: number;
   /** The issue body; it must contain the full SHA the issue recorded. */
   existingIssueBody?: string;
@@ -335,21 +346,27 @@ function createGuardFixture(options: {
       '  "pr merge") exit 0 ;;',
       `  "run list") echo '[{"databaseId":1,"conclusion":"success"}]' ;;`,
       '  "workflow run") exit 0 ;;',
-      '  "issue list")',
-      '    if [ -n "${EXISTING_ISSUE:-}" ]; then',
-      '      issue_body="${EXISTING_ISSUE_BODY:-The post-deploy verification of ${EXPECTED_COMMIT} failed.}"',
-      '      # The close step asks for the body as @base64 so one issue stays one',
-      '      # record; answer the way jq would rather than guessing.',
-      '      case "$*" in',
-      '        *@base64*) issue_body="$(printf "%s" "$issue_body" | base64 | tr -d "\\n")" ;;',
-      '      esac',
-      '      printf "%s\\t%s\\n" "$EXISTING_ISSUE" "$issue_body"',
-      '    fi',
-      '    exit 0 ;;',
       '  "issue create") exit 0 ;;',
       '  "issue comment") exit 0 ;;',
+      '  "issue edit") exit 0 ;;',
+      '  "label create") exit 0 ;;',
       '  "issue close") if [ "${FAIL_ISSUE_CLOSE:-}" = "1" ]; then echo "simulated close failure" >&2; exit 1; fi; exit 0 ;;',
-      '  api*) if [[ "$*" == *"/compare/"* ]]; then echo "${COMPARE_STATUS:-ahead}"; fi; exit 0 ;;',
+      '  api*)',
+      '    # Listings arrive as paginated JSON pages, as `gh api --paginate` reads',
+      '    # them; the compare API answers with a single status word.',
+      '    case "$*" in',
+      '      *"/compare/"*) echo "${COMPARE_STATUS:-ahead}" ;;',
+      '      *"/issues?state=open"*)',
+      '        if [ -n "${EXISTING_ISSUE:-}" ]; then',
+      '          short="${EXPECTED_COMMIT:0:7}"',
+      '          issue_body="${EXISTING_ISSUE_BODY:-The post-deploy verification of ${EXPECTED_COMMIT} failed.}"',
+      `          jq -cn --argjson number "$EXISTING_ISSUE" --arg title "Post-deploy verification failed for $short" --arg body "$issue_body" '[{number:$number,title:$title,body:$body}]'`,
+      '        else',
+      '          echo "[]"',
+      '        fi ;;',
+      '      *"/pulls?state=open"*) echo "[]" ;;',
+      '    esac',
+      '    exit 0 ;;',
       '  *) echo "unexpected gh call: $*" >&2; exit 99 ;;',
       "esac",
       "",
@@ -498,6 +515,8 @@ function expectRedAndIssueFiled(
   expect(ghCalls).toContain(`Failed step: ${BASELINE_STEP}`);
   expect(ghCalls).toContain("- Annotation: ");
   expect(ghCalls).toContain("Step results: wait=success, preflight=success, runbook=failure, baseline=failure");
+  expect(ghCalls).toContain("--label post-deploy");
+  expect(ghCalls).toContain(`<!-- post-deploy-commit: ${SHA} -->`);
 }
 
 describe("deploy preflight baseline guard", () => {
@@ -532,6 +551,7 @@ describe("deploy preflight baseline guard", () => {
       fix: "miss-then-rewrite",
       renderApiKey: "test-render-key",
       existingIssue: 71,
+      existingIssueBody: issueBody(SHA),
       compareStatus: "identical",
     });
     const baselineRun = runBaselineStep(fixture, baseline);
@@ -562,7 +582,7 @@ describe("deploy preflight baseline guard", () => {
       fix: "rewrite-nothing",
       renderApiKey: "test-render-key",
       existingIssue: 72,
-      existingIssueBody: "The post-deploy verification of 1111111111111111111111111111111111111111 failed.",
+      existingIssueBody: issueBody("1111111111111111111111111111111111111111"),
       compareStatus: "ahead",
     });
 
@@ -590,7 +610,7 @@ describe("deploy preflight baseline guard", () => {
       fix: "rewrite-nothing",
       renderApiKey: "test-render-key",
       existingIssue: 73,
-      existingIssueBody: `The post-deploy verification of ${newer} failed.`,
+      existingIssueBody: issueBody(newer),
       compareStatus: "behind",
     });
 
@@ -631,6 +651,8 @@ describe("deploy preflight baseline guard", () => {
       "- Step results: wait=success, preflight=failure, runbook=skipped, baseline=skipped",
       "",
       "The commit is still live: the preflight verifies a deploy, it does not gate one.",
+      "",
+      `<!-- post-deploy-commit: ${SHA} -->`,
     ].join("\n");
     const fixture = createGuardFixture({
       fix: "rewrite-nothing",
@@ -653,7 +675,7 @@ describe("deploy preflight baseline guard", () => {
     expect(closeRun.stdout).not.toContain("Could not determine");
 
     const ghCalls = readFileSync(fixture.ghLog, "utf8").trim().split("\n");
-    const compares = ghCalls.filter((call) => call.startsWith("gh api "));
+    const compares = ghCalls.filter((call) => call.includes("/compare/"));
     expect(compares).toHaveLength(1);
     expect(compares[0]).toContain(`/compare/${SHA}...${SHA}`);
     const closes = ghCalls.filter((call) => call.startsWith("gh issue close"));
@@ -661,11 +683,133 @@ describe("deploy preflight baseline guard", () => {
     expect(closes[0]).toContain("gh issue close 75");
   });
 
+  it("closes on the marker line, not the first commit-like hex in the prose", () => {
+    // The body's prose also names other SHAs (a related commit, a run URL).
+    // Parsing the first 40-hex string in it can close the wrong issue.
+    const decoy = "e".repeat(40);
+    const body = [
+      `A related deploy ${decoy} is not the commit this issue reports.`,
+      "",
+      `The post-deploy verification of \`${SHA}\` failed.`,
+      "",
+      `<!-- post-deploy-commit: ${SHA} -->`,
+    ].join("\n");
+    const fixture = createGuardFixture({
+      fix: "rewrite-nothing",
+      renderApiKey: "test-render-key",
+      existingIssue: 78,
+      existingIssueBody: body,
+      compareStatus: "identical",
+    });
+
+    const closeRun = spawnSync("bash", ["-c", close.run], {
+      cwd: fixture.directory,
+      env: fixture.env,
+      encoding: "utf8",
+    });
+    expect(closeRun.status).toBe(0);
+
+    const ghCalls = readFileSync(fixture.ghLog, "utf8");
+    expect(ghCalls).toContain(`gh api repos/Eugene799/story-frame/compare/${SHA}...${SHA}`);
+    expect(ghCalls).not.toContain(decoy);
+    expect(ghCalls).toContain("gh issue close 78");
+  });
+
+  it("does not close an issue that carries no commit marker", () => {
+    const fixture = createGuardFixture({
+      fix: "rewrite-nothing",
+      renderApiKey: "test-render-key",
+      existingIssue: 79,
+      existingIssueBody: `The post-deploy verification of ${SHA} failed.`,
+      compareStatus: "ahead",
+    });
+
+    const closeRun = spawnSync("bash", ["-c", close.run], {
+      cwd: fixture.directory,
+      env: fixture.env,
+      encoding: "utf8",
+    });
+    expect(closeRun.status).toBe(0);
+    expect(closeRun.stdout).toContain("has no post-deploy commit marker");
+    expect(readFileSync(fixture.ghLog, "utf8")).not.toContain("gh issue close 79");
+  });
+
+  it("labels the issue it files and the one it comments on", () => {
+    const created = createGuardFixture({ fix: "rewrite-nothing", renderApiKey: "test-render-key" });
+    const createdRun = spawnSync("bash", ["-c", issue.run], {
+      cwd: created.directory,
+      env: {
+        ...created.env,
+        WAIT_RESULT: "success",
+        PREFLIGHT_RESULT: "failure",
+        RUNBOOK_RESULT: "skipped",
+        BASELINE_RESULT: "skipped",
+      },
+      encoding: "utf8",
+    });
+    expect(createdRun.status).toBe(0);
+    expect(readFileSync(created.ghLog, "utf8")).toContain("gh issue create");
+    expect(readFileSync(created.ghLog, "utf8")).toContain("--label post-deploy");
+
+    const commented = createGuardFixture({
+      fix: "rewrite-nothing",
+      renderApiKey: "test-render-key",
+      existingIssue: 77,
+    });
+    const commentedRun = spawnSync("bash", ["-c", issue.run], {
+      cwd: commented.directory,
+      env: {
+        ...commented.env,
+        WAIT_RESULT: "success",
+        PREFLIGHT_RESULT: "failure",
+        RUNBOOK_RESULT: "skipped",
+        BASELINE_RESULT: "skipped",
+      },
+      encoding: "utf8",
+    });
+    expect(commentedRun.status).toBe(0);
+    const commentedCalls = readFileSync(commented.ghLog, "utf8");
+    expect(commentedCalls).toContain("gh issue comment 77");
+    expect(commentedCalls).toContain("gh issue edit 77 --add-label post-deploy");
+    expect(commentedCalls).not.toContain("gh issue create");
+  });
+
+  it("pages through the open issues and pull requests instead of stopping at 100", () => {
+    // A listing capped at 100 silently skips the rest: a baseline pull request
+    // or a failure issue past the first page would never be handled.
+    const fixture = createGuardFixture({
+      fix: "miss-then-rewrite",
+      renderApiKey: "test-render-key",
+      existingIssue: 80,
+      existingIssueBody: issueBody(SHA),
+      compareStatus: "ahead",
+    });
+    expect(runBaselineStep(fixture, baseline).status).toBe(0);
+
+    const closeRun = spawnSync("bash", ["-c", close.run], {
+      cwd: fixture.directory,
+      env: fixture.env,
+      encoding: "utf8",
+    });
+    expect(closeRun.status).toBe(0);
+
+    const ghCalls = readFileSync(fixture.ghLog, "utf8").trim().split("\n");
+    expect(ghCalls).toContain(
+      "gh api --paginate repos/Eugene799/story-frame/issues?state=open&per_page=100",
+    );
+    expect(ghCalls).toContain(
+      "gh api --paginate repos/Eugene799/story-frame/pulls?state=open&per_page=100",
+    );
+    expect(ghCalls.some((call) => call.startsWith("gh issue list"))).toBe(false);
+    expect(ghCalls.some((call) => call.startsWith("gh pr list --state open"))).toBe(false);
+  });
+
   it("warns but keeps the passing run green when closing an issue fails", () => {
     const fixture = createGuardFixture({
       fix: "rewrite-nothing",
       renderApiKey: "test-render-key",
       existingIssue: 74,
+      existingIssueBody: issueBody(SHA),
       compareStatus: "ahead",
       failIssueClose: true,
     });

@@ -14,12 +14,13 @@ name: Deploy preflight
 # `workflow_run` only fires when this file is present on the repository's
 # default branch. Until then, use the manual dispatch below.
 #
-# A failed verification opens (or comments on) an issue for the commit, because
-# nobody watches the Actions tab for a post-deploy job that no longer gates the
-# deploy. A stale recorded baseline is the exception: the workflow runs the
-# runbook check with `--fix`, opens the docs pull request itself, approves its
-# held CI run, and squash-merges it once that check is green, closing any older
-# baseline pull request it supersedes. That path finishes green and files no
+# A failed verification opens (or comments on) a `post-deploy` issue for the
+# commit, because nobody watches the Actions tab for a post-deploy job that no
+# longer gates the deploy. A stale recorded baseline is the exception: the
+# workflow runs the runbook check with `--fix`, opens the docs pull request
+# itself, approves its held CI run, and squash-merges it once that check is
+# green, closing any older baseline pull request it supersedes. That path
+# finishes green and files no
 # issue, because the stale record was handled rather than left broken; only a
 # step that could not finish is red and files one. A later passing run, or the
 # baseline pull request merging, closes those issues. A release costs no
@@ -445,8 +446,11 @@ jobs:
           # A release that lands while a baseline pull request is still open
           # leaves that older pull request recording a commit the table has
           # moved past. Close it here instead of leaving it for a person.
-          superseded="$(gh pr list --state open --limit 100 --json number,headRefName \
-            --jq '.[] | select(.headRefName | startswith("automation/release-baseline-")) | "\(.number)\t\(.headRefName)"')"
+          # Every open pull request, not the first hundred: a baseline pull
+          # request past the first page would otherwise stay open forever.
+          superseded="$(gh api --paginate \
+            "repos/${GITHUB_REPOSITORY}/pulls?state=open&per_page=100" \
+            | jq -s -r 'add // [] | .[] | select(.head.ref | startswith("automation/release-baseline-")) | "\(.number)\t\(.head.ref)"')"
           while IFS=$'\t' read -r stale stale_branch; do
             if [ -n "$stale" ] && [ "$stale" != "$pr" ]; then
               gh pr comment "$stale" --body "Superseded by #${pr}, which recorded \`${sha}\` and merged itself."
@@ -494,6 +498,15 @@ jobs:
           run_url="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
           failed_step="${POST_DEPLOY_FAILED_STEP:-not recorded}"
           annotation="${POST_DEPLOY_ANNOTATION:-not recorded}"
+          LABEL="post-deploy"
+          # `gh issue create --label` rejects a label the repository no longer
+          # has, which would leave this failure unreported; ensure it exists.
+          gh label create "$LABEL" \
+            --description "A post-deploy verification run failed; closed when a verification passes" \
+            --color FBCA04 > /dev/null 2>&1 || true
+          # The hidden marker line names the verified commit. The prose also
+          # carries SHAs (run URLs, other commits), so the close step reads the
+          # marker instead of the first 40-character hex string it can find.
           body="$(printf '%s\n' \
             "The post-deploy verification of \`${sha}\` failed." \
             "" \
@@ -511,15 +524,25 @@ jobs:
             "    export RENDER_SERVICE_ID=srv-dc3vnonf3r2c739s443g" \
             "    npm run check:runbook -- ${PREFLIGHT_ORIGIN} --fix" \
             "" \
-            "\`GH_TOKEN\` (or the \`GITHUB_TOKEN\` this workflow sets) is required to prove that a newer live commit is documentation only; without it the check reports the gap as unproven and fails. \`--fix\` rewrites the \`Deployed commit\` and \`Last deploy\` rows in \`storyframe/docs/runbooks/release.md\`; commit them and land the change through a pull request. If the cause is not the record, fix it in the code instead, then re-run this workflow.")"
-          existing="$(gh issue list --state open --limit 100 --json number,title \
-            --jq '.[] | "\(.number)\t\(.title)"' \
-            | awk -F '\t' -v title="$TITLE" '$2 == title { print $1; exit }' || true)"
+            "\`GH_TOKEN\` (or the \`GITHUB_TOKEN\` this workflow sets) is required to prove that a newer live commit is documentation only; without it the check reports the gap as unproven and fails. \`--fix\` rewrites the \`Deployed commit\` and \`Last deploy\` rows in \`storyframe/docs/runbooks/release.md\`; commit them and land the change through a pull request. If the cause is not the record, fix it in the code instead, then re-run this workflow." \
+            "" \
+            "<!-- post-deploy-commit: ${sha} -->")"
+          # Every open issue, not the first hundred: the issue this run should
+          # comment on can be past the first page, and a second issue for one
+          # failure is what the lookup exists to prevent.
+          existing="$(gh api --paginate \
+            "repos/${GITHUB_REPOSITORY}/issues?state=open&per_page=100" \
+            | jq -s -r --arg title "$TITLE" \
+              'add // [] | map(select(.title == $title))[0].number // empty' || true)"
           if [ -n "${existing:-}" ]; then
             gh issue comment "$existing" --body "$body"
+            # Issues filed before the label existed still carry it after a
+            # recurrence; failing to add it must not fail the run.
+            gh issue edit "$existing" --add-label "$LABEL" > /dev/null \
+              || echo "::warning::Could not add the ${LABEL} label to issue #${existing}."
             echo "Commented on issue #${existing}."
           else
-            gh issue create --title "$TITLE" --body "$body"
+            gh issue create --title "$TITLE" --body "$body" --label "$LABEL"
           fi
       - name: Close the post-deploy failure issues after a passing run
         # A re-run, a later verification of the branch, or the baseline pull
@@ -536,18 +559,25 @@ jobs:
           set -euo pipefail
           sha="${EXPECTED_COMMIT:-unknown}"
           run_url="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
-          # The body is base64 so that one issue stays one record: the issue
-          # this workflow files spans several lines, and a tab-separated loop
-          # reads line by line, so a raw body would make every line after the
-          # first look like another issue.
-          issues="$(gh issue list --state open --limit 100 --json number,title,body \
-            --jq '.[] | select(.title | startswith("Post-deploy verification failed for ")) | "\(.number)\t\(.body | @base64)"' || true)"
+          # Every open issue, not the first hundred: an issue past the first
+          # page would otherwise never be closed. The body is base64 so that one
+          # issue stays one record: this workflow's issue spans several lines,
+          # and a tab-separated loop reads line by line, so a raw body would
+          # make every line after the first look like another issue.
+          issues="$(gh api --paginate \
+            "repos/${GITHUB_REPOSITORY}/issues?state=open&per_page=100" \
+            | jq -s -r 'add // [] | .[] | select(.title | startswith("Post-deploy verification failed for ")) | "\(.number)\t\((.body // "") | @base64)"' || true)"
           while IFS=$'\t' read -r issue issue_body_encoded; do
             if [ -z "${issue:-}" ]; then continue; fi
             issue_body="$(printf '%s' "${issue_body_encoded:-}" | base64 -d 2>/dev/null || true)"
-            issue_sha="$(printf '%s' "$issue_body" | grep -oE '[0-9a-f]{40}' | head -1 || true)"
+            # Read only the hidden marker line: the body's prose also names
+            # other SHAs (a run URL, a related commit), and the first 40-hex
+            # string in it is not necessarily the commit this issue reports.
+            issue_sha="$(printf '%s' "$issue_body" \
+              | sed -nE 's/^<!-- post-deploy-commit: ([0-9a-f]{40}) -->$/\1/p' \
+              | head -1 || true)"
             if [ -z "$issue_sha" ]; then
-              echo "::warning::Issue #${issue} does not name a commit; not closing it automatically."
+              echo "::warning::Issue #${issue} has no post-deploy commit marker; not closing it automatically."
               continue
             fi
             # A passing run for an older commit must not close an issue filed
