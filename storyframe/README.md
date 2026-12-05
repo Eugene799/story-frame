@@ -1595,7 +1595,9 @@ for comments and exact-fingerprint approval.
   the owner's recent channel uploads and matches the exact title and
   description; one match publishes it, while no match or several matches stays
   ambiguous so a retry cannot create a duplicate. After a zero match, the
-  project owner can send `confirmedNotUploaded: true` to reopen the draft.
+  project owner can send `confirmedNotUploaded: true` to reopen the draft. The
+  Publishing tab exposes this per ambiguous publication as **Reconcile with
+  YouTube** and reports resolved, pending, multiple-match, or retry outcomes.
 - **21 API/templates:** one-time API tokens are stored only as SHA-256 digests;
   scoped `POST /api/public/projects` and `GET /api/public/projects/:id` work for an
   external client, and revoking the key rejects it. Public keys are strictly

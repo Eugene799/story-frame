@@ -558,7 +558,7 @@ describe("YouTube publication confirmation", () => {
     const unresolved = await reconcile(app, publication);
     expect(unresolved.status).toBe(409);
     expect(((await unresolved.json()) as { error: { code: string } }).error.code).toBe(
-      "PUBLICATION_AMBIGUOUS",
+      "PUBLICATION_MULTIPLE_MATCHES",
     );
     const listed = await apiRequest(app.url, "/api/studio/publications");
     const rows = ((await listed.json()) as { publications: Publication[] }).publications;

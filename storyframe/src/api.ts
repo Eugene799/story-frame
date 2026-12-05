@@ -709,6 +709,23 @@ export async function confirmPublication(
   ).publication;
 }
 
+export interface PublicationReconciliationResult {
+  publication: Publication;
+  reconciled: "published" | "not-uploaded";
+}
+
+export async function reconcilePublication(
+  accessToken: string,
+  publicationId: string,
+  confirmedNotUploaded = false,
+): Promise<PublicationReconciliationResult> {
+  return authorizedJson<{ ok: true; publication: Publication; reconciled: "published" | "not-uploaded" }>(
+    `/api/studio/publications/${encodeURIComponent(publicationId)}/reconcile`,
+    accessToken,
+    { method: "POST", body: { confirmedNotUploaded } },
+  );
+}
+
 export async function listStudioTemplates(accessToken: string): Promise<StudioTemplate[]> {
   return (
     await authorizedJson<{ ok: true; templates: StudioTemplate[] }>("/api/studio/templates", accessToken)

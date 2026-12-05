@@ -2868,7 +2868,7 @@ async function recentIdeaSignatures(
     }
     throw new ApiError(
       409,
-      "PUBLICATION_AMBIGUOUS",
+      "PUBLICATION_MULTIPLE_MATCHES",
       "More than one recent upload matches this draft; choose the right video before retrying.",
     );
   }

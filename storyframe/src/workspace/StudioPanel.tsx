@@ -56,12 +56,14 @@ import {
   listTeam,
   planProjectFormat,
   putDiscoveryPreferences,
+  reconcilePublication,
   refreshDiscovery,
   replaceDiscoveryIdea,
   revokeApiKey,
   revokeTeamMember,
   startYouTubeConnection,
 } from "../api";
+import type { PublicationReconciliationResult } from "../api";
 
 interface StudioPanelProps {
   getAccessToken: () => Promise<string>;
@@ -70,6 +72,12 @@ interface StudioPanelProps {
 }
 
 type Tab = "discover" | "brands" | "project" | "publishing" | "team" | "developer" | "templates";
+
+type ReconciliationView = {
+  publicationId: string;
+  kind: "resolved" | "pending" | "retry" | "multiple" | "not-found" | "error";
+  message: string;
+};
 
 const EMPTY_PREFERENCES: DiscoveryPreferences = {
   niche: "",
@@ -278,6 +286,8 @@ export function StudioPanel({ getAccessToken, onBusyChange, onProjectCreated }: 
   const [createdKey, setCreatedKey] = useState<ApiKeyCreated | null>(null);
 
   const [publications, setPublications] = useState<Publication[]>([]);
+  const [reconciliationBusyId, setReconciliationBusyId] = useState<string | null>(null);
+  const [reconciliation, setReconciliation] = useState<ReconciliationView | null>(null);
   const [analytics, setAnalytics] = useState<{
     publication: Publication;
     observations: AnalyticsObservation[];
@@ -821,11 +831,119 @@ export function StudioPanel({ getAccessToken, onBusyChange, onProjectCreated }: 
     if (!publication) return;
     await withBusy(async () => {
       const token = await getAccessToken();
-      const confirmed = await confirmPublication(token, publication.id, publication.renderFingerprint);
-      setPublication(confirmed);
-      setPublications((current) => current.map((item) => (item.id === confirmed.id ? confirmed : item)));
-      setNotice("Fake publication confirmed server-side. No real account was posted to.");
+      try {
+        const confirmed = await confirmPublication(token, publication.id, publication.renderFingerprint);
+        setPublication(confirmed);
+        setPublications((current) => current.map((item) => (item.id === confirmed.id ? confirmed : item)));
+        setNotice("Fake publication confirmed server-side. No real account was posted to.");
+      } catch (cause) {
+        if (cause instanceof AiRequestError && cause.code === "PUBLICATION_AMBIGUOUS") {
+          const ambiguous: Publication = { ...publication, status: "ambiguous" };
+          setPublication(ambiguous);
+          setPublications((current) =>
+            current.map((item) => (item.id === ambiguous.id ? ambiguous : item)),
+          );
+        }
+        throw cause;
+      }
     });
+  }
+
+  async function reconcileAmbiguous(item: Publication, confirmedNotUploaded = false) {
+    if (reconciliationBusyId) return;
+    setReconciliationBusyId(item.id);
+    setError(null);
+    setNotice(null);
+    try {
+      const result: PublicationReconciliationResult = await reconcilePublication(
+        await getAccessToken(),
+        item.id,
+        confirmedNotUploaded,
+      );
+      setPublication((current) => (current?.id === result.publication.id ? result.publication : current));
+      setPublications((current) =>
+        current.map((entry) => (entry.id === result.publication.id ? result.publication : entry)),
+      );
+      setReconciliation({
+        publicationId: item.id,
+        kind: result.reconciled === "published" ? "resolved" : "retry",
+        message:
+          result.reconciled === "published"
+            ? "Resolved: YouTube confirmed the upload and the publication is published."
+            : "Needs a retry: the owner confirmed no upload exists, so the draft is open again.",
+      });
+    } catch (cause) {
+      const requestError = toError(cause);
+      if (requestError.code === "PUBLICATION_RECONCILIATION_PENDING") {
+        setReconciliation({
+          publicationId: item.id,
+          kind: "pending",
+          message: `Pending: ${requestError.message}`,
+        });
+      } else if (requestError.code === "PUBLICATION_MULTIPLE_MATCHES") {
+        setReconciliation({
+          publicationId: item.id,
+          kind: "multiple",
+          message:
+            "Multiple matching uploads: more than one recent upload matches this draft; choose the right video before retrying.",
+        });
+      } else if (requestError.code === "PUBLICATION_AMBIGUOUS") {
+        setReconciliation({
+          publicationId: item.id,
+          kind: "not-found",
+          message:
+            "Still ambiguous: no matching upload was found. Do not retry unless the owner confirms the video was not uploaded.",
+        });
+      } else {
+        setReconciliation({
+          publicationId: item.id,
+          kind: "error",
+          message: requestError.message,
+        });
+      }
+    } finally {
+      setReconciliationBusyId(null);
+    }
+  }
+
+  function renderReconciliation(item: Publication) {
+    const result = reconciliation?.publicationId === item.id ? reconciliation : null;
+    if (item.status !== "ambiguous" && !result) return null;
+    return (
+      <div>
+        {item.status === "ambiguous" && (
+          <button
+            type="button"
+            className="button-secondary button-small"
+            onClick={() => void reconcileAmbiguous(item)}
+            disabled={busy || reconciliationBusyId !== null}
+          >
+            {reconciliationBusyId === item.id ? "Checking YouTube..." : "Reconcile with YouTube"}
+          </button>
+        )}
+        {result && (
+          <p
+            className={result.kind === "resolved" || result.kind === "pending" || result.kind === "retry" ? "hint" : "alert"}
+            role="status"
+          >
+            {result.message}
+          </p>
+        )}
+        {item.status === "ambiguous" && result?.kind === "not-found" && (
+          <>
+            <button
+              type="button"
+              className="button-secondary button-small"
+              onClick={() => void reconcileAmbiguous(item, true)}
+              disabled={busy || reconciliationBusyId !== null}
+            >
+              Confirm it wasn't uploaded
+            </button>
+            <p className="hint">Owner only. This checks YouTube again, then reopens the draft.</p>
+          </>
+        )}
+      </div>
+    );
   }
 
   async function loadTemplates() {
@@ -1782,13 +1900,18 @@ export function StudioPanel({ getAccessToken, onBusyChange, onProjectCreated }: 
               </p>
               <p className="hint">Project version {publication.projectVersion} · fingerprint {publication.renderFingerprint.slice(0, 12)}…</p>
               <p className="hint">Status: {publication.status}</p>
+              {renderReconciliation(publication)}
               {publication.status === "draft" && (
                 <button type="button" onClick={() => void confirmDraft()} disabled={busy}>
                   Confirm exact fake publication
                 </button>
               )}
               {publication.status === "published" && (
-                <p className="hint">Fake post {publication.providerPostId}. Analytics remain demo-only.</p>
+                <p className="hint">
+                  {publication.demo
+                    ? `Fake post ${publication.providerPostId}. Analytics remain demo-only.`
+                    : `YouTube video ${publication.providerPostId}.`}
+                </p>
               )}
             </div>
           )}
@@ -1806,6 +1929,7 @@ export function StudioPanel({ getAccessToken, onBusyChange, onProjectCreated }: 
                     {item.visibility} · {new Date(item.scheduledAt).toLocaleString()} · project version{" "}
                     {item.projectVersion}
                   </p>
+                  {renderReconciliation(item)}
                   {item.status === "published" && (
                     <button
                       type="button"
