@@ -16,8 +16,12 @@ name: Deploy preflight
 #
 # A failed verification opens (or comments on) a `post-deploy` issue for the
 # commit, because nobody watches the Actions tab for a post-deploy job that no
-# longer gates the deploy. A stale recorded baseline is the exception: the
-# workflow runs the runbook check with `--fix`, opens the docs pull request
+# longer gates the deploy. The verify job files it from its own last step,
+# including when the job is cancelled or reaches its 25-minute limit: on a
+# cancellation GitHub re-evaluates the unfinished steps of a job that is
+# already running, but a job still waiting on `needs` is never started.
+# A stale recorded baseline is the exception: the workflow runs the runbook
+# check with `--fix`, opens the docs pull request
 # itself, approves its held CI run, and squash-merges it once that check is
 # green, closing any older baseline pull request it supersedes. That path
 # finishes green and files no
@@ -487,8 +491,14 @@ jobs:
         # failed, was skipped, or never ran), or a baseline step that could not
         # finish (missing key, a check that does not fail on the record, a
         # refused merge).
+        #
+        # `always()` rather than `!cancelled()` is deliberate: the 25-minute
+        # job limit ends this job as `cancelled`, and GitHub re-evaluates the
+        # unfinished steps only in a job that is already running. A dependent
+        # job cannot cover that case. This is the one place that files the
+        # issue; no other job or step writes the same record.
         if: >-
-          !cancelled() &&
+          always() &&
           (steps.wait.outcome != 'success' ||
           steps.preflight.outcome != 'success' ||
           (steps.runbook.outcome == 'failure' && steps.baseline.outcome != 'success'))
@@ -505,6 +515,13 @@ jobs:
           export TITLE="Post-deploy verification failed for ${short}"
           run_url="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
           failed_step="${POST_DEPLOY_FAILED_STEP:-not recorded}"
+          # A cancelled run never reaches the step that records a failure; the
+          # job limit interrupts it. Name the cancellation instead of leaving
+          # the reason blank.
+          if [ "$failed_step" = "not recorded" ] && \
+            [[ " ${WAIT_RESULT} ${PREFLIGHT_RESULT} ${RUNBOOK_RESULT} ${BASELINE_RESULT} " == *" cancelled "* ]]; then
+            failed_step="none: the run was cancelled before a step could report a failure (a manual cancel, or the job's 25-minute limit)"
+          fi
           annotation="${POST_DEPLOY_ANNOTATION:-not recorded}"
           LABEL="post-deploy"
           # `gh issue create --label` rejects a label the repository no longer
