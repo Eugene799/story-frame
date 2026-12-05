@@ -33,6 +33,7 @@ const apiMocks = vi.hoisted(() => ({
   createApiKey: vi.fn(),
   revokeApiKey: vi.fn(),
   listPublications: vi.fn(),
+  reconcilePublication: vi.fn(),
   getPublicationAnalytics: vi.fn(),
   getYouTubeConnectionStatus: vi.fn(),
   startYouTubeConnection: vi.fn(),
@@ -552,6 +553,93 @@ describe("StudioPanel fake expansion", () => {
     fireEvent.click(screen.getByRole("button", { name: "Disconnect YouTube" }));
     await waitFor(() => expect(apiMocks.disconnectYouTubeConnection).toHaveBeenCalledWith("token"));
     expect(await screen.findByText(/YouTube channel disconnected/)).toBeTruthy();
+  });
+
+  it("reconciles an ambiguous publication and shows that it resolved", async () => {
+    const ambiguous: Publication = {
+      ...PUBLICATION,
+      status: "ambiguous",
+      providerPostId: null,
+      providerUrl: null,
+      confirmedAt: null,
+    };
+    apiMocks.listPublications.mockResolvedValue([ambiguous]);
+    apiMocks.reconcilePublication.mockResolvedValue({
+      publication: {
+        ...ambiguous,
+        status: "published",
+        providerPostId: "yt_live",
+        providerUrl: "https://www.youtube.com/watch?v=yt_live",
+        confirmedAt: NOW,
+        demo: false,
+      },
+      reconciled: "published",
+    });
+
+    render(<StudioPanel getAccessToken={async () => "token"} />);
+    await screen.findByText("The three-minute coffee ritual");
+    fireEvent.click(screen.getByRole("tab", { name: "Publishing" }));
+
+    const reconcile = await screen.findByRole("button", { name: "Reconcile with YouTube" });
+    fireEvent.click(reconcile);
+
+    await waitFor(() =>
+      expect(apiMocks.reconcilePublication).toHaveBeenCalledWith("token", ambiguous.id, false),
+    );
+    expect(await screen.findByText(/Resolved: YouTube confirmed the upload/)).toBeTruthy();
+  });
+
+  it("shows pending, multiple-match, ambiguous, and retryable reconcile results", async () => {
+    const ambiguous: Publication = {
+      ...PUBLICATION,
+      status: "ambiguous",
+      providerPostId: null,
+      providerUrl: null,
+      confirmedAt: null,
+    };
+    apiMocks.listPublications.mockResolvedValue([ambiguous]);
+    apiMocks.reconcilePublication
+      .mockRejectedValueOnce(
+        new AiRequestError(
+          "PUBLICATION_RECONCILIATION_PENDING",
+          "Wait 30 more seconds before reconciling; the upload may still appear.",
+          409,
+        ),
+      )
+      .mockRejectedValueOnce(
+        new AiRequestError(
+          "PUBLICATION_MULTIPLE_MATCHES",
+          "More than one recent upload matches this draft.",
+          409,
+        ),
+      )
+      .mockRejectedValueOnce(
+        new AiRequestError("PUBLICATION_AMBIGUOUS", "No matching upload was found.", 409),
+      )
+      .mockResolvedValueOnce({
+        publication: { ...ambiguous, status: "draft" },
+        reconciled: "not-uploaded",
+      });
+
+    render(<StudioPanel getAccessToken={async () => "token"} />);
+    await screen.findByText("The three-minute coffee ritual");
+    fireEvent.click(screen.getByRole("tab", { name: "Publishing" }));
+
+    fireEvent.click(await screen.findByRole("button", { name: "Reconcile with YouTube" }));
+    expect(await screen.findByText(/Pending: Wait 30 more seconds/)).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: "Reconcile with YouTube" }));
+    expect(await screen.findByText(/Multiple matching uploads/)).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: "Reconcile with YouTube" }));
+    expect(await screen.findByText(/Still ambiguous: no matching upload/)).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: "Confirm it wasn't uploaded" }));
+    await waitFor(() =>
+      expect(apiMocks.reconcilePublication).toHaveBeenLastCalledWith("token", ambiguous.id, true),
+    );
+    expect(await screen.findByText(/Needs a retry:/)).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Reconcile with YouTube" })).toBeNull();
   });
 
   it("opens Publishing and checks status after the OAuth callback returns", async () => {
