@@ -3521,7 +3521,16 @@ export function createStoryframeServer(options: ServerOptions = {}): Server {
         return;
       }
       if (segments[2] === "project" && method === "POST") {
-        sendJson(response, 201, { ok: true, ...(await service.createProjectFromIdea(user.id, ideaId)) });
+        // The body is the reviewed project summary. A body-less request keeps
+        // the legacy behavior, so only read one when it was actually sent.
+        const hasBody =
+          Number(request.headers["content-length"] ?? "0") > 0 ||
+          Boolean(request.headers["transfer-encoding"]);
+        const draft = hasBody ? await json() : undefined;
+        sendJson(response, 201, {
+          ok: true,
+          ...(await service.createProjectFromIdea(user.id, ideaId, draft)),
+        });
         return;
       }
       throw new HttpError(404, "NOT_FOUND", "Unknown discovery idea endpoint.");

@@ -46,6 +46,7 @@ import type {
   DiscoveryStateResponse,
   FormatPlan,
   IdeaFeedbackInput,
+  IdeaProjectDraft,
   LanguageVariant,
   ProjectApproval,
   ProjectApprovalState,
@@ -297,11 +298,12 @@ export async function replaceDiscoveryIdea(accessToken: string, ideaId: string):
 export async function createProjectFromDiscoveryIdea(
   accessToken: string,
   ideaId: string,
+  draft?: IdeaProjectDraft,
 ): Promise<{ project: ProjectRecord; idea: DiscoveryIdea }> {
   return authorizedJson<{ ok: true; project: ProjectRecord; idea: DiscoveryIdea }>(
     `/api/studio/ideas/${ideaId}/project`,
     accessToken,
-    { method: "POST" },
+    { method: "POST", ...(draft ? { body: draft } : {}) },
   );
 }
 

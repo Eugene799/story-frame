@@ -14,6 +14,7 @@ import type {
   DiscoveryPreferences,
   DiscoveryStateResponse,
   FormatPlan,
+  IdeaProjectDraft,
   LanguageVariant,
   Publication,
   PublishingAccount,
@@ -172,6 +173,19 @@ const EMPTY_IDEA_FILTERS: IdeaFilters = {
   evidence: "all",
 };
 
+/** The editable summary shown before a card is allowed to create a project. */
+type IdeaProjectForm = {
+  idea: DiscoveryIdea;
+  title: string;
+  topic: string;
+  audience: string;
+  goal: string;
+  tone: string;
+  durationSeconds: string;
+  summary: string;
+  outline: string;
+};
+
 /**
  * What the cited sources currently mean for the card: how many are still
  * present and unexpired, so a card cannot imply a current signal from a stale
@@ -229,6 +243,7 @@ export function StudioPanel({ getAccessToken, onBusyChange, onProjectCreated }: 
   const [format, setFormat] = useState<DiscoveryFormat>("short");
   const [editingPreferences, setEditingPreferences] = useState(false);
   const [preferences, setPreferences] = useState<DiscoveryPreferences>(EMPTY_PREFERENCES);
+  const [projectDraft, setProjectDraft] = useState<IdeaProjectForm | null>(null);
 
   const [brands, setBrands] = useState<BrandRecipe[]>([]);
   const [brandName, setBrandName] = useState("House style");
@@ -463,10 +478,62 @@ export function StudioPanel({ getAccessToken, onBusyChange, onProjectCreated }: 
     });
   }
 
-  async function handleCreateProject(idea: DiscoveryIdea) {
+  /** Opening the summary creates nothing; only the accepted form does. */
+  function reviewProject(idea: DiscoveryIdea) {
+    setProjectDraft({
+      idea,
+      title: idea.title,
+      topic: idea.title,
+      audience: preferences.audience,
+      goal: idea.contentGoal || preferences.contentGoal,
+      tone: preferences.tone,
+      durationSeconds: String(idea.durationSeconds),
+      summary: idea.angle,
+      outline: idea.outline.join("\n"),
+    });
+    setNotice(null);
+  }
+
+  async function confirmProject() {
+    if (!projectDraft) return;
+    const draft: IdeaProjectDraft = {
+      title: projectDraft.title.trim(),
+      topic: projectDraft.topic.trim(),
+      audience: projectDraft.audience.trim(),
+      goal: projectDraft.goal.trim(),
+      tone: projectDraft.tone.trim(),
+      durationSeconds: Number(projectDraft.durationSeconds),
+      summary: projectDraft.summary.trim(),
+      outline: projectDraft.outline
+        .split("\n")
+        .map((line) => line.trim())
+        .filter(Boolean),
+    };
+    if (draft.title.length === 0 || draft.topic.length === 0 || draft.outline.length === 0) {
+      setError(
+        new AiRequestError(
+          "INVALID_PROJECT_SUMMARY",
+          "A project title, topic, and at least one outline scene are required.",
+          400,
+        ),
+      );
+      return;
+    }
+    if (!Number.isInteger(draft.durationSeconds) || draft.durationSeconds < 15 || draft.durationSeconds > 3600) {
+      setError(
+        new AiRequestError(
+          "INVALID_PROJECT_SUMMARY",
+          "Duration must be a whole number from 15 to 3600 seconds.",
+          400,
+        ),
+      );
+      return;
+    }
+    const idea = projectDraft.idea;
     await withBusy(async () => {
       const token = await getAccessToken();
-      const created = await createProjectFromDiscoveryIdea(token, idea.id);
+      const created = await createProjectFromDiscoveryIdea(token, idea.id, draft);
+      setProjectDraft(null);
       setNotice(`Created "${created.project.title}". No image, narration, or render job was started.`);
       onProjectCreated?.(created.project);
     });
@@ -1132,6 +1199,109 @@ export function StudioPanel({ getAccessToken, onBusyChange, onProjectCreated }: 
             </div>
           )}
 
+          {projectDraft && (
+            <form
+              className="studio-form"
+              aria-label="Project creation summary"
+              onSubmit={(event) => {
+                event.preventDefault();
+                void confirmProject();
+              }}
+            >
+              <div className="studio-form-wide">
+                <h4>Review the project from “{projectDraft.idea.title}”</h4>
+                <p className="hint">
+                  Edit anything that should change. No project, image, narration, or render job is created until you
+                  accept this summary.
+                </p>
+              </div>
+              <label className="field">
+                <span className="field-label">Project title</span>
+                <input
+                  value={projectDraft.title}
+                  onChange={(event) => setProjectDraft({ ...projectDraft, title: event.target.value })}
+                  maxLength={120}
+                  required
+                />
+              </label>
+              <label className="field">
+                <span className="field-label">Topic</span>
+                <input
+                  value={projectDraft.topic}
+                  onChange={(event) => setProjectDraft({ ...projectDraft, topic: event.target.value })}
+                  maxLength={240}
+                  required
+                />
+              </label>
+              <label className="field">
+                <span className="field-label">Audience</span>
+                <input
+                  value={projectDraft.audience}
+                  onChange={(event) => setProjectDraft({ ...projectDraft, audience: event.target.value })}
+                  maxLength={500}
+                />
+              </label>
+              <label className="field">
+                <span className="field-label">Goal</span>
+                <input
+                  value={projectDraft.goal}
+                  onChange={(event) => setProjectDraft({ ...projectDraft, goal: event.target.value })}
+                  maxLength={120}
+                />
+              </label>
+              <label className="field">
+                <span className="field-label">Tone</span>
+                <input
+                  value={projectDraft.tone}
+                  onChange={(event) => setProjectDraft({ ...projectDraft, tone: event.target.value })}
+                  maxLength={120}
+                />
+              </label>
+              <label className="field">
+                <span className="field-label">Duration (seconds)</span>
+                <input
+                  type="number"
+                  min={15}
+                  max={3600}
+                  value={projectDraft.durationSeconds}
+                  onChange={(event) => setProjectDraft({ ...projectDraft, durationSeconds: event.target.value })}
+                  required
+                />
+              </label>
+              <label className="field studio-form-wide">
+                <span className="field-label">Summary</span>
+                <textarea
+                  value={projectDraft.summary}
+                  onChange={(event) => setProjectDraft({ ...projectDraft, summary: event.target.value })}
+                  maxLength={1000}
+                  rows={3}
+                />
+              </label>
+              <label className="field studio-form-wide">
+                <span className="field-label">Scene outline (one scene per line)</span>
+                <textarea
+                  value={projectDraft.outline}
+                  onChange={(event) => setProjectDraft({ ...projectDraft, outline: event.target.value })}
+                  rows={6}
+                  required
+                />
+              </label>
+              <div className="button-row studio-form-wide">
+                <button type="submit" disabled={busy}>
+                  {busy ? "Creating..." : "Create project"}
+                </button>
+                <button
+                  type="button"
+                  className="button-secondary"
+                  onClick={() => setProjectDraft(null)}
+                  disabled={busy}
+                >
+                  Cancel
+                </button>
+              </div>
+            </form>
+          )}
+
           {discovery?.needsPreferences && (
             <p className="empty-state">Set a niche and audience to see clearly labeled demo idea cards.</p>
           )}
@@ -1151,8 +1321,8 @@ export function StudioPanel({ getAccessToken, onBusyChange, onProjectCreated }: 
                 <article className="source-card" key={idea.id}>
                   <strong>{idea.title}</strong>
                   <p className="hint">{idea.hook}</p>
-                  <button type="button" className="button-small" onClick={() => void handleCreateProject(idea)} disabled={busy}>
-                    Create project
+                  <button type="button" className="button-small" onClick={() => reviewProject(idea)} disabled={busy}>
+                    Review project
                   </button>
                 </article>
               ))}
@@ -1193,8 +1363,8 @@ export function StudioPanel({ getAccessToken, onBusyChange, onProjectCreated }: 
                   <p className="hint">{idea.prompt}</p>
                 </details>
                 <div className="button-row">
-                  <button type="button" className="button-small" onClick={() => void handleCreateProject(idea)} disabled={busy}>
-                    Create project
+                  <button type="button" className="button-small" onClick={() => reviewProject(idea)} disabled={busy}>
+                    Review project
                   </button>
                   <button type="button" className="button-secondary button-small" onClick={() => void handleFeedback(idea, "save")} disabled={busy}>
                     Save

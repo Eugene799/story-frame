@@ -67,6 +67,22 @@ export interface DiscoveryIdea {
   demo: boolean;
 }
 
+/**
+ * The reviewed summary a client accepts when a card becomes a project. Every
+ * field is explicit so the accepted view, not the original card, creates the
+ * project and its brief.
+ */
+export interface IdeaProjectDraft {
+  title: string;
+  topic: string;
+  audience: string;
+  goal: string;
+  tone: string;
+  durationSeconds: number;
+  summary: string;
+  outline: string[];
+}
+
 export interface DiscoveryQuotaBucketView {
   bucket: "search" | "units";
   used: number;

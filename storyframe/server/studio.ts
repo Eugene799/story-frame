@@ -23,6 +23,7 @@ import type {
   DiscoveryAccountView,
   DiscoveryStateResponse,
   FormatPlan,
+  IdeaProjectDraft,
   LanguageVariant,
   ProjectApproval,
   ProjectApprovalState,
@@ -199,6 +200,44 @@ function preferencesFrom(value: unknown): DiscoveryPreferences {
   };
 }
 
+/**
+ * The summary a client accepted before creating a project from a card. A
+ * body-less request keeps the legacy behavior and uses the idea's own fields;
+ * a body is validated field by field so the stored project matches the
+ * reviewed view exactly.
+ */
+function parseIdeaProjectDraft(
+  input: unknown,
+  idea: { title: string; angle: string; durationSeconds: number; outline: string[] },
+  preferences: DiscoveryPreferences,
+): IdeaProjectDraft {
+  if (input === undefined) {
+    return {
+      title: idea.title,
+      topic: idea.title,
+      audience: preferences.audience,
+      goal: preferences.contentGoal,
+      tone: preferences.tone,
+      durationSeconds: idea.durationSeconds,
+      summary: idea.angle,
+      outline: idea.outline,
+    };
+  }
+  if (!isRecord(input)) {
+    throw new ApiError(400, "INVALID_IDEA_PROJECT", "A project summary must be a JSON object.");
+  }
+  return {
+    title: text(input.title, "project.title", 240),
+    topic: text(input.topic, "project.topic", 240),
+    audience: optionalText(input.audience, "project.audience", 500),
+    goal: optionalText(input.goal, "project.goal", 120),
+    tone: optionalText(input.tone, "project.tone", 120),
+    durationSeconds: integer(input.durationSeconds, "project.durationSeconds", 15, 3600),
+    summary: optionalText(input.summary, "project.summary", 1000),
+    outline: stringList(input.outline, "project.outline", 20, 1000),
+  };
+}
+
 function ideaFrom(row: StudioRow): DiscoveryIdea {
   const data = row.data;
   const format = data.format === "long" ? "long" : "short";
@@ -317,7 +356,11 @@ export interface StudioService {
   savedIdeas(ownerId: string): Promise<DiscoveryIdea[]>;
   feedback(ownerId: string, ideaId: string, input: unknown): Promise<DiscoveryIdea>;
   replaceIdea(ownerId: string, ideaId: string): Promise<DiscoveryIdea>;
-  createProjectFromIdea(ownerId: string, ideaId: string): Promise<{ project: ProjectRecord; idea: DiscoveryIdea }>;
+  createProjectFromIdea(
+    ownerId: string,
+    ideaId: string,
+    draft?: unknown,
+  ): Promise<{ project: ProjectRecord; idea: DiscoveryIdea }>;
   brands(ownerId: string): Promise<BrandRecipe[]>;
   createBrand(ownerId: string, input: unknown): Promise<BrandRecipe>;
   deleteBrand(ownerId: string, id: string): Promise<void>;
@@ -939,6 +982,7 @@ async function recentIdeaTitles(ownerId: string): Promise<string[]> {
   async function createProjectFromIdea(
     ownerId: string,
     id: string,
+    draftInput?: unknown,
   ): Promise<{ project: ProjectRecord; idea: DiscoveryIdea }> {
     const row = await ideaRow(ownerId, id);
     if (typeof row.data.projectId === "string") {
@@ -946,45 +990,57 @@ async function recentIdeaTitles(ownerId: string): Promise<string[]> {
     }
     const preferences = await currentPreferences(ownerId);
     if (!preferences) throw new ApiError(400, "DISCOVERY_PREFERENCES_REQUIRED", "Set preferences before creating a project.");
-    const outline = stringList(row.data.outline, "idea.outline", 20, 1000);
-    if (outline.length === 0) throw new ApiError(422, "IDEA_OUTLINE_MISSING", "This idea has no outline to create scenes from.");
+    const ideaOutline = stringList(row.data.outline, "idea.outline", 20, 1000);
+    if (ideaOutline.length === 0) throw new ApiError(422, "IDEA_OUTLINE_MISSING", "This idea has no outline to create scenes from.");
     const ideaFormat: DiscoveryFormat = row.data.format === "long" ? "long" : "short";
+    const draft = parseIdeaProjectDraft(
+      draftInput,
+      {
+        title: text(row.data.title, "idea.title", 240),
+        angle: optionalText(row.data.angle, "idea.angle", 1000),
+        durationSeconds: integer(row.data.durationSeconds, "idea.durationSeconds", 15, 3600),
+        outline: ideaOutline,
+      },
+      preferences,
+    );
+    if (draft.outline.length === 0) {
+      throw new ApiError(422, "IDEA_OUTLINE_MISSING", "A project summary needs at least one outline scene.");
+    }
     const document = emptyDocument("story", ideaFormat);
-    const requestedDuration = integer(row.data.durationSeconds, "idea.durationSeconds", 15, 3600);
-    // New projects start at their format's floor. An idea created before a
-    // tighter plan may be longer than the brief allows, so clamp it to both
-    // bounds instead of refusing the conversion. A linked project is returned
-    // above and is never rewritten.
+    // New projects start at their format's floor. An accepted summary may be
+    // longer than the brief allows, so clamp it to both bounds instead of
+    // refusing the conversion. A linked project is returned above and is never
+    // rewritten.
     const duration = Math.min(
       maximumBriefSeconds(ideaFormat),
-      Math.max(minimumBriefSeconds(ideaFormat), requestedDuration),
+      Math.max(minimumBriefSeconds(ideaFormat), draft.durationSeconds),
     );
-    document.summary = optionalText(row.data.angle, "idea.angle", 1000);
+    document.summary = draft.summary;
     document.brief = {
       ...defaultBriefFor("story"),
-      topic: text(row.data.title, "idea.title", 240),
-      audience: preferences.audience,
-      goal: preferences.contentGoal,
+      topic: draft.topic,
+      audience: draft.audience,
+      goal: draft.goal,
       mode: "factual",
       format: ideaFormat,
       targetDurationSeconds: duration,
-      tone: preferences.tone,
+      tone: draft.tone,
     };
-    document.scenes = outline.map((body, index) => ({
+    document.scenes = draft.outline.map((body, index) => ({
       id: `scene-${randomUUID()}`,
       heading: `Scene ${index + 1}`,
       body,
       visualDirection: "",
       assetIds: [],
       onScreenText: "",
-      durationSeconds: Math.max(1, Math.round((duration / outline.length) * 10) / 10),
+      durationSeconds: Math.max(1, Math.round((duration / draft.outline.length) * 10) / 10),
       approved: false,
       approvedFingerprint: null,
       locks: { narration: false, visualDirection: false, onScreenText: false, duration: false },
     }));
     const project = await input.projects.create(ownerId, {
       projectType: "story",
-      title: text(row.data.title, "idea.title", 240).slice(0, 120),
+      title: draft.title.slice(0, 120),
       document,
     });
     const updated = await updateIdea(row, {
