@@ -54,6 +54,7 @@ function issueBody(sha: string, extra: string[] = []): string {
 }
 
 const BASELINE_STEP = "Record the release baseline and open the docs pull request";
+const CLOSE_STEP = "Close the post-deploy failure issues after a passing run";
 
 type WorkflowStep = {
   name: string;
@@ -511,7 +512,13 @@ function expectRedAndIssueFiled(
   expect(baseline.continueOnError).toBe(false);
   expect(runbook.continueOnError).toBe(true);
 
-  const outcomes = { wait: "success", preflight: "success", runbook: "failure", baseline: "failure" };
+  const outcomes = {
+    wait: "success",
+    preflight: "success",
+    runbook: "failure",
+    baseline: "failure",
+    close: "skipped",
+  };
   expect(evaluateCondition(baseline.if!, outcomes)).toBe(true);
   expect(evaluateCondition(issue.if!, outcomes)).toBe(true);
   expect(issue.run).toContain("gh issue create");
@@ -525,6 +532,7 @@ function expectRedAndIssueFiled(
       PREFLIGHT_RESULT: "success",
       RUNBOOK_RESULT: "failure",
       BASELINE_RESULT: "failure",
+      CLOSE_RESULT: "skipped",
     },
     encoding: "utf8",
   });
@@ -534,7 +542,9 @@ function expectRedAndIssueFiled(
   expect(ghCalls).toContain(`Post-deploy verification failed for ${SHORT}`);
   expect(ghCalls).toContain(`Failed step: ${BASELINE_STEP}`);
   expect(ghCalls).toContain("- Annotation: ");
-  expect(ghCalls).toContain("Step results: wait=success, preflight=success, runbook=failure, baseline=failure");
+  expect(ghCalls).toContain(
+    "Step results: wait=success, preflight=success, runbook=failure, baseline=failure, close=skipped",
+  );
   expect(ghCalls).toContain("--label post-deploy");
   expect(ghCalls).toContain(`<!-- post-deploy-commit: ${SHA} -->`);
 }
@@ -794,6 +804,72 @@ describe("deploy preflight baseline guard", () => {
     expect(readFileSync(fixture.ghLog, "utf8")).not.toContain("gh issue close 79");
   });
 
+  it("files an issue when the close step fails after a passing run", () => {
+    // The close step runs before the issue step, so a refused listing or a
+    // refused close is still reported. Before the reorder the issue step had
+    // already been skipped, so the run ended red with no record at all.
+    const fixture = createGuardFixture({
+      fix: "rewrite-nothing",
+      renderApiKey: "test-render-key",
+      failIssueListing: true,
+    });
+
+    expect(
+      evaluateCondition(close.if!, {
+        wait: "success",
+        preflight: "success",
+        runbook: "success",
+        baseline: "skipped",
+      }),
+    ).toBe(true);
+
+    const closeRun = spawnSync("bash", ["-c", close.run], {
+      cwd: fixture.directory,
+      env: fixture.env,
+      encoding: "utf8",
+    });
+    expect(closeRun.status).toBe(1);
+    const closeOutput = `${closeRun.stdout ?? ""}\n${closeRun.stderr ?? ""}`;
+    expect(closeOutput).toContain("::error::Could not list the open post-deploy issues");
+    expect(closeOutput).not.toContain("Closed issue");
+
+    const recorded = readRecordedEnv(fixture.env.GITHUB_ENV);
+    expect(recorded).toMatchObject({ POST_DEPLOY_FAILED_STEP: CLOSE_STEP });
+
+    expect(
+      evaluateCondition(issue.if!, {
+        wait: "success",
+        preflight: "success",
+        runbook: "success",
+        baseline: "skipped",
+        close: "failure",
+      }),
+    ).toBe(true);
+
+    const issueRun = spawnSync("bash", ["-c", issue.run], {
+      cwd: fixture.directory,
+      env: {
+        ...fixture.env,
+        ...recorded,
+        WAIT_RESULT: "success",
+        PREFLIGHT_RESULT: "success",
+        RUNBOOK_RESULT: "success",
+        BASELINE_RESULT: "skipped",
+        CLOSE_RESULT: "failure",
+        FAIL_ISSUE_LISTING: "",
+      },
+      encoding: "utf8",
+    });
+    expect(issueRun.status).toBe(0);
+
+    const ghCalls = readFileSync(fixture.ghLog, "utf8");
+    expect(ghCalls).toContain(`Post-deploy verification failed for ${SHORT}`);
+    expect(ghCalls).toContain(`Failed step: ${CLOSE_STEP}`);
+    expect(ghCalls).toContain(
+      "Step results: wait=success, preflight=success, runbook=success, baseline=skipped, close=failure",
+    );
+  });
+
   it("labels the issue it files and the one it comments on", () => {
     const created = createGuardFixture({ fix: "rewrite-nothing", renderApiKey: "test-render-key" });
     const createdRun = spawnSync("bash", ["-c", issue.run], {
@@ -804,6 +880,7 @@ describe("deploy preflight baseline guard", () => {
         PREFLIGHT_RESULT: "failure",
         RUNBOOK_RESULT: "skipped",
         BASELINE_RESULT: "skipped",
+        CLOSE_RESULT: "skipped",
       },
       encoding: "utf8",
     });
@@ -824,6 +901,7 @@ describe("deploy preflight baseline guard", () => {
         PREFLIGHT_RESULT: "failure",
         RUNBOOK_RESULT: "skipped",
         BASELINE_RESULT: "skipped",
+        CLOSE_RESULT: "skipped",
       },
       encoding: "utf8",
     });
@@ -853,6 +931,7 @@ describe("deploy preflight baseline guard", () => {
         preflight: "success",
         runbook: "success",
         baseline: "skipped",
+        close: "success",
       }),
     ).toBe(false);
     // It runs whether the cancellation lands in the wait or mid-preflight.
@@ -862,6 +941,7 @@ describe("deploy preflight baseline guard", () => {
         preflight: "skipped",
         runbook: "skipped",
         baseline: "skipped",
+        close: "skipped",
       }),
     ).toBe(true);
     expect(
@@ -870,6 +950,7 @@ describe("deploy preflight baseline guard", () => {
         preflight: "cancelled",
         runbook: "skipped",
         baseline: "skipped",
+        close: "skipped",
       }),
     ).toBe(true);
 
@@ -882,6 +963,7 @@ describe("deploy preflight baseline guard", () => {
         PREFLIGHT_RESULT: "skipped",
         RUNBOOK_RESULT: "skipped",
         BASELINE_RESULT: "skipped",
+        CLOSE_RESULT: "skipped",
       },
       encoding: "utf8",
     });
@@ -893,7 +975,7 @@ describe("deploy preflight baseline guard", () => {
     expect(ghCalls).toContain("--label post-deploy");
     expect(ghCalls).toContain(`<!-- post-deploy-commit: ${SHA} -->`);
     expect(ghCalls).toContain(
-      "Step results: wait=cancelled, preflight=skipped, runbook=skipped, baseline=skipped",
+      "Step results: wait=cancelled, preflight=skipped, runbook=skipped, baseline=skipped, close=skipped",
     );
     expect(ghCalls).toContain("the run was cancelled before a step could report a failure");
   });
@@ -938,6 +1020,7 @@ describe("deploy preflight baseline guard", () => {
       preflight: "skipped",
       runbook: "skipped",
       baseline: "skipped",
+      close: "skipped",
     };
     expect(evaluateCondition(issue.if!, outcomes)).toBe(true);
     const issueRun = spawnSync("bash", ["-c", issue.run], {
@@ -949,6 +1032,7 @@ describe("deploy preflight baseline guard", () => {
         PREFLIGHT_RESULT: "skipped",
         RUNBOOK_RESULT: "skipped",
         BASELINE_RESULT: "skipped",
+        CLOSE_RESULT: "skipped",
         CI_RESULT: "failure",
       },
       encoding: "utf8",
@@ -979,6 +1063,7 @@ describe("deploy preflight baseline guard", () => {
         PREFLIGHT_RESULT: "failure",
         RUNBOOK_RESULT: "skipped",
         BASELINE_RESULT: "skipped",
+        CLOSE_RESULT: "skipped",
       },
       encoding: "utf8",
     });
@@ -1105,6 +1190,7 @@ describe("deploy preflight baseline guard", () => {
       preflight: "failure",
       runbook: "skipped",
       baseline: "skipped",
+      close: "skipped",
     };
     expect(evaluateCondition(issue.if!, outcomes)).toBe(true);
     const issueRun = spawnSync("bash", ["-c", issue.run], {
@@ -1116,6 +1202,7 @@ describe("deploy preflight baseline guard", () => {
         PREFLIGHT_RESULT: "failure",
         RUNBOOK_RESULT: "skipped",
         BASELINE_RESULT: "skipped",
+        CLOSE_RESULT: "skipped",
       },
       encoding: "utf8",
     });
@@ -1261,6 +1348,7 @@ describe("deploy preflight baseline guard", () => {
         preflight: "success",
         runbook: "failure",
         baseline: "success",
+        close: "success",
       }),
     ).toBe(false);
     expect(

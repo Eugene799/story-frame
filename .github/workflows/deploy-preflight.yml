@@ -513,101 +513,11 @@ jobs:
           path: storyframe/preflight.log
           if-no-files-found: ignore
           retention-days: 14
-      - name: File an issue instead of failing silently
-        # The baseline step records a stale baseline itself and merges its pull
-        # request once the required check is green, so a finished automation
-        # does not also need an issue that someone has to close by hand. This
-        # step runs even after a failure, so it names the conditions instead of
-        # asking `failure()`: a verification that did not pass (the preflight
-        # failed, was skipped, or never ran), or a baseline step that could not
-        # finish (missing key, a check that does not fail on the record, a
-        # refused merge).
-        #
-        # `always()` rather than `!cancelled()` is deliberate: the 25-minute
-        # job limit ends this job as `cancelled`, and GitHub re-evaluates the
-        # unfinished steps only in a job that is already running. A dependent
-        # job cannot cover that case. This is the one place that files the
-        # issue; no other job or step writes the same record.
-        if: >-
-          always() &&
-          (steps.wait.outcome != 'success' ||
-          steps.preflight.outcome != 'success' ||
-          (steps.runbook.outcome == 'failure' && steps.baseline.outcome != 'success'))
-        env:
-          WAIT_RESULT: ${{ steps.wait.outcome || 'skipped' }}
-          PREFLIGHT_RESULT: ${{ steps.preflight.outcome || 'skipped' }}
-          RUNBOOK_RESULT: ${{ steps.runbook.outcome || 'skipped' }}
-          BASELINE_RESULT: ${{ steps.baseline.outcome || 'skipped' }}
-          CI_RESULT: ${{ github.event.workflow_run.conclusion || 'not a CI run' }}
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          sha="${EXPECTED_COMMIT:-unknown}"
-          short="${sha:0:7}"
-          export TITLE="Post-deploy verification failed for ${short}"
-          run_url="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
-          failed_step="${POST_DEPLOY_FAILED_STEP:-not recorded}"
-          ci_result="${CI_RESULT:-not recorded}"
-          # A cancelled run never reaches the step that records a failure; the
-          # job limit interrupts it. Name the cancellation instead of leaving
-          # the reason blank.
-          if [ "$failed_step" = "not recorded" ] && \
-            [[ " ${WAIT_RESULT} ${PREFLIGHT_RESULT} ${RUNBOOK_RESULT} ${BASELINE_RESULT} " == *" cancelled "* ]]; then
-            failed_step="none: the run was cancelled before a step could report a failure (a manual cancel, or the job's 25-minute limit)"
-          fi
-          annotation="${POST_DEPLOY_ANNOTATION:-not recorded}"
-          LABEL="post-deploy"
-          # `gh issue create --label` rejects a label the repository no longer
-          # has, which would leave this failure unreported; ensure it exists.
-          gh label create "$LABEL" \
-            --description "A post-deploy verification run failed; closed when a verification passes" \
-            --color FBCA04 > /dev/null 2>&1 || true
-          # The hidden marker line names the verified commit. The prose also
-          # carries SHAs (run URLs, other commits), so the close step reads the
-          # marker instead of the first 40-character hex string it can find.
-          body="$(printf '%s\n' \
-            "The post-deploy verification of \`${sha}\` failed." \
-            "" \
-            "- Run: ${run_url}" \
-            "- CI result: ${ci_result}" \
-            "- Failed step: ${failed_step}" \
-            "- Annotation: ${annotation}" \
-            "- Step results: wait=${WAIT_RESULT}, preflight=${PREFLIGHT_RESULT}, runbook=${RUNBOOK_RESULT}, baseline=${BASELINE_RESULT}" \
-            "" \
-            "The commit is still live: the preflight verifies a deploy, it does not gate one." \
-            "" \
-            "If only the recorded baseline is stale, the workflow rewrites the rows, opens a \`Record the <short> release baseline\` pull request, and merges it once its required check is green, instead of filing this issue; when that pull request was not opened or was not merged, reproduce the check locally and let it rewrite the rows:" \
-            "" \
-            "    export GH_TOKEN=<token with repository read access>  # proves a documentation-only gap" \
-            "    export RENDER_API_KEY=<Render key>  # optional: also checks the deploy row" \
-            "    export RENDER_SERVICE_ID=srv-dc3vnonf3r2c739s443g" \
-            "    npm run check:runbook -- ${PREFLIGHT_ORIGIN} --fix" \
-            "" \
-            "\`GH_TOKEN\` (or the \`GITHUB_TOKEN\` this workflow sets) is required to prove that a newer live commit is documentation only; without it the check reports the gap as unproven and fails. \`--fix\` rewrites the \`Deployed commit\` and \`Last deploy\` rows in \`storyframe/docs/runbooks/release.md\`; commit them and land the change through a pull request. If the cause is not the record, fix it in the code instead, then re-run this workflow." \
-            "" \
-            "<!-- post-deploy-commit: ${sha} -->")"
-          # Every open issue, not the first hundred: the issue this run should
-          # comment on can be past the first page, and a second issue for one
-          # failure is what the lookup exists to prevent. A failed read must
-          # not look like "no existing issue", so it fails the step.
-          if ! existing="$(gh api --paginate \
-            "repos/${GITHUB_REPOSITORY}/issues?state=open&per_page=100" \
-            | jq -s -r --arg title "$TITLE" \
-              'add // [] | map(select(.title == $title))[0].number // empty')"; then
-            echo "::error::Could not list the open issues to find the record for ${short}; no issue was filed or commented. Fix the token's access and re-run this workflow."
-            exit 1
-          fi
-          if [ -n "${existing:-}" ]; then
-            gh issue comment "$existing" --body "$body"
-            # Issues filed before the label existed still carry it after a
-            # recurrence; failing to add it must not fail the run.
-            gh issue edit "$existing" --add-label "$LABEL" > /dev/null \
-              || echo "::warning::Could not add the ${LABEL} label to issue #${existing}."
-            echo "Commented on issue #${existing}."
-          else
-            gh issue create --title "$TITLE" --body "$body" --label "$LABEL"
-          fi
       - name: Close the post-deploy failure issues after a passing run
+        # This step runs before the issue step below on purpose: a refused
+        # listing or a refused close is a step that did not finish, and the
+        # issue step must still file the record for it.
+        id: close
         # A re-run, a later verification of the branch, or the baseline pull
         # request merging all mean the earlier post-deploy failures are
         # superseded. Close those issues instead of leaving them for a person
@@ -674,3 +584,102 @@ jobs:
                 ;;
             esac
           done <<< "$issues"
+
+      - name: File an issue instead of failing silently
+        # The baseline step records a stale baseline itself and merges its pull
+        # request once the required check is green, so a finished automation
+        # does not also need an issue that someone has to close by hand. This
+        # step runs even after a failure, so it names the conditions instead of
+        # asking `failure()`: a verification that did not pass (the preflight
+        # failed, was skipped, or never ran), a baseline step that could not
+        # finish (missing key, a check that does not fail on the record, a
+        # refused merge), or the close step above, which runs before this one
+        # for exactly that reason: a refused listing or close there would
+        # otherwise end the run red with no issue at all.
+        #
+        # `always()` rather than `!cancelled()` is deliberate: the 25-minute
+        # job limit ends this job as `cancelled`, and GitHub re-evaluates the
+        # unfinished steps only in a job that is already running. A dependent
+        # job cannot cover that case. This is the one place that files the
+        # issue; no other job or step writes the same record.
+        if: >-
+          always() &&
+          (steps.wait.outcome != 'success' ||
+          steps.preflight.outcome != 'success' ||
+          steps.close.outcome != 'success' ||
+          (steps.runbook.outcome == 'failure' && steps.baseline.outcome != 'success'))
+        env:
+          WAIT_RESULT: ${{ steps.wait.outcome || 'skipped' }}
+          PREFLIGHT_RESULT: ${{ steps.preflight.outcome || 'skipped' }}
+          RUNBOOK_RESULT: ${{ steps.runbook.outcome || 'skipped' }}
+          BASELINE_RESULT: ${{ steps.baseline.outcome || 'skipped' }}
+          CLOSE_RESULT: ${{ steps.close.outcome || 'skipped' }}
+          CI_RESULT: ${{ github.event.workflow_run.conclusion || 'not a CI run' }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          sha="${EXPECTED_COMMIT:-unknown}"
+          short="${sha:0:7}"
+          export TITLE="Post-deploy verification failed for ${short}"
+          run_url="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+          failed_step="${POST_DEPLOY_FAILED_STEP:-not recorded}"
+          ci_result="${CI_RESULT:-not recorded}"
+          # A cancelled run never reaches the step that records a failure; the
+          # job limit interrupts it. Name the cancellation instead of leaving
+          # the reason blank.
+          if [ "$failed_step" = "not recorded" ] && \
+            [[ " ${WAIT_RESULT} ${PREFLIGHT_RESULT} ${RUNBOOK_RESULT} ${BASELINE_RESULT} " == *" cancelled "* ]]; then
+            failed_step="none: the run was cancelled before a step could report a failure (a manual cancel, or the job's 25-minute limit)"
+          fi
+          annotation="${POST_DEPLOY_ANNOTATION:-not recorded}"
+          LABEL="post-deploy"
+          # `gh issue create --label` rejects a label the repository no longer
+          # has, which would leave this failure unreported; ensure it exists.
+          gh label create "$LABEL" \
+            --description "A post-deploy verification run failed; closed when a verification passes" \
+            --color FBCA04 > /dev/null 2>&1 || true
+          # The hidden marker line names the verified commit. The prose also
+          # carries SHAs (run URLs, other commits), so the close step reads the
+          # marker instead of the first 40-character hex string it can find.
+          body="$(printf '%s\n' \
+            "The post-deploy verification of \`${sha}\` failed." \
+            "" \
+            "- Run: ${run_url}" \
+            "- CI result: ${ci_result}" \
+            "- Failed step: ${failed_step}" \
+            "- Annotation: ${annotation}" \
+            "- Step results: wait=${WAIT_RESULT}, preflight=${PREFLIGHT_RESULT}, runbook=${RUNBOOK_RESULT}, baseline=${BASELINE_RESULT}, close=${CLOSE_RESULT}" \
+            "" \
+            "The commit is still live: the preflight verifies a deploy, it does not gate one." \
+            "" \
+            "If only the recorded baseline is stale, the workflow rewrites the rows, opens a \`Record the <short> release baseline\` pull request, and merges it once its required check is green, instead of filing this issue; when that pull request was not opened or was not merged, reproduce the check locally and let it rewrite the rows:" \
+            "" \
+            "    export GH_TOKEN=<token with repository read access>  # proves a documentation-only gap" \
+            "    export RENDER_API_KEY=<Render key>  # optional: also checks the deploy row" \
+            "    export RENDER_SERVICE_ID=srv-dc3vnonf3r2c739s443g" \
+            "    npm run check:runbook -- ${PREFLIGHT_ORIGIN} --fix" \
+            "" \
+            "\`GH_TOKEN\` (or the \`GITHUB_TOKEN\` this workflow sets) is required to prove that a newer live commit is documentation only; without it the check reports the gap as unproven and fails. \`--fix\` rewrites the \`Deployed commit\` and \`Last deploy\` rows in \`storyframe/docs/runbooks/release.md\`; commit them and land the change through a pull request. If the cause is not the record, fix it in the code instead, then re-run this workflow." \
+            "" \
+            "<!-- post-deploy-commit: ${sha} -->")"
+          # Every open issue, not the first hundred: the issue this run should
+          # comment on can be past the first page, and a second issue for one
+          # failure is what the lookup exists to prevent. A failed read must
+          # not look like "no existing issue", so it fails the step.
+          if ! existing="$(gh api --paginate \
+            "repos/${GITHUB_REPOSITORY}/issues?state=open&per_page=100" \
+            | jq -s -r --arg title "$TITLE" \
+              'add // [] | map(select(.title == $title))[0].number // empty')"; then
+            echo "::error::Could not list the open issues to find the record for ${short}; no issue was filed or commented. Fix the token's access and re-run this workflow."
+            exit 1
+          fi
+          if [ -n "${existing:-}" ]; then
+            gh issue comment "$existing" --body "$body"
+            # Issues filed before the label existed still carry it after a
+            # recurrence; failing to add it must not fail the run.
+            gh issue edit "$existing" --add-label "$LABEL" > /dev/null \
+              || echo "::warning::Could not add the ${LABEL} label to issue #${existing}."
+            echo "Commented on issue #${existing}."
+          else
+            gh issue create --title "$TITLE" --body "$body" --label "$LABEL"
+          fi
