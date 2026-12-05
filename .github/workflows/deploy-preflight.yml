@@ -438,6 +438,9 @@ jobs:
           # clicked. Branch protection reports the pull request CLEAN only once
           # that check on the head is green, so poll that state and merge.
           deadline=$((SECONDS + 540))
+          updates=0
+          max_updates=2
+          update_requested_for=""
           while true; do
             # GitHub can report `statusCheckRollup: null` while it recomputes
             # mergeability after a check finishes. That is not a failure, so
@@ -454,10 +457,36 @@ jobs:
               fail "The baseline pull request #${pr} has a failing check (${failed}), so it was not merged."
             fi
             if [ "$merge_state" = "CLEAN" ]; then break; fi
+            if [ "$merge_state" = "BEHIND" ]; then
+              # A baseline pull request goes BEHIND whenever another merge lands
+              # on the base branch first. Waiting cannot fix that: the branch has
+              # to be updated, and GitHub applies that asynchronously, so the
+              # poll keeps running on the head the update produces. The updated
+              # head gets its own CI run, so its 9 minutes start again; the
+              # update count keeps that bounded.
+              if [ "$updates" -ge "$max_updates" ]; then
+                fail "Baseline pull request #${pr} is still BEHIND ${BASE_BRANCH} after ${updates} branch updates; merge it by hand once its check is green."
+              fi
+              if [ "$update_requested_for" = "$head_sha" ]; then
+                # The update for this head is already requested; wait for the
+                # new head instead of asking again.
+                :
+              else
+                if ! gh api --method PUT \
+                  "repos/${GITHUB_REPOSITORY}/pulls/${pr}/update-branch" \
+                  -f expected_head_sha="${head_sha}" > /dev/null; then
+                  fail "Baseline pull request #${pr} is behind ${BASE_BRANCH}, and updating its branch failed; merge it in GitHub once it is current, or resolve the conflict it reports."
+                fi
+                updates=$((updates + 1))
+                update_requested_for="$head_sha"
+                deadline=$((SECONDS + 540))
+                echo "Baseline pull request #${pr} was behind ${BASE_BRANCH}; updated the branch (${updates}/${max_updates}) and re-polling the new head."
+              fi
+            fi
             if [ "$SECONDS" -ge "$deadline" ]; then
               fail "Baseline pull request #${pr} did not become mergeable within 9 minutes (state: ${merge_state:-unknown}); merge it by hand once its check is green."
             fi
-            sleep 15
+            sleep "${BASELINE_RETRY_DELAY_SECONDS:-15}"
           done
           if [ -z "$head_sha" ]; then
             fail "Baseline pull request #${pr} reported CLEAN without a head SHA, so the merge cannot be pinned to the commit its check approved; merge it in GitHub after checking the branch head."
