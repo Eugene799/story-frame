@@ -1600,14 +1600,20 @@ for comments and exact-fingerprint approval.
 - **D1–D5 discovery:** preferences (short-form ideas are clamped to 60 seconds, the plan's per-movie cap; a stored legacy value outside that range is normalized to 60 on read; project briefs carry a durable short/long marker and short-form writes are clamped to 60 seconds while long-form writes are floored at 120 seconds, and the render gate remains 1 second), six demo evidence-backed idea cards, save,
   dismiss, replace, feedback, new-batch refresh, and conversion into an editable
   story project with provenance retained in the idea record. Every card is
-  labeled demo; no live trend source, metric, or claim is fabricated. A read-only
+  labeled demo by default; no live trend source, metric, or claim is fabricated. A read-only
   YouTube evidence adapter with an injected Data API client and a durable
   Pacific-Time quota ledger exists in `server/discovery-youtube.ts` and is tested
   against fakes. `server/studio-providers.ts` is the wiring seam: it defaults to
   the fake bundle and swaps in live evidence only when
   `YOUTUBE_DISCOVERY_MODE=live`, an `AIza` Data API key, and the Supabase ledger
-  configuration all exist. A `live` request that falls back logs one reason-only
-  startup warning. `GET /api/studio/discover` is read-only; an absent or expired
+  configuration all exist. Ideas have their own opt-in Ollama adapter in
+  `server/discovery-ideas.ts`: with `DISCOVERY_IDEA_MODE=live`, an
+  `OLLAMA_API_KEY`, and an allowlisted `DISCOVERY_IDEA_MODEL` (default `gemma`),
+  one bounded call writes the six cards, the server validates every field and
+  requires each citation to be a supplied evidence id, and at most one repair is
+  allowed; a second invalid reply is refused. Without all three inputs the fake
+  generator still writes the cards. A `live` request that falls back logs one
+  reason-only startup warning. `GET /api/studio/discover` is read-only; an absent or expired
   batch returns `needsBatch` and waits for the explicit refresh route. A refresh
   of an existing batch reuses its saved video ids through one `videos.list`
   call, with no `search.list`; first batches, per-account caps, the search lock,

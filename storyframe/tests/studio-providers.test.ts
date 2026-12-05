@@ -4,6 +4,7 @@ import {
   discoveryStartupWarning,
   selectStudioProviders,
   type DiscoveryEvidenceDemoReason,
+  type IdeaDemoReason,
 } from "../server/studio-providers";
 import { startTestServer } from "./server-helpers";
 
@@ -231,6 +232,115 @@ describe("selectStudioProviders", () => {
       { YOUTUBE_DISCOVERY_MODE: "live", YOUTUBE_DATA_API_KEY: KEY },
       selection.discovery,
     )).toBeNull();
+  });
+});
+
+describe("studio idea provider selection", () => {
+  function ideaPayload(evidenceIds: string[]) {
+    return {
+      ideas: Array.from({ length: 6 }, (_, index) => ({
+        title: `Original angle ${index + 1}`,
+        hook: `Hook ${index + 1}`,
+        angle: `Angle ${index + 1}`,
+        audienceFit: "Independent filmmakers",
+        durationSeconds: 45,
+        contentGoal: "educate",
+        prompt: `Prompt ${index + 1}`,
+        outline: ["Open", "Test", "Close"],
+        evidenceIds,
+        limitations: ["Model limitation."],
+      })),
+    };
+  }
+
+  it.each<[string, NodeJS.ProcessEnv, IdeaDemoReason]>([
+    ["no mode", {}, "disabled"],
+    ["explicit demo", { DISCOVERY_IDEA_MODE: "demo" }, "disabled"],
+    ["unknown mode", { DISCOVERY_IDEA_MODE: "sometimes" }, "invalid-mode"],
+    ["live without a key", { DISCOVERY_IDEA_MODE: "live", OLLAMA_API_KEY: "" }, "missing-key"],
+    [
+      "live with an unknown model",
+      { DISCOVERY_IDEA_MODE: "live", OLLAMA_API_KEY: "k", DISCOVERY_IDEA_MODEL: "not-a-model" },
+      "model-unavailable",
+    ],
+  ])("keeps the deterministic ideas when live is unavailable: %s", (_name, env, reason) => {
+    const selection = selectStudioProviders({
+      env,
+      supabaseUrl: null,
+      supabaseServiceRoleKey: null,
+    });
+
+    expect(selection.ideas).toEqual({ mode: "demo", reason });
+    expect(selection.providers.ideaMode).toBe("demo");
+  });
+
+  it("writes cards with the selected Ollama model while the rest of the bundle stays fake", async () => {
+    let cited: string[] = [];
+    const bodies: Record<string, unknown>[] = [];
+    const selection = selectStudioProviders({
+      env: {
+        DISCOVERY_IDEA_MODE: " Live ",
+        OLLAMA_API_KEY: "test-ollama-key",
+        DISCOVERY_IDEA_MODEL: "glm",
+      },
+      supabaseUrl: null,
+      supabaseServiceRoleKey: null,
+      fetchImpl: (async (input: RequestInfo | URL, init?: RequestInit) => {
+        if (String(input) !== "https://ollama.com/api/chat") {
+          throw new Error(`unexpected request ${String(input)}`);
+        }
+        bodies.push(JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>);
+        return json({
+          message: { content: JSON.stringify(ideaPayload(cited)) },
+          model: "glm-5.3-flash",
+        });
+      }) as typeof fetch,
+    });
+
+    expect(selection.ideas).toEqual({ mode: "ollama", modelId: "glm" });
+    expect(selection.discovery).toEqual({ mode: "demo", reason: "disabled" });
+    expect(selection.providers.ideaMode).toBe("ollama");
+    expect(selection.providers.translator).toBe("fake");
+    expect(selection.providers.evidenceMode).toBe("demo");
+
+    // The deterministic demo evidence still drives the cards, and the model
+    // may only cite its ids.
+    const evidence = await selection.providers.evidence(OWNER, PREFS, NOW);
+    cited = evidence.slice(0, 2).map((item) => item.id);
+    const ideas = await selection.providers.ideas({
+      preferences: PREFS,
+      evidence,
+      format: "short",
+      count: 6,
+      avoid: [],
+    });
+
+    expect(ideas).toHaveLength(6);
+    expect(ideas.every((idea) => idea.demo && idea.evidenceClass === "demo")).toBe(true);
+    expect(ideas[0].evidenceIds).toEqual(cited);
+    expect(bodies).toHaveLength(1);
+    expect(bodies[0]).toMatchObject({ model: "glm-5.3-flash", stream: false, think: false });
+    const prompt = (bodies[0].messages as Array<{ content: string }>)[0].content;
+    expect(prompt).toContain(cited[0]);
+    expect(prompt).toContain(PREFS.niche);
+  });
+
+  it("logs one reason-only warning when live ideas are requested without a key", async () => {
+    const warnings: string[] = [];
+    const app = await startTestServer({
+      env: { DISCOVERY_IDEA_MODE: "live", OLLAMA_API_KEY: "" },
+      logger: {
+        error: () => undefined,
+        warn: (message) => warnings.push(message),
+      },
+    });
+    try {
+      expect(warnings).toEqual([
+        "[studio] Live idea generation requested but stayed demo (missing-key); no Ollama request was made.",
+      ]);
+    } finally {
+      await app.close();
+    }
   });
 });
 

@@ -31,6 +31,8 @@ export interface StudioProviders {
   readonly translator: "fake";
   /** Which evidence source this bundle can safely refresh from. */
   readonly evidenceMode: StudioEvidenceMode;
+  /** Which idea source wrote the cards this bundle returns. */
+  readonly ideaMode: "demo" | "ollama";
   evidence(ownerId: string, preferences: DiscoveryPreferences, now: number): Promise<DiscoveryEvidence[]>;
   refreshEvidence(
     ownerId: string,
@@ -124,6 +126,7 @@ export function createFakeStudioProviders(): StudioProviders {
     name: "fake",
     translator: "fake",
     evidenceMode: "demo",
+    ideaMode: "demo",
 
     async evidence(_ownerId, preferences, now) {
       return fakeEvidence(preferences, now);

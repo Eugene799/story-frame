@@ -102,6 +102,7 @@ import {
 } from "./youtube-oauth";
 import {
   discoveryStartupWarning,
+  ideaStartupWarning,
   selectStudioProviders,
   type StudioProvidersSelection,
 } from "./studio-providers";
@@ -1653,14 +1654,16 @@ export function createStoryframeServer(options: ServerOptions = {}): Server {
     },
   };
 
-  // Discovery evidence is the only swap this seam can make: it stays on the
-  // fake bundle unless YOUTUBE_DISCOVERY_MODE=live and every prerequisite is
-  // present. Ideas, translation, publishing, and analytics stay demo.
+  // Discovery evidence and idea generation are separate opt-ins in this seam:
+  // each stays on the fake bundle unless its own mode, credential, and (for
+  // evidence) ledger prerequisites are present. Translation, publishing, and
+  // analytics stay demo in every combination.
   const studioEnv = options.env ?? process.env;
   const studioProviders: StudioProvidersSelection = options.studioProviders
     ? {
         providers: options.studioProviders,
         discovery: { mode: "demo", reason: "disabled" },
+        ideas: { mode: "demo", reason: "disabled" },
       }
     : selectStudioProviders({
         env: studioEnv,
@@ -1668,9 +1671,13 @@ export function createStoryframeServer(options: ServerOptions = {}): Server {
         supabaseServiceRoleKey: config.supabaseServiceRoleKey,
         timeoutMs: config.authTimeoutMs,
         fetchImpl,
+        apiKey: config.apiKey,
+        ideaTimeoutMs: config.providerTimeoutMs,
       });
   const discoveryWarning = discoveryStartupWarning(studioEnv, studioProviders.discovery);
   if (discoveryWarning) log.warn?.(discoveryWarning);
+  const ideaWarning = ideaStartupWarning(studioEnv, studioProviders.ideas);
+  if (ideaWarning) log.warn?.(ideaWarning);
 
   const studio: StudioService | null =
     studioStore && projectStore && projectAccess
