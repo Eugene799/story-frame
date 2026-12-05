@@ -43,6 +43,7 @@ import {
 import { findModel, resolveModels } from "./models";
 import { createYouTubeDataClient, isYouTubeDataApiKey } from "./youtube-data";
 import { createYouTubePublisher, YouTubePublishError } from "./youtube-publish";
+import { createYouTubeReconciler, YouTubeReconcileError } from "./youtube-reconcile";
 
 export type DiscoveryEvidenceDemoReason =
   | "disabled"
@@ -187,10 +188,15 @@ function selectIdeas(
 function selectPublish(
   env: NodeJS.ProcessEnv,
   options: StudioProvidersSelectionOptions,
-): { selection: StudioPublishSelection; publisher: StudioProviders["publish"] | null } {
+): {
+  selection: StudioPublishSelection;
+  publisher: StudioProviders["publish"] | null;
+  reconciler: StudioProviders["reconcile"] | null;
+} {
   const demo = (reason: StudioPublishDemoReason) => ({
     selection: { mode: "demo", reason } as const,
     publisher: null,
+    reconciler: null,
   });
 
   const mode = (env.YOUTUBE_PUBLISH_MODE ?? "").trim().toLowerCase();
@@ -199,6 +205,7 @@ function selectPublish(
   if (!options.publishReady) return demo("not-configured");
 
   const uploader = createYouTubePublisher({ fetchImpl: options.fetchImpl });
+  const reconciler = createYouTubeReconciler({ fetchImpl: options.fetchImpl });
   const publisher: StudioProviders["publish"] = async (input: StudioPublishInput) => {
     if (!input.videoUrl) {
       throw new ApiError(409, "PUBLICATION_RENDER_REQUIRED", "Render and finish a video before publishing to YouTube.");
@@ -233,7 +240,21 @@ function selectPublish(
       throw new ApiError(502, "PUBLICATION_FAILED", "YouTube did not accept the upload.");
     }
   };
-  return { selection: { mode: "youtube" }, publisher };
+  const reconcile: NonNullable<StudioProviders["reconcile"]> = async (input) => {
+    try {
+      return await reconciler.reconcile(input);
+    } catch (error) {
+      if (!(error instanceof YouTubeReconcileError)) throw error;
+      if (error.code === "auth") {
+        throw new ApiError(409, "YOUTUBE_REAUTH_REQUIRED", "YouTube rejected the channel authorization; connect the channel again.");
+      }
+      if (error.code === "quota") {
+        throw new ApiError(429, "YOUTUBE_QUOTA_EXCEEDED", "The YouTube lookup quota is exhausted for today.");
+      }
+      throw new ApiError(502, "PUBLICATION_RECONCILIATION_FAILED", "YouTube could not be checked for the upload.");
+    }
+  };
+  return { selection: { mode: "youtube" }, publisher, reconciler: reconcile };
 }
 
 export function selectStudioProviders(
@@ -252,8 +273,13 @@ export function selectStudioProviders(
         ideas: ideas.generator.ideas,
       }
     : evidence.providers;
-  if (publish.publisher) {
-    providers = { ...providers, publishMode: "youtube", publish: publish.publisher };
+  if (publish.publisher && publish.reconciler) {
+    providers = {
+      ...providers,
+      publishMode: "youtube",
+      publish: publish.publisher,
+      reconcile: publish.reconciler,
+    };
   }
 
   return {
