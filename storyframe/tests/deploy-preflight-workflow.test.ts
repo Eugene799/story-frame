@@ -295,6 +295,10 @@ function createGuardFixture(options: {
   failIssueClose?: boolean;
   /** Makes the post-merge preflight dispatch fail. */
   failWorkflowDispatch?: boolean;
+  /** Makes the open-issue listing fail. */
+  failIssueListing?: boolean;
+  /** Makes the open-pull listing fail. */
+  failPullListing?: boolean;
 }): GuardFixture {
   const directory = mkdtempSync(join(tmpdir(), "preflight-guard-"));
   mkdirSync(join(directory, "docs/runbooks"), { recursive: true });
@@ -366,6 +370,7 @@ function createGuardFixture(options: {
       '    case "$*" in',
       '      *"/compare/"*) echo "${COMPARE_STATUS:-ahead}" ;;',
       '      *"/issues?state=open"*)',
+      '        if [ "${FAIL_ISSUE_LISTING:-}" = "1" ]; then echo "simulated issue listing failure" >&2; exit 1; fi',
       '        if [ -n "${EXISTING_ISSUE:-}" ]; then',
       '          short="${EXPECTED_COMMIT:0:7}"',
       '          issue_body="${EXISTING_ISSUE_BODY:-The post-deploy verification of ${EXPECTED_COMMIT} failed.}"',
@@ -373,7 +378,7 @@ function createGuardFixture(options: {
       '        else',
       '          echo "[]"',
       '        fi ;;',
-      '      *"/pulls?state=open"*) echo "[]" ;;',
+      '      *"/pulls?state=open"*) if [ "${FAIL_PULL_LISTING:-}" = "1" ]; then echo "simulated pull listing failure" >&2; exit 1; fi; echo "[]" ;;',
       '    esac',
       '    exit 0 ;;',
       '  *) echo "unexpected gh call: $*" >&2; exit 99 ;;',
@@ -461,6 +466,10 @@ function createGuardFixture(options: {
   else delete env.FAIL_ISSUE_CLOSE;
   if (options.failWorkflowDispatch) env.FAIL_WORKFLOW_DISPATCH = "1";
   else delete env.FAIL_WORKFLOW_DISPATCH;
+  if (options.failIssueListing) env.FAIL_ISSUE_LISTING = "1";
+  else delete env.FAIL_ISSUE_LISTING;
+  if (options.failPullListing) env.FAIL_PULL_LISTING = "1";
+  else delete env.FAIL_PULL_LISTING;
 
   return { directory, runbookPath, runbook: RUNBOOK_FIXTURE, ghLog, npmLog, curlLog, env };
 }
@@ -952,6 +961,73 @@ describe("deploy preflight baseline guard", () => {
     expect(ghCalls).toContain(`<!-- post-deploy-commit: ${SHA} -->`);
     expect(ghCalls).toContain(`Failed step: ${guard.name}`);
     expect(ghCalls).toContain("CI result: failure");
+  });
+
+  it("fails instead of filing a duplicate when the open-issue listing fails", () => {
+    // A failed read must not look like "no existing issue": that would open a
+    // second issue for the same commit and leave the run green.
+    const fixture = createGuardFixture({
+      fix: "rewrite-nothing",
+      renderApiKey: "test-render-key",
+      failIssueListing: true,
+    });
+    const result = spawnSync("bash", ["-c", issue.run], {
+      cwd: fixture.directory,
+      env: {
+        ...fixture.env,
+        WAIT_RESULT: "success",
+        PREFLIGHT_RESULT: "failure",
+        RUNBOOK_RESULT: "skipped",
+        BASELINE_RESULT: "skipped",
+      },
+      encoding: "utf8",
+    });
+
+    expect(result.status).toBe(1);
+    expect(`${result.stdout}${result.stderr}`).toContain("Could not list the open issues");
+    const ghCalls = readFileSync(fixture.ghLog, "utf8");
+    expect(ghCalls).not.toContain("gh issue create");
+    expect(ghCalls).not.toContain("gh issue comment");
+  });
+
+  it("fails when the open-issue listing fails before closing", () => {
+    // A failed read must not look like "no open issues": the passing run would
+    // stay green while every stale issue stayed open.
+    const fixture = createGuardFixture({
+      fix: "rewrite-nothing",
+      renderApiKey: "test-render-key",
+      failIssueListing: true,
+    });
+    const result = spawnSync("bash", ["-c", close.run], {
+      cwd: fixture.directory,
+      env: fixture.env,
+      encoding: "utf8",
+    });
+
+    expect(result.status).toBe(1);
+    expect(`${result.stdout}${result.stderr}`).toContain(
+      "Could not list the open post-deploy issues",
+    );
+    expect(readFileSync(fixture.ghLog, "utf8")).not.toContain("gh issue close");
+  });
+
+  it("fails when the open-pull listing fails after the merge", () => {
+    // The baseline pull request has already merged; a failed listing must not
+    // leave a superseded one open with the run still green.
+    const fixture = createGuardFixture({
+      fix: "miss-then-rewrite",
+      renderApiKey: "test-render-key",
+      failPullListing: true,
+    });
+    const { status, output } = runBaselineStep(fixture, baseline);
+
+    expect(status).toBe(1);
+    expect(output).toContain("Could not list the open baseline pull requests");
+    expect(readRecordedEnv(fixture.env.GITHUB_ENV)).toMatchObject({
+      POST_DEPLOY_FAILED_STEP: BASELINE_STEP,
+    });
+
+    expectRedAndIssueFiled(fixture, baseline, runbook, issue);
   });
 
   it("pages through the open issues and pull requests instead of stopping at 100", () => {
