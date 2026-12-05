@@ -889,6 +889,71 @@ describe("deploy preflight baseline guard", () => {
     expect(ghCalls).toContain("the run was cancelled before a step could report a failure");
   });
 
+  it("files the issue when CI fails on a deploy-branch push", () => {
+    // Render deploys on the commit even when CI is red. The verify job must
+    // still start (no conclusion gate on the job) so the guard can stop it and
+    // the issue step can record that the push deployed unverified.
+    const verifyStart = WORKFLOW.indexOf("  verify:");
+    const verifyHeader = WORKFLOW.slice(
+      verifyStart,
+      WORKFLOW.indexOf("    runs-on:", verifyStart),
+    );
+    expect(verifyHeader).toContain("github.event.workflow_run.event == 'push'");
+    expect(verifyHeader).not.toContain("conclusion");
+
+    const guard = step(steps, "Stop when CI failed on the pushed commit");
+    const names = [...steps.keys()];
+    expect(names.indexOf(guard.name)).toBeLessThan(names.indexOf(preflight.name));
+    // The guard sources scripts/workflow-failure.sh, so it runs after checkout.
+    expect(WORKFLOW.indexOf(guard.name)).toBeGreaterThan(
+      WORKFLOW.indexOf("uses: actions/checkout@v4"),
+    );
+
+    const fixture = createGuardFixture({ fix: "rewrite-nothing", renderApiKey: "test-render-key" });
+    const guardRun = spawnSync("bash", ["-c", guard.run], {
+      cwd: fixture.directory,
+      env: { ...fixture.env, CI_RESULT: "failure" },
+      encoding: "utf8",
+    });
+    expect(guardRun.status).toBe(1);
+    expect(`${guardRun.stdout}${guardRun.stderr}`).toContain(`CI failure on ${SHA}`);
+    expect(`${guardRun.stdout}${guardRun.stderr}`).toContain("Render deploys the commit regardless of CI");
+    const recorded = readRecordedEnv(fixture.env.GITHUB_ENV);
+    expect(recorded).toMatchObject({ POST_DEPLOY_FAILED_STEP: guard.name });
+    expect(recorded.POST_DEPLOY_ANNOTATION).toContain("without any post-deploy verification");
+
+    // The guard fails the job, so every verification step is skipped and the
+    // issue step is the only record.
+    const outcomes = {
+      wait: "skipped",
+      preflight: "skipped",
+      runbook: "skipped",
+      baseline: "skipped",
+    };
+    expect(evaluateCondition(issue.if!, outcomes)).toBe(true);
+    const issueRun = spawnSync("bash", ["-c", issue.run], {
+      cwd: fixture.directory,
+      env: {
+        ...fixture.env,
+        ...recorded,
+        WAIT_RESULT: "skipped",
+        PREFLIGHT_RESULT: "skipped",
+        RUNBOOK_RESULT: "skipped",
+        BASELINE_RESULT: "skipped",
+        CI_RESULT: "failure",
+      },
+      encoding: "utf8",
+    });
+    expect(issueRun.status).toBe(0);
+    const ghCalls = readFileSync(fixture.ghLog, "utf8");
+    expect(ghCalls).toContain("gh issue create");
+    expect(ghCalls).toContain(`Post-deploy verification failed for ${SHORT}`);
+    expect(ghCalls).toContain("--label post-deploy");
+    expect(ghCalls).toContain(`<!-- post-deploy-commit: ${SHA} -->`);
+    expect(ghCalls).toContain(`Failed step: ${guard.name}`);
+    expect(ghCalls).toContain("CI result: failure");
+  });
+
   it("pages through the open issues and pull requests instead of stopping at 100", () => {
     // A listing capped at 100 silently skips the rest: a baseline pull request
     // or a failure issue past the first page would never be handled.
