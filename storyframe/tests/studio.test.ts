@@ -417,6 +417,57 @@ describe("studio fake expansion", () => {
     expect(app.supabase.studioRecords.some((record) => record.record_key === evidenceId)).toBe(true);
   });
 
+  it("returns an explicit null audience fit when a stored card has none", async () => {
+    const stamp = new Date().toISOString();
+    const withFit = randomUUID();
+    const withoutFit = randomUUID();
+    const ideaRow = (id: string, title: string, extra: Record<string, unknown>) => ({
+      id,
+      owner_id: USER_A.id,
+      kind: "idea",
+      record_key: id,
+      data: {
+        id,
+        batchId: "audience-fit-batch",
+        format: "short",
+        index: 0,
+        state: "saved",
+        projectId: null,
+        createdAt: stamp,
+        title,
+        hook: "Hook",
+        angle: "Angle",
+        durationSeconds: 30,
+        contentGoal: "educate",
+        prompt: "Prompt",
+        outline: ["One"],
+        evidenceIds: [],
+        evidenceClass: "none",
+        demo: true,
+        limitations: [],
+        ...extra,
+      },
+      version: 1,
+      created_at: stamp,
+      updated_at: stamp,
+    });
+    app.supabase.studioRecords.push(
+      ideaRow(withFit, "Card with audience fit", { audienceFit: "returning viewers" }),
+      // Legacy rows can predate the field entirely; the API must still answer
+      // with a shape the contract describes.
+      ideaRow(withoutFit, "Card without audience fit", {}),
+    );
+
+    const response = await apiRequest(app.url, "/api/studio/ideas");
+    expect(response.status).toBe(200);
+    const body = (await response.json()) as { ideas: DiscoveryIdea[] };
+    expect(body.ideas.find((idea) => idea.id === withFit)?.audienceFit).toBe("returning viewers");
+    const bare = body.ideas.find((idea) => idea.id === withoutFit);
+    expect(bare).toBeDefined();
+    expect(bare?.audienceFit).toBeNull();
+    expect(Object.prototype.hasOwnProperty.call(bare, "audienceFit")).toBe(true);
+  });
+
   it("applies the 60-second floor to new short-form projects only", async () => {
     const stamp = new Date().toISOString();
     app.supabase.studioRecords.push({

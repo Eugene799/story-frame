@@ -301,7 +301,7 @@ const FILTER_DISCOVERY: DiscoveryStateResponse = {
       title: "Milk steaming mistakes",
       durationSeconds: 30,
       contentGoal: "educate",
-      audienceFit: "",
+      audienceFit: null,
       prompt: "Show curdled milk first.",
       evidenceIds: [],
       evidenceClass: "none",

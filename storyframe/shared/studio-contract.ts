@@ -53,7 +53,7 @@ export interface DiscoveryIdea {
   title: string;
   hook: string;
   angle: string;
-  audienceFit: string;
+  audienceFit: string | null;
   durationSeconds: number;
   contentGoal: string;
   prompt: string;
