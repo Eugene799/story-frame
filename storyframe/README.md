@@ -1624,7 +1624,16 @@ for comments and exact-fingerprint approval.
   and the held-back 20-search/500-unit reserve are enforced by migrations 41–42.
   A search or videos call that throws refunds the failed attempt's account batch
   or refresh slot through the release RPCs while leaving its quota reservation
-  spent. `npm run verify:youtube-gate -- --discovery` checks the mode, key,
+  spent. A new batch refuses cards that repeat the last two batches of the same
+  format and preferences: titles and angles are compared after case, accent,
+  punctuation, and spacing are normalized, a title is a near-duplicate when at
+  least 80% of its shorter title's content words appear in the other, and an
+  angle is one when its content words overlap by at least 80%. The provider is
+  also told which titles and angles were shown recently, short and long tabs
+  keep separate windows, a preference change starts a fresh one, and a batch
+  with no distinct card is refused with `DISCOVERY_IDEAS_REPEATED` instead of
+  reopening the same cards.
+  `npm run verify:youtube-gate -- --discovery` checks the mode, key,
   migration 41–42 readability, and release RPCs before live is enabled. The
   2026-12-02 readiness run passed 6/6 with a configured `AIza` key, but live mode
   is not enabled in the retained environment and no real evidence card has been

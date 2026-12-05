@@ -116,6 +116,7 @@ function input(evidenceRows: DiscoveryEvidence[], overrides: Partial<IdeaGenerat
     format: "short",
     count: 6,
     avoid: ["A topic already shown"],
+    avoidAngles: ["An angle already shown"],
     ...overrides,
   };
 }
@@ -155,6 +156,19 @@ describe("Ollama idea generator", () => {
       "Demo evidence: no live trend provider was queried for this card.",
     );
     expect(ideas[0].limitations).toContain("The cited source is about topic popularity.");
+  });
+
+  it("lists recently shown angles so the model can avoid rewording them", async () => {
+    const stub = generator([ollamaReply(payload(6, [DEMO_ONE]))]);
+
+    await stub.ideas(
+      input([evidence()], { avoidAngles: ["Start with the decision, not the tool."] }),
+    );
+
+    const prompt = promptOf(stub.calls[0]);
+    expect(prompt).toContain("Angles shown recently; do not reuse or lightly reword any of them:");
+    expect(prompt).toContain("Start with the decision, not the tool.");
+    expect(prompt).toContain("never copy a supplied or recently shown title or angle");
   });
 
   it("marks cards from live evidence as non-demo", async () => {

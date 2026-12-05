@@ -224,6 +224,7 @@ describe("selectStudioProviders", () => {
       format: "short",
       count: 2,
       avoid: [],
+      avoidAngles: [],
     });
     expect(ideas).toHaveLength(2);
     expect(ideas.every((idea) => idea.evidenceClass === "demo")).toBe(true);
@@ -313,6 +314,7 @@ describe("studio idea provider selection", () => {
       format: "short",
       count: 6,
       avoid: [],
+      avoidAngles: [],
     });
 
     expect(ideas).toHaveLength(6);
