@@ -1,0 +1,181 @@
+import { describe, expect, it } from "vitest";
+import {
+  YOUTUBE_CHANNELS_URL,
+  YOUTUBE_PLAYLIST_ITEMS_URL,
+  YouTubeReconcileError,
+  createYouTubeReconciler,
+} from "../server/youtube-reconcile";
+
+const NOW = Date.parse("2026-12-05T12:05:00.000Z");
+const ATTEMPTED_AT = "2026-12-05T12:00:00.000Z";
+
+interface UploadFixture {
+  id: string;
+  title: string;
+  description: string;
+  publishedAt: string;
+}
+
+function item(upload: UploadFixture) {
+  return {
+    snippet: {
+      title: upload.title,
+      description: upload.description,
+      publishedAt: upload.publishedAt,
+      resourceId: { videoId: upload.id },
+    },
+    contentDetails: { videoId: upload.id },
+  };
+}
+
+function json(payload: unknown, status = 200): Response {
+  return new Response(JSON.stringify(payload), {
+    status,
+    headers: { "Content-Type": "application/json" },
+  });
+}
+
+function reconcilerFor(uploads: UploadFixture[], status = 200) {
+  const calls: { url: string; authorization: string | null }[] = [];
+  const fetchImpl = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = new URL(String(input));
+    calls.push({
+      url: url.toString(),
+      authorization: new Headers(init?.headers).get("authorization"),
+    });
+    if (url.pathname === "/youtube/v3/channels") {
+      if (status !== 200) return json({ error: { message: "denied" } }, status);
+      return json({
+        items: [{ contentDetails: { relatedPlaylists: { uploads: "UU_test_channel" } } }],
+      });
+    }
+    if (url.pathname === "/youtube/v3/playlistItems") {
+      return json({ items: uploads.map(item) });
+    }
+    throw new Error(`unexpected request ${url.toString()}`);
+  }) as typeof fetch;
+  return {
+    calls,
+    reconcile: createYouTubeReconciler({ fetchImpl, now: () => NOW }).reconcile,
+  };
+}
+
+describe("YouTube upload reconciliation", () => {
+  it("finds the one recent upload with the exact title and description", async () => {
+    const client = reconcilerFor([
+      {
+        id: "video-123",
+        title: "A live upload",
+        description: "Uploaded through the adapter.",
+        publishedAt: "2026-12-05T12:01:00.000Z",
+      },
+      {
+        id: "video-old",
+        title: "A live upload",
+        description: "Uploaded through the adapter.",
+        publishedAt: "2026-12-01T10:00:00.000Z",
+      },
+    ]);
+
+    const outcome = await client.reconcile({
+      accessToken: "channel-token",
+      title: "A live upload",
+      description: "Uploaded through the adapter.",
+      attemptedAt: ATTEMPTED_AT,
+    });
+
+    expect(outcome).toEqual({
+      status: "published",
+      postId: "video-123",
+      url: "https://www.youtube.com/watch?v=video-123",
+    });
+    expect(client.calls).toHaveLength(2);
+    expect(client.calls[0]!.url).toBe(YOUTUBE_CHANNELS_URL);
+    expect(client.calls[0]!.authorization).toBe("Bearer channel-token");
+    const playlist = new URL(client.calls[1]!.url);
+    expect(playlist.origin + playlist.pathname).toBe(YOUTUBE_PLAYLIST_ITEMS_URL);
+    expect(playlist.searchParams.get("playlistId")).toBe("UU_test_channel");
+    expect(playlist.searchParams.get("maxResults")).toBe("50");
+    expect(playlist.searchParams.get("part")).toBe("snippet,contentDetails");
+  });
+
+  it("reports no match when only older or differently described uploads exist", async () => {
+    const client = reconcilerFor([
+      {
+        id: "video-old",
+        title: "A live upload",
+        description: "Uploaded through the adapter.",
+        publishedAt: "2026-12-05T11:00:00.000Z",
+      },
+      {
+        id: "video-other",
+        title: "A live upload",
+        description: "A different description.",
+        publishedAt: "2026-12-05T12:01:00.000Z",
+      },
+    ]);
+
+    const outcome = await client.reconcile({
+      accessToken: "channel-token",
+      title: "A live upload",
+      description: "Uploaded through the adapter.",
+      attemptedAt: ATTEMPTED_AT,
+    });
+
+    expect(outcome).toEqual({ status: "not-found" });
+  });
+
+  it("reports multiple matches instead of choosing one", async () => {
+    const client = reconcilerFor([
+      {
+        id: "video-a",
+        title: "A live upload",
+        description: "Uploaded through the adapter.",
+        publishedAt: "2026-12-05T12:01:00.000Z",
+      },
+      {
+        id: "video-b",
+        title: "A live upload",
+        description: "Uploaded through the adapter.",
+        publishedAt: "2026-12-05T12:02:00.000Z",
+      },
+    ]);
+
+    const outcome = await client.reconcile({
+      accessToken: "channel-token",
+      title: "A live upload",
+      description: "Uploaded through the adapter.",
+      attemptedAt: ATTEMPTED_AT,
+    });
+
+    expect(outcome).toEqual({ status: "multiple" });
+  });
+
+  it("reports an expired channel token as auth", async () => {
+    const client = reconcilerFor([], 401);
+
+    await expect(
+      client.reconcile({
+        accessToken: "stale-token",
+        title: "A live upload",
+        description: "",
+        attemptedAt: ATTEMPTED_AT,
+      }),
+    ).rejects.toMatchObject({ code: "auth", status: 401 });
+  });
+
+  it("fails closed when the channel has no uploads playlist", async () => {
+    const fetchImpl = (async () =>
+      json({ items: [{ contentDetails: { relatedPlaylists: {} } }] })) as typeof fetch;
+    const reconcile = createYouTubeReconciler({ fetchImpl, now: () => NOW }).reconcile;
+
+    await expect(
+      reconcile({
+        accessToken: "channel-token",
+        title: "A live upload",
+        description: "",
+        attemptedAt: ATTEMPTED_AT,
+      }),
+    ).rejects.toBeInstanceOf(YouTubeReconcileError);
+  });
+});

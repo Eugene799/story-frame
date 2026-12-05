@@ -1589,7 +1589,12 @@ for comments and exact-fingerprint approval.
   single-upload; an ambiguous or expired claim must be reconciled rather than
   retried. Without those inputs the fake publisher stays selected and every
   publication remains demo-labeled; a missing or stale render or an
-  unconnected channel is refused before any upload.
+  unconnected channel is refused before any upload. An ambiguous live
+  publication can be reconciled with `POST
+  /api/studio/publications/:id/reconcile`: after a 60-second grace it looks up
+  the owner's recent channel uploads and matches the exact title and
+  description; one match publishes it, no match reopens the draft, and several
+  matches stay ambiguous for manual choice.
 - **21 API/templates:** one-time API tokens are stored only as SHA-256 digests;
   scoped `POST /api/public/projects` and `GET /api/public/projects/:id` work for an
   external client, and revoking the key rejects it. Public keys are strictly

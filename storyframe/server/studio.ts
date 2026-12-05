@@ -76,6 +76,8 @@ const FORMAT_SPECS = {
 } as const;
 /** A confirmation owns its draft for this long; an expired claim is ambiguous. */
 const PUBLICATION_CLAIM_MS = 10 * 60_000;
+/** Let a completed upload appear in the channel listing before declaring it absent. */
+const PUBLICATION_RECONCILE_GRACE_MS = 60_000;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -335,6 +337,12 @@ export interface StudioPublicationDeps {
   accessToken(ownerId: string): Promise<string>;
 }
 
+export interface PublicationReconciliation {
+  publication: Publication;
+  /** `retryable` means no matching upload exists, so the draft is open again. */
+  reconciled: "published" | "retryable";
+}
+
 export interface BackupImportResult {
   project: ProjectRecord;
   warnings: string[];
@@ -419,6 +427,11 @@ export interface StudioService {
     id: string,
     input: unknown,
   ): Promise<Publication>;
+  reconcilePublication(
+    accessForProject: ProjectAccessResolver,
+    actorId: string,
+    id: string,
+  ): Promise<PublicationReconciliation>;
   analytics(ownerId: string, id: string): Promise<AnalyticsObservation[]>;
   apiKeys(ownerId: string): Promise<ApiKeyView[]>;
   createApiKey(ownerId: string, input: unknown): Promise<ApiKeyCreated>;
@@ -2608,12 +2621,17 @@ async function recentIdeaSignatures(
       }
       // The claim expired without a terminal state. The upload may already
       // have reached YouTube, so require reconciliation instead of retrying.
+      const attemptedAt =
+        typeof row.data.publishAttemptedAt === "string"
+          ? row.data.publishAttemptedAt
+          : new Date((Number.isFinite(claimExpiresAt) ? claimExpiresAt : now()) - PUBLICATION_CLAIM_MS).toISOString();
       try {
         await input.store.update(actorId, "publication", row.id, {
           ...row.data,
           status: "ambiguous",
           publishClaimId: null,
           publishClaimExpiresAt: null,
+          publishAttemptedAt: attemptedAt,
         }, row.version);
       } catch {
         const current = await input.store.get(actorId, "publication", row.id);
@@ -2671,6 +2689,7 @@ async function recentIdeaSignatures(
         ...row.data,
         publishClaimId: claimId,
         publishClaimExpiresAt: new Date(now() + PUBLICATION_CLAIM_MS).toISOString(),
+        publishAttemptedAt: new Date(now()).toISOString(),
       }, row.version);
     } catch (error) {
       if (error instanceof ApiError && error.code === "STUDIO_RECORD_STALE") {
@@ -2706,6 +2725,7 @@ async function recentIdeaSignatures(
         demo: !live,
         publishClaimId: null,
         publishClaimExpiresAt: null,
+        publishAttemptedAt: null,
       }, claimed.version);
       return publicationFrom(updated);
     } catch (error) {
@@ -2716,6 +2736,7 @@ async function recentIdeaSignatures(
           ...claimed.data,
           publishClaimId: null,
           publishClaimExpiresAt: null,
+          publishAttemptedAt: null,
         }, claimed.version).catch(() => undefined);
         throw error;
       }
@@ -2730,6 +2751,95 @@ async function recentIdeaSignatures(
       if (error instanceof ApiError && error.code === "PUBLICATION_AMBIGUOUS") throw error;
       throw new ApiError(502, "PUBLICATION_AMBIGUOUS", "The publishing provider did not confirm the publication; reconcile before retrying.");
     }
+  }
+
+  async function reconcilePublication(
+    accessForProject: ProjectAccessResolver,
+    actorId: string,
+    id: string,
+  ): Promise<PublicationReconciliation> {
+    const row = await input.store.get(actorId, "publication", id);
+    if (!row) throw new ApiError(404, "PUBLICATION_NOT_FOUND", "No publication with that id belongs to this account.");
+    if (row.data.status === "published") {
+      return { publication: publicationFrom(row), reconciled: "published" };
+    }
+    if (row.data.status !== "ambiguous") {
+      throw new ApiError(409, "PUBLICATION_NOT_AMBIGUOUS", "Only a publication with an unknown outcome can be reconciled.");
+    }
+    const projectId = String(row.data.projectId);
+    const access = await accessForProject(projectId);
+    access.require("edit");
+    // Re-resolve the project so a deleted or reassigned project cannot be
+    // reconciled from a stale publication row.
+    await input.projects.get(access.ownerId, projectId);
+    if (
+      input.providers.publishMode !== "youtube" ||
+      !input.providers.reconcile ||
+      !input.publication
+    ) {
+      throw new ApiError(
+        503,
+        "PUBLICATION_RECONCILIATION_UNAVAILABLE",
+        "Automated reconciling is available only for live YouTube publications.",
+      );
+    }
+
+    const attemptedAt =
+      typeof row.data.publishAttemptedAt === "string" ? row.data.publishAttemptedAt : row.updatedAt;
+    const attemptedMs = Date.parse(attemptedAt);
+    if (!Number.isFinite(attemptedMs)) {
+      throw new ApiError(409, "PUBLICATION_RECONCILIATION_UNAVAILABLE", "The upload attempt has no usable timestamp.");
+    }
+    const waitMs = attemptedMs + PUBLICATION_RECONCILE_GRACE_MS - now();
+    if (waitMs > 0) {
+      const retryAfterSeconds = Math.max(1, Math.ceil(waitMs / 1000));
+      throw new ApiError(
+        409,
+        "PUBLICATION_RECONCILIATION_PENDING",
+        `Wait ${retryAfterSeconds} more seconds before reconciling; the upload may still appear.`,
+      );
+    }
+
+    const accessToken = await input.publication.accessToken(access.ownerId);
+    if (!accessToken.trim()) {
+      throw new ApiError(409, "YOUTUBE_NOT_CONNECTED", "Connect a YouTube channel before reconciling.");
+    }
+    const outcome = await input.providers.reconcile({
+      accessToken,
+      title: String(row.data.title),
+      description: String(row.data.description ?? ""),
+      attemptedAt,
+    });
+
+    if (outcome.status === "published") {
+      const updated = await input.store.update(actorId, "publication", row.id, {
+        ...row.data,
+        status: "published",
+        providerPostId: outcome.postId,
+        providerUrl: outcome.url,
+        confirmedAt: stamp(),
+        demo: false,
+        publishClaimId: null,
+        publishClaimExpiresAt: null,
+        publishAttemptedAt: null,
+      }, row.version);
+      return { publication: publicationFrom(updated), reconciled: "published" };
+    }
+    if (outcome.status === "not-found") {
+      const updated = await input.store.update(actorId, "publication", row.id, {
+        ...row.data,
+        status: "draft",
+        publishClaimId: null,
+        publishClaimExpiresAt: null,
+        publishAttemptedAt: null,
+      }, row.version);
+      return { publication: publicationFrom(updated), reconciled: "retryable" };
+    }
+    throw new ApiError(
+      409,
+      "PUBLICATION_AMBIGUOUS",
+      "More than one recent upload matches this draft; choose the right video before retrying.",
+    );
   }
 
   async function analytics(ownerId: string, id: string): Promise<AnalyticsObservation[]> {
@@ -3051,6 +3161,7 @@ async function recentIdeaSignatures(
     publications: async (ownerId) => (await list(ownerId, "publication")).map(publicationFrom),
     draftPublication,
     confirmPublication,
+    reconcilePublication,
     analytics,
 
     apiKeys: async (ownerId) => (await list(ownerId, "api_key")).map(keyView),

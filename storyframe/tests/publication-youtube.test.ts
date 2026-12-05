@@ -11,6 +11,7 @@ import {
   type StudioPublishInput,
 } from "../server/fake-studio";
 import type { StudioPublicationDeps } from "../server/studio";
+import type { YouTubeReconcileInput, YouTubeReconcileOutcome } from "../server/youtube-reconcile";
 import { USER_A } from "./fake-supabase";
 import { apiRequest, startTestServer, type TestApp } from "./server-helpers";
 
@@ -113,6 +114,12 @@ function confirm(app: TestApp, publication: Publication) {
   });
 }
 
+function reconcile(app: TestApp, publication: Publication) {
+  return apiRequest(app.url, `/api/studio/publications/${publication.id}/reconcile`, {
+    method: "POST",
+  });
+}
+
 describe("YouTube publication confirmation", () => {
   let app: TestApp;
 
@@ -129,11 +136,20 @@ describe("YouTube publication confirmation", () => {
     accessToken?: (ownerId: string) => Promise<string>;
     captured: StudioPublishInput[];
     beforePublish?: () => Promise<void>;
-    failWith?: ApiError;
-  }): Promise<{ tokenOwnerIds: string[]; listed: string[]; played: string[] }> {
+    failures?: ApiError[];
+    reconcile?: (input: YouTubeReconcileInput) => Promise<YouTubeReconcileOutcome>;
+    now?: () => number;
+  }): Promise<{
+    tokenOwnerIds: string[];
+    listed: string[];
+    played: string[];
+    reconciled: YouTubeReconcileInput[];
+  }> {
     const tokenOwnerIds: string[] = [];
     const listed: string[] = [];
     const played: string[] = [];
+    const reconciled: YouTubeReconcileInput[] = [];
+    const failures = [...(options.failures ?? [])];
     const base = createFakeStudioProviders();
     const providers: StudioProviders = {
       ...base,
@@ -141,12 +157,21 @@ describe("YouTube publication confirmation", () => {
       async publish(input) {
         options.captured.push(input);
         if (options.beforePublish) await options.beforePublish();
-        if (options.failWith) throw options.failWith;
+        const failure = failures.shift();
+        if (failure) throw failure;
         return {
           postId: "yt_video_1",
           url: "https://www.youtube.com/watch?v=yt_video_1",
         };
       },
+      ...(options.reconcile
+        ? {
+            async reconcile(input: YouTubeReconcileInput) {
+              reconciled.push(input);
+              return options.reconcile!(input);
+            },
+          }
+        : {}),
     };
     const publication: StudioPublicationDeps = {
       videoExports: {
@@ -171,8 +196,12 @@ describe("YouTube publication confirmation", () => {
     };
 
     await app.close();
-    app = await startTestServer({ studioProviders: providers, publicationDeps: publication });
-    return { tokenOwnerIds, listed, played };
+    app = await startTestServer({
+      studioProviders: providers,
+      publicationDeps: publication,
+      ...(options.now ? { now: options.now } : {}),
+    });
+    return { tokenOwnerIds, listed, played, reconciled };
   }
 
   it("uploads the newest finished render with the authorized channel token", async () => {
@@ -339,7 +368,7 @@ describe("YouTube publication confirmation", () => {
     let renderRevision = 1;
     const calls = await liveApp({
       captured,
-      failWith: new ApiError(502, "PUBLICATION_AMBIGUOUS", "YouTube did not confirm the upload."),
+      failures: [new ApiError(502, "PUBLICATION_AMBIGUOUS", "YouTube did not confirm the upload.")],
       records: (projectId) => [
         render(projectId, "render-ready", renderRevision, "ready", "2026-12-01T12:00:00.000Z"),
       ],
@@ -367,5 +396,128 @@ describe("YouTube publication confirmation", () => {
     );
     expect(captured).toHaveLength(1);
     expect(calls.tokenOwnerIds).toHaveLength(1);
+  });
+
+  it("waits out the grace period, then resolves a matching upload", async () => {
+    let clock = Date.parse("2026-12-05T12:00:00.000Z");
+    let renderRevision = 1;
+    const captured: StudioPublishInput[] = [];
+    const calls = await liveApp({
+      captured,
+      now: () => clock,
+      failures: [new ApiError(502, "PUBLICATION_AMBIGUOUS", "YouTube did not confirm the upload.")],
+      reconcile: async () => ({
+        status: "published",
+        postId: "yt_reconciled",
+        url: "https://www.youtube.com/watch?v=yt_reconciled",
+      }),
+      records: (projectId) => [
+        render(projectId, "render-ready", renderRevision, "ready", "2026-12-01T12:00:00.000Z"),
+      ],
+    });
+
+    const project = await createProject(app);
+    renderRevision = project.version;
+    const account = await connectAccount(app);
+    const publication = await draftPublication(app, project.id, account.id);
+    expect((await confirm(app, publication)).status).toBe(502);
+
+    const pending = await reconcile(app, publication);
+    expect(pending.status).toBe(409);
+    expect(((await pending.json()) as { error: { code: string } }).error.code).toBe(
+      "PUBLICATION_RECONCILIATION_PENDING",
+    );
+    expect(calls.reconciled).toHaveLength(0);
+
+    clock += 61_000;
+    const resolved = await reconcile(app, publication);
+    expect(resolved.status).toBe(200);
+    const result = (await resolved.json()) as {
+      publication: Publication;
+      reconciled: "published" | "retryable";
+    };
+    expect(result.reconciled).toBe("published");
+    expect(result.publication.status).toBe("published");
+    expect(result.publication.demo).toBe(false);
+    expect(result.publication.providerPostId).toBe("yt_reconciled");
+    expect(result.publication.providerUrl).toBe("https://www.youtube.com/watch?v=yt_reconciled");
+    expect(calls.reconciled).toEqual([
+      {
+        accessToken: "channel-token",
+        title: "A live publication",
+        description: "Uploaded through the adapter.",
+        attemptedAt: "2026-12-05T12:00:00.000Z",
+      },
+    ]);
+    expect(captured).toHaveLength(1);
+  });
+
+  it("reopens the draft when no matching upload exists, allowing one retry", async () => {
+    let clock = Date.parse("2026-12-05T12:00:00.000Z");
+    let renderRevision = 1;
+    const captured: StudioPublishInput[] = [];
+    const calls = await liveApp({
+      captured,
+      now: () => clock,
+      failures: [new ApiError(502, "PUBLICATION_AMBIGUOUS", "YouTube did not confirm the upload.")],
+      reconcile: async () => ({ status: "not-found" }),
+      records: (projectId) => [
+        render(projectId, "render-ready", renderRevision, "ready", "2026-12-01T12:00:00.000Z"),
+      ],
+    });
+
+    const project = await createProject(app);
+    renderRevision = project.version;
+    const account = await connectAccount(app);
+    const publication = await draftPublication(app, project.id, account.id);
+    expect((await confirm(app, publication)).status).toBe(502);
+
+    clock += 61_000;
+    const resolved = await reconcile(app, publication);
+    expect(resolved.status).toBe(200);
+    const result = (await resolved.json()) as {
+      publication: Publication;
+      reconciled: "published" | "retryable";
+    };
+    expect(result.reconciled).toBe("retryable");
+    expect(result.publication.status).toBe("draft");
+
+    const retried = await confirm(app, publication);
+    expect(retried.status).toBe(200);
+    expect(captured).toHaveLength(2);
+    expect(calls.reconciled).toHaveLength(1);
+  });
+
+  it("leaves the publication ambiguous when several uploads match", async () => {
+    let clock = Date.parse("2026-12-05T12:00:00.000Z");
+    let renderRevision = 1;
+    const captured: StudioPublishInput[] = [];
+    const calls = await liveApp({
+      captured,
+      now: () => clock,
+      failures: [new ApiError(502, "PUBLICATION_AMBIGUOUS", "YouTube did not confirm the upload.")],
+      reconcile: async () => ({ status: "multiple" }),
+      records: (projectId) => [
+        render(projectId, "render-ready", renderRevision, "ready", "2026-12-01T12:00:00.000Z"),
+      ],
+    });
+
+    const project = await createProject(app);
+    renderRevision = project.version;
+    const account = await connectAccount(app);
+    const publication = await draftPublication(app, project.id, account.id);
+    expect((await confirm(app, publication)).status).toBe(502);
+
+    clock += 61_000;
+    const unresolved = await reconcile(app, publication);
+    expect(unresolved.status).toBe(409);
+    expect(((await unresolved.json()) as { error: { code: string } }).error.code).toBe(
+      "PUBLICATION_AMBIGUOUS",
+    );
+    const listed = await apiRequest(app.url, "/api/studio/publications");
+    const rows = ((await listed.json()) as { publications: Publication[] }).publications;
+    expect(rows.find((row) => row.id === publication.id)?.status).toBe("ambiguous");
+    expect(captured).toHaveLength(1);
+    expect(calls.reconciled).toHaveLength(1);
   });
 });

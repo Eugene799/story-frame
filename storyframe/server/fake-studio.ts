@@ -7,6 +7,10 @@ import type {
   DiscoveryQuotaView,
   AnalyticsObservation,
 } from "../shared/studio-contract";
+import type {
+  YouTubeReconcileInput,
+  YouTubeReconcileOutcome,
+} from "./youtube-reconcile";
 
 export interface IdeaDraft {
   title: string;
@@ -50,6 +54,8 @@ export interface StudioProviders {
   readonly ideaMode: "demo" | "ollama";
   /** Which publisher confirms a publication: the local fake or YouTube. */
   readonly publishMode: StudioPublishMode;
+  /** Looks up an ambiguous live upload; absent on the fake publisher. */
+  reconcile?(input: YouTubeReconcileInput): Promise<YouTubeReconcileOutcome>;
   evidence(ownerId: string, preferences: DiscoveryPreferences, now: number): Promise<DiscoveryEvidence[]>;
   refreshEvidence(
     ownerId: string,
