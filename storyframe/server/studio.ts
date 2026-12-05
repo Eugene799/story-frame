@@ -210,7 +210,9 @@ function ideaFrom(row: StudioRow): DiscoveryIdea {
     title: text(data.title, "idea.title", 240),
     hook: text(data.hook, "idea.hook", 500),
     angle: text(data.angle, "idea.angle", 1000),
-    audienceFit: optionalText(data.audienceFit, "idea.audienceFit", 500),
+    // Absence is null on the wire, not an empty string, so a client can tell
+    // "the provider offered no audience fit" apart from a real value.
+    audienceFit: optionalText(data.audienceFit, "idea.audienceFit", 500) || null,
     durationSeconds: integer(data.durationSeconds, "idea.durationSeconds", 15, 3600),
     contentGoal: optionalText(data.contentGoal, "idea.contentGoal", 120),
     prompt: text(data.prompt, "idea.prompt", 4000),
