@@ -339,8 +339,8 @@ export interface StudioPublicationDeps {
 
 export interface PublicationReconciliation {
   publication: Publication;
-  /** `retryable` means no matching upload exists, so the draft is open again. */
-  reconciled: "published" | "retryable";
+  /** Reconciliation only returns a row after it finds the upload. */
+  reconciled: "published";
 }
 
 export interface BackupImportResult {
@@ -2826,14 +2826,15 @@ async function recentIdeaSignatures(
       return { publication: publicationFrom(updated), reconciled: "published" };
     }
     if (outcome.status === "not-found") {
-      const updated = await input.store.update(actorId, "publication", row.id, {
-        ...row.data,
-        status: "draft",
-        publishClaimId: null,
-        publishClaimExpiresAt: null,
-        publishAttemptedAt: null,
-      }, row.version);
-      return { publication: publicationFrom(updated), reconciled: "retryable" };
+      // A missing listing does not prove the upload failed: it may still be
+      // processing, or a scheduled video may list a future time. Reopening the
+      // draft would allow a retry that creates a duplicate, so the publication
+      // stays ambiguous and can be reconciled again later.
+      throw new ApiError(
+        409,
+        "PUBLICATION_AMBIGUOUS",
+        "No matching upload was found; the publication stays ambiguous so a retry cannot create a duplicate. Reconcile again later.",
+      );
     }
     throw new ApiError(
       409,

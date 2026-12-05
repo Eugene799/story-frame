@@ -4,9 +4,11 @@
  *
  * A resumable upload has no idempotency key and its session URL is not stored,
  * so the only safe lookup is the channel itself. A match must have the exact
- * title and description and have appeared no earlier than the attempt. Zero
- * matches means the upload can be retried; more than one means a human must
- * choose. The adapter never retries an upload.
+ * title and description and have appeared no earlier than the attempt. A
+ * future listing time still matches: a scheduled video can report its
+ * publishAt rather than its upload time. Zero matches leaves the publication
+ * ambiguous (never retryable); more than one means a human must choose. The
+ * adapter never retries an upload.
  */
 
 export const YOUTUBE_CHANNELS_URL =
@@ -46,7 +48,6 @@ export interface YouTubeReconciler {
 
 export interface YouTubeReconcilerOptions {
   fetchImpl?: typeof fetch;
-  now?: () => number;
   timeoutMs?: number;
 }
 
@@ -85,7 +86,6 @@ function failureMessage(status: number): string {
 
 export function createYouTubeReconciler(options: YouTubeReconcilerOptions = {}): YouTubeReconciler {
   const fetchImpl = options.fetchImpl ?? fetch;
-  const now = options.now ?? (() => Date.now());
   const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
 
   async function getJson(url: string, accessToken: string, action: string): Promise<unknown> {
@@ -181,8 +181,8 @@ export function createYouTubeReconciler(options: YouTubeReconcilerOptions = {}):
           upload.title.trim() === title &&
           upload.description.trim() === description &&
           Number.isFinite(publishedAt) &&
-          publishedAt >= attemptedAt - CLOCK_TOLERANCE_MS &&
-          publishedAt <= now() + CLOCK_TOLERANCE_MS
+          // No upper bound: a scheduled upload may list a future publishAt.
+          publishedAt >= attemptedAt - CLOCK_TOLERANCE_MS
         );
       });
 

@@ -1593,8 +1593,8 @@ for comments and exact-fingerprint approval.
   publication can be reconciled with `POST
   /api/studio/publications/:id/reconcile`: after a 60-second grace it looks up
   the owner's recent channel uploads and matches the exact title and
-  description; one match publishes it, no match reopens the draft, and several
-  matches stay ambiguous for manual choice.
+  description; one match publishes it, while no match or several matches stays
+  ambiguous so a retry cannot create a duplicate.
 - **21 API/templates:** one-time API tokens are stored only as SHA-256 digests;
   scoped `POST /api/public/projects` and `GET /api/public/projects/:id` work for an
   external client, and revoking the key rejects it. Public keys are strictly

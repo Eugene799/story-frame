@@ -6,7 +6,6 @@ import {
   createYouTubeReconciler,
 } from "../server/youtube-reconcile";
 
-const NOW = Date.parse("2026-12-05T12:05:00.000Z");
 const ATTEMPTED_AT = "2026-12-05T12:00:00.000Z";
 
 interface UploadFixture {
@@ -56,7 +55,7 @@ function reconcilerFor(uploads: UploadFixture[], status = 200) {
   }) as typeof fetch;
   return {
     calls,
-    reconcile: createYouTubeReconciler({ fetchImpl, now: () => NOW }).reconcile,
+    reconcile: createYouTubeReconciler({ fetchImpl }).reconcile,
   };
 }
 
@@ -97,6 +96,30 @@ describe("YouTube upload reconciliation", () => {
     expect(playlist.searchParams.get("playlistId")).toBe("UU_test_channel");
     expect(playlist.searchParams.get("maxResults")).toBe("50");
     expect(playlist.searchParams.get("part")).toBe("snippet,contentDetails");
+  });
+
+  it("matches a scheduled upload whose listing time is in the future", async () => {
+    const client = reconcilerFor([
+      {
+        id: "video-scheduled",
+        title: "A live upload",
+        description: "Uploaded through the adapter.",
+        publishedAt: "2027-01-01T12:00:00.000Z",
+      },
+    ]);
+
+    const outcome = await client.reconcile({
+      accessToken: "channel-token",
+      title: "A live upload",
+      description: "Uploaded through the adapter.",
+      attemptedAt: ATTEMPTED_AT,
+    });
+
+    expect(outcome).toEqual({
+      status: "published",
+      postId: "video-scheduled",
+      url: "https://www.youtube.com/watch?v=video-scheduled",
+    });
   });
 
   it("reports no match when only older or differently described uploads exist", async () => {
@@ -167,7 +190,7 @@ describe("YouTube upload reconciliation", () => {
   it("fails closed when the channel has no uploads playlist", async () => {
     const fetchImpl = (async () =>
       json({ items: [{ contentDetails: { relatedPlaylists: {} } }] })) as typeof fetch;
-    const reconcile = createYouTubeReconciler({ fetchImpl, now: () => NOW }).reconcile;
+    const reconcile = createYouTubeReconciler({ fetchImpl }).reconcile;
 
     await expect(
       reconcile({

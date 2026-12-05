@@ -434,7 +434,7 @@ describe("YouTube publication confirmation", () => {
     expect(resolved.status).toBe(200);
     const result = (await resolved.json()) as {
       publication: Publication;
-      reconciled: "published" | "retryable";
+      reconciled: "published";
     };
     expect(result.reconciled).toBe("published");
     expect(result.publication.status).toBe("published");
@@ -452,7 +452,7 @@ describe("YouTube publication confirmation", () => {
     expect(captured).toHaveLength(1);
   });
 
-  it("reopens the draft when no matching upload exists, allowing one retry", async () => {
+  it("leaves the publication ambiguous when no matching upload exists", async () => {
     let clock = Date.parse("2026-12-05T12:00:00.000Z");
     let renderRevision = 1;
     const captured: StudioPublishInput[] = [];
@@ -473,18 +473,21 @@ describe("YouTube publication confirmation", () => {
     expect((await confirm(app, publication)).status).toBe(502);
 
     clock += 61_000;
-    const resolved = await reconcile(app, publication);
-    expect(resolved.status).toBe(200);
-    const result = (await resolved.json()) as {
-      publication: Publication;
-      reconciled: "published" | "retryable";
-    };
-    expect(result.reconciled).toBe("retryable");
-    expect(result.publication.status).toBe("draft");
+    const unresolved = await reconcile(app, publication);
+    expect(unresolved.status).toBe(409);
+    expect(((await unresolved.json()) as { error: { code: string } }).error.code).toBe(
+      "PUBLICATION_AMBIGUOUS",
+    );
+    const listed = await apiRequest(app.url, "/api/studio/publications");
+    const rows = ((await listed.json()) as { publications: Publication[] }).publications;
+    expect(rows.find((row) => row.id === publication.id)?.status).toBe("ambiguous");
 
     const retried = await confirm(app, publication);
-    expect(retried.status).toBe(200);
-    expect(captured).toHaveLength(2);
+    expect(retried.status).toBe(409);
+    expect(((await retried.json()) as { error: { code: string } }).error.code).toBe(
+      "PUBLICATION_AMBIGUOUS",
+    );
+    expect(captured).toHaveLength(1);
     expect(calls.reconciled).toHaveLength(1);
   });
 
