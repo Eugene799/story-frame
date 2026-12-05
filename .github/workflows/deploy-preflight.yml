@@ -450,9 +450,11 @@ jobs:
           # The merge is a push made with GITHUB_TOKEN, and GitHub starts no
           # workflows from those pushes, so the documentation-only commit would
           # deploy without a check. Dispatch the verification that push would
-          # have triggered; it passes on the rows this run just wrote.
+          # have triggered; it passes on the rows this run just wrote. A
+          # warning would leave that gap on a green run, so a failed dispatch
+          # fails the automation and files the issue instead.
           if ! gh workflow run "Deploy preflight" --ref "$BASE_BRANCH" -f commit="$merge_sha"; then
-            echo "::warning::Merged #${pr} but could not dispatch a preflight for ${merge_sha}."
+            fail "Merged #${pr} as ${merge_sha}, but could not dispatch the preflight that push would have triggered; start it from the Actions tab (Deploy preflight, ref ${BASE_BRANCH}, commit ${merge_sha})."
           fi
 
           # A release that lands while a baseline pull request is still open

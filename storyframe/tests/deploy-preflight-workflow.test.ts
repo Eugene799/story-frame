@@ -292,6 +292,8 @@ function createGuardFixture(options: {
   compareStatus?: "ahead" | "identical" | "behind" | "diverged";
   /** Makes `gh issue close` fail, as it can when GitHub is unavailable. */
   failIssueClose?: boolean;
+  /** Makes the post-merge preflight dispatch fail. */
+  failWorkflowDispatch?: boolean;
 }): GuardFixture {
   const directory = mkdtempSync(join(tmpdir(), "preflight-guard-"));
   mkdirSync(join(directory, "docs/runbooks"), { recursive: true });
@@ -351,7 +353,7 @@ function createGuardFixture(options: {
       '    exit 0 ;;',
       '  "pr merge") exit 0 ;;',
       `  "run list") echo '[{"databaseId":1,"conclusion":"success"}]' ;;`,
-      '  "workflow run") exit 0 ;;',
+      '  "workflow run") if [ "${FAIL_WORKFLOW_DISPATCH:-}" = "1" ]; then echo "simulated dispatch failure" >&2; exit 1; fi; exit 0 ;;',
       '  "issue create") exit 0 ;;',
       '  "issue comment") exit 0 ;;',
       '  "issue edit") exit 0 ;;',
@@ -456,6 +458,8 @@ function createGuardFixture(options: {
   else env.COMPARE_STATUS = options.compareStatus;
   if (options.failIssueClose) env.FAIL_ISSUE_CLOSE = "1";
   else delete env.FAIL_ISSUE_CLOSE;
+  if (options.failWorkflowDispatch) env.FAIL_WORKFLOW_DISPATCH = "1";
+  else delete env.FAIL_WORKFLOW_DISPATCH;
 
   return { directory, runbookPath, runbook: RUNBOOK_FIXTURE, ghLog, npmLog, curlLog, env };
 }
@@ -581,6 +585,29 @@ describe("deploy preflight baseline guard", () => {
     const ghCalls = readFileSync(fixture.ghLog, "utf8");
     expect(ghCalls).toContain("gh issue close 71");
     expect(ghCalls).toContain("Closed automatically");
+  });
+
+  it("fails the automation when the post-merge preflight cannot be dispatched", () => {
+    // The merge is a push made with GITHUB_TOKEN, so GitHub starts no workflow
+    // for it. Without the dispatch, the documentation-only deploy is never
+    // verified; a warning would leave that gap invisible on a green run.
+    const fixture = createGuardFixture({
+      fix: "miss-then-rewrite",
+      renderApiKey: "test-render-key",
+      failWorkflowDispatch: true,
+    });
+    const { status, output } = runBaselineStep(fixture, baseline);
+
+    expect(status).toBe(1);
+    expect(output).toContain("could not dispatch the preflight");
+    expect(output).not.toContain("::warning::Merged #");
+    const recorded = readRecordedEnv(fixture.env.GITHUB_ENV);
+    expect(recorded).toMatchObject({ POST_DEPLOY_FAILED_STEP: BASELINE_STEP });
+    expect(recorded.POST_DEPLOY_ANNOTATION).toContain("could not dispatch the preflight");
+    // The pull request merged before the dispatch, so the failure names it.
+    expect(readFileSync(fixture.ghLog, "utf8")).toContain("gh pr merge 1 --squash");
+
+    expectRedAndIssueFiled(fixture, baseline, runbook, issue);
   });
 
   it("closes the issue after a later run passes", () => {
