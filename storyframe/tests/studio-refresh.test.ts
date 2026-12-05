@@ -1,7 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { DiscoveryStateResponse } from "../shared/studio-contract";
 import { DiscoveryQuotaError } from "../server/discovery-quota";
-import { createFakeStudioProviders, type StudioProviders } from "../server/fake-studio";
+import {
+  createFakeStudioProviders,
+  type IdeaDraft,
+  type StudioProviders,
+} from "../server/fake-studio";
 import { apiRequest, startTestServer, type TestApp } from "./server-helpers";
 
 const PREFERENCES = {
@@ -17,6 +21,59 @@ const PREFERENCES = {
   longFormDurationSeconds: 600,
   avoidTopics: [],
 };
+
+const IDEA_ANGLES = [
+  "Start with the decision the viewer is avoiding.",
+  "Name the mistake almost everyone repeats.",
+  "Show one bounded experiment and its result.",
+  "Compare the two honest choices side by side.",
+  "Turn the topic into a repeatable first pass.",
+  "Put cost and evidence before action.",
+];
+
+function ideaDraft(number: number, overrides: Partial<IdeaDraft> = {}): IdeaDraft {
+  return {
+    title: `Original angle ${number}`,
+    hook: `A direct opening for card ${number}.`,
+    angle: IDEA_ANGLES[(number - 1) % IDEA_ANGLES.length] ?? `A distinct angle for card ${number}.`,
+    audienceFit: "For first-time buyers in US.",
+    durationSeconds: 60,
+    contentGoal: "educate",
+    prompt: `Make a short video about angle ${number}.`,
+    outline: ["Open with the question.", "Show one bounded test.", "Close with a next step."],
+    evidenceIds: [],
+    evidenceClass: "demo",
+    demo: true,
+    limitations: ["Demo content: no live trend provider was queried."],
+    ...overrides,
+  };
+}
+
+/**
+ * A provider that returns scripted cards, so a test can prove the server
+ * filters near-duplicates instead of trusting the provider to avoid them.
+ */
+function scriptedIdeas(scripts: IdeaDraft[][]): {
+  providers: StudioProviders;
+  calls: { avoid: string[]; avoidAngles: string[] }[];
+} {
+  const base = createFakeStudioProviders();
+  const calls: { avoid: string[]; avoidAngles: string[] }[] = [];
+  let index = 0;
+  return {
+    calls,
+    providers: {
+      ...base,
+      ideas: async (input) => {
+        calls.push({ avoid: [...input.avoid], avoidAngles: [...input.avoidAngles] });
+        const script = scripts[index] ?? scripts[scripts.length - 1] ?? [];
+        index += 1;
+        const evidenceIds = input.evidence.slice(0, 2).map((item) => item.id);
+        return script.map((item) => ({ ...item, evidenceIds }));
+      },
+    },
+  };
+}
 
 describe("discovery refresh", () => {
   let app: TestApp;
@@ -278,6 +335,148 @@ describe("discovery refresh", () => {
     expect(((await repeated.json()) as { error: { code: string } }).error.code).toBe(
       "DISCOVERY_IDEAS_REPEATED",
     );
+  });
+
+  it("refuses a refresh whose titles are near-duplicates of the last batch", async () => {
+    const first = [
+      ideaDraft(1, {
+        title: "The one decision that changes the outcome",
+        angle: "Start with the decision, not the tool.",
+      }),
+      ideaDraft(2, {
+        title: "What most people get wrong first",
+        angle: "Name the common failure and repair it.",
+      }),
+      ideaDraft(3, {
+        title: "A 10-minute field test",
+        angle: "Show one bounded experiment and its result.",
+      }),
+      ideaDraft(4, {
+        title: "The trade-off nobody mentions",
+        angle: "Compare two valid choices honestly.",
+      }),
+      ideaDraft(5, {
+        title: "A checklist for the first attempt",
+        angle: "Turn the topic into a repeatable first pass.",
+      }),
+      ideaDraft(6, {
+        title: "The question to ask before spending",
+        angle: "Put cost and evidence before action.",
+      }),
+    ];
+    const second = [
+      // Case, punctuation, a niche suffix, and a light rewording all resolve to
+      // a card the account has already seen.
+      ideaDraft(1, { title: "THE ONE DECISION THAT CHANGES THE OUTCOME" }),
+      ideaDraft(2, { title: "The one decision that changes the outcome for home coffee" }),
+      ideaDraft(3, { title: "What most people get wrong first, again" }),
+      ideaDraft(4, { title: "A 10 minute field test!" }),
+      ideaDraft(5, { title: "The trade off nobody mentions" }),
+      ideaDraft(6, { title: "A checklist for your first attempt" }),
+    ];
+    const scripted = scriptedIdeas([first, second]);
+
+    await app.close();
+    app = await startTestServer({ studioProviders: scripted.providers });
+    await apiRequest(app.url, "/api/studio/preferences", {
+      method: "PUT",
+      body: JSON.stringify(PREFERENCES),
+    });
+    expect(
+      (await apiRequest(app.url, "/api/studio/discover/refresh", { method: "POST" })).status,
+    ).toBe(200);
+
+    const repeated = await apiRequest(app.url, "/api/studio/discover/refresh", {
+      method: "POST",
+    });
+    expect(repeated.status).toBe(409);
+    expect(((await repeated.json()) as { error: { code: string } }).error.code).toBe(
+      "DISCOVERY_IDEAS_REPEATED",
+    );
+    expect(app.supabase.studioRecords.filter((row) => row.kind === "idea_batch")).toHaveLength(1);
+
+    // The provider was told what the account just saw, angles included.
+    expect(new Set(scripted.calls[1]?.avoid)).toEqual(new Set(first.map((item) => item.title)));
+    expect(new Set(scripted.calls[1]?.avoidAngles)).toEqual(
+      new Set(first.map((item) => item.angle)),
+    );
+  });
+
+  it("drops a new title whose angle repeats a recently shown one", async () => {
+    const first = Array.from({ length: 6 }, (_, index) => ideaDraft(index + 1));
+    const second = [
+      ideaDraft(10, {
+        title: "Dial in a grinder without a scale",
+        angle: "Open on the problem the viewer already feels.",
+      }),
+      ideaDraft(11, {
+        title: "The cheapest grinder upgrade that works",
+        angle: "Compare two real setups side by side.",
+      }),
+      ideaDraft(12, {
+        title: "A five-minute morning routine",
+        angle: "Walk through one bounded experiment.",
+      }),
+      ideaDraft(13, {
+        title: "When to replace a burr set",
+        angle: "Name the trade-off and who should choose which side.",
+      }),
+      ideaDraft(14, {
+        title: "One number to watch every week",
+        angle: "Close with one step the viewer can take today.",
+      }),
+      // A new title is not enough: this is the same angle the account already
+      // saw, only shouted.
+      ideaDraft(15, {
+        title: "A completely different title",
+        angle: "NAME THE MISTAKE ALMOST EVERYONE REPEATS!",
+      }),
+    ];
+    const scripted = scriptedIdeas([first, second]);
+
+    await app.close();
+    app = await startTestServer({ studioProviders: scripted.providers });
+    await apiRequest(app.url, "/api/studio/preferences", {
+      method: "PUT",
+      body: JSON.stringify(PREFERENCES),
+    });
+    expect(
+      (await apiRequest(app.url, "/api/studio/discover/refresh", { method: "POST" })).status,
+    ).toBe(200);
+
+    const refreshed = await apiRequest(app.url, "/api/studio/discover/refresh", {
+      method: "POST",
+    });
+    expect(refreshed.status).toBe(200);
+    const state = (await refreshed.json()) as DiscoveryStateResponse;
+    expect(state.ideas).toHaveLength(5);
+    expect(state.ideas.map((idea) => idea.title)).not.toContain("A completely different title");
+    expect(app.supabase.studioRecords.filter((row) => row.kind === "idea_batch")).toHaveLength(2);
+  });
+
+  it("keeps the short and long refresh windows separate", async () => {
+    const cards = Array.from({ length: 6 }, (_, index) => ideaDraft(index + 1));
+    const scripted = scriptedIdeas([cards, cards]);
+
+    await app.close();
+    app = await startTestServer({ studioProviders: scripted.providers });
+    await apiRequest(app.url, "/api/studio/preferences", {
+      method: "PUT",
+      body: JSON.stringify(PREFERENCES),
+    });
+
+    const short = await apiRequest(app.url, "/api/studio/discover/refresh?format=short", {
+      method: "POST",
+    });
+    expect(short.status).toBe(200);
+
+    // The long tab is a separate window: the same cards are not a repeat of
+    // what the short tab showed.
+    const long = await apiRequest(app.url, "/api/studio/discover/refresh?format=long", {
+      method: "POST",
+    });
+    expect(long.status).toBe(200);
+    expect(((await long.json()) as DiscoveryStateResponse).ideas).toHaveLength(6);
   });
 
   it("rejects an unknown refresh action instead of spending quota", async () => {

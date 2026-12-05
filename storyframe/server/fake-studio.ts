@@ -48,6 +48,8 @@ export interface StudioProviders {
     format: DiscoveryFormat;
     count: number;
     avoid: string[];
+    /** Angles shown recently; the model is told not to reword them. */
+    avoidAngles: string[];
   }): Promise<IdeaDraft[]>;
   translate(input: {
     text: string;
@@ -157,6 +159,8 @@ export function createFakeStudioProviders(): StudioProviders {
       };
     },
 
+    // The fake provider is deterministic and already distinct per slot; the
+    // server's near-duplicate filter is the enforcement point for repeats.
     async ideas({ preferences, evidence, format, count, avoid }) {
       const duration =
         format === "short"

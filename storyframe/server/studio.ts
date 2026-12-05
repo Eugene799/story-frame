@@ -628,8 +628,25 @@ export function createStudioService(input: {
     return evidence;
   }
 
-/** A title compared without case, accents, punctuation, or spacing noise. */
-function normalizeIdeaTitle(value: string): string {
+/** Function words that carry no topic signal when two cards are compared. */
+const IDEA_COMPARE_STOPWORDS = new Set([
+  "a", "about", "after", "again", "all", "also", "an", "and", "any", "are", "as", "at",
+  "be", "because", "been", "before", "being", "both", "but", "by",
+  "can", "could", "did", "do", "does",
+  "each", "even", "ever", "every",
+  "for", "from", "had", "has", "have", "having", "he", "her", "here", "hers", "him", "his", "how",
+  "i", "if", "in", "into", "is", "it", "its", "just",
+  "may", "me", "might", "more", "most", "much", "must", "my",
+  "of", "on", "once", "only", "or", "other", "our", "ours", "out", "over",
+  "same", "she", "should", "since", "so", "some", "still", "such",
+  "than", "that", "the", "their", "theirs", "them", "then", "there", "these", "they",
+  "this", "those", "through", "to", "too", "under", "until", "up", "us", "very",
+  "was", "we", "were", "what", "when", "where", "which", "while", "who", "whom", "why",
+  "will", "with", "would", "you", "your", "yours",
+]);
+
+/** A title or angle compared without case, accents, punctuation, or spacing noise. */
+function normalizeIdeaText(value: string): string {
   return value
     .toLowerCase()
     .normalize("NFKD")
@@ -638,13 +655,93 @@ function normalizeIdeaTitle(value: string): string {
     .trim();
 }
 
+/** The content words of a title or angle, in no particular order. */
+function ideaContentWords(value: string): Set<string> {
+  return new Set(
+    normalizeIdeaText(value)
+      .split(" ")
+      .filter((word) => word.length > 0 && !IDEA_COMPARE_STOPWORDS.has(word)),
+  );
+}
+
+function sharedIdeaWords(left: Set<string>, right: Set<string>): number {
+  let shared = 0;
+  for (const word of left) if (right.has(word)) shared += 1;
+  return shared;
+}
+
 /**
- * Raw titles from the newest two batches. Dedupe is a window, not all
- * history: a title may return much later, but never straight after it was
- * shown.
+ * A title is a near-duplicate when its normalized text matches, or at least
+ * 80% of the shorter title's content words appear in the longer one with three
+ * shared words as the floor. A niche suffix, reordered words, or a light
+ * rewording collide; two different subjects that share a generic word do not.
  */
-async function recentIdeaTitles(ownerId: string): Promise<string[]> {
+function titleIsNearDuplicate(left: string, right: string): boolean {
+  const leftKey = normalizeIdeaText(left);
+  const rightKey = normalizeIdeaText(right);
+  if (leftKey.length === 0 || rightKey.length === 0) return false;
+  if (leftKey === rightKey) return true;
+  const leftWords = ideaContentWords(left);
+  const rightWords = ideaContentWords(right);
+  const shared = sharedIdeaWords(leftWords, rightWords);
+  if (shared < 3) return false;
+  return shared / Math.min(leftWords.size, rightWords.size) >= 0.8;
+}
+
+/**
+ * An angle is a near-duplicate when its normalized text matches, or its
+ * content words overlap by at least 80% (Jaccard). Angles are longer and often
+ * share a sentence opening, so overlap is measured against the union rather
+ * than the shorter text.
+ */
+function angleIsNearDuplicate(left: string, right: string): boolean {
+  const leftKey = normalizeIdeaText(left);
+  const rightKey = normalizeIdeaText(right);
+  if (leftKey.length === 0 || rightKey.length === 0) return false;
+  if (leftKey === rightKey) return true;
+  const leftWords = ideaContentWords(left);
+  const rightWords = ideaContentWords(right);
+  const shared = sharedIdeaWords(leftWords, rightWords);
+  if (shared < 3) return false;
+  return shared / (leftWords.size + rightWords.size - shared) >= 0.8;
+}
+
+/** What a card said, kept so a later batch can compare against it. */
+interface IdeaSignature {
+  title: string;
+  angle: string;
+}
+
+function ideaRepeats(
+  draft: { title: string; angle: string },
+  recent: readonly IdeaSignature[],
+): boolean {
+  return recent.some(
+    (item) =>
+      titleIsNearDuplicate(draft.title, item.title) ||
+      angleIsNearDuplicate(draft.angle, item.angle),
+  );
+}
+
+/**
+ * Titles and angles from the newest two batches for the same format and
+ * preferences. Dedupe is a window, not all history: a card may return much
+ * later, but never straight after it was shown. A preference change marks the
+ * old batches stale and changes the fingerprint, so a new niche is not
+ * compared against the old one's wording; short and long cards are shown in
+ * separate tabs, so they keep separate windows too.
+ */
+async function recentIdeaSignatures(
+  ownerId: string,
+  preferencesFingerprint: string,
+  format: DiscoveryFormat,
+): Promise<IdeaSignature[]> {
   const batches = (await list(ownerId, "idea_batch"))
+    .filter(
+      (row) =>
+        row.data.format === format &&
+        row.data.preferencesFingerprint === preferencesFingerprint,
+    )
     .slice()
     .sort((a, b) => String(b.data.createdAt ?? "").localeCompare(String(a.data.createdAt ?? "")))
     .slice(0, 2);
@@ -654,8 +751,11 @@ async function recentIdeaTitles(ownerId: string): Promise<string[]> {
   );
   return (await list(ownerId, "idea"))
     .filter((row) => wanted.has(String(row.data.batchId ?? "")))
-    .map((row) => (typeof row.data.title === "string" ? row.data.title : ""))
-    .filter((title) => title.length > 0);
+    .map((row) => ({
+      title: typeof row.data.title === "string" ? row.data.title : "",
+      angle: typeof row.data.angle === "string" ? row.data.angle : "",
+    }))
+    .filter((item) => item.title.length > 0 || item.angle.length > 0);
 }
 
   async function createIdeaBatch(
@@ -674,29 +774,40 @@ async function recentIdeaTitles(ownerId: string): Promise<string[]> {
     const preferencesFingerprint = discoveryPreferencesFingerprint(preferences);
     const batchId = randomUUID();
     // A new batch must not hand back the cards the account just saw. The
-    // provider receives the recent titles as avoided topics, and its output
-    // is filtered again on a normalized title so case, punctuation, or
-    // spacing cannot slip a repeat through.
-    const recent = await recentIdeaTitles(ownerId);
+    // provider receives the recent titles and angles as avoided material, and
+    // its output is filtered again on normalized and near-duplicate titles and
+    // angles so case, punctuation, a niche suffix, or a light rewording cannot
+    // slip a repeat through.
+    const recent = await recentIdeaSignatures(ownerId, preferencesFingerprint, format);
     const drafts = await input.providers.ideas({
       preferences,
       evidence,
       format,
       count: 6,
-      avoid: [...new Set([...preferences.avoidTopics, ...recent])].slice(0, 40),
+      avoid: [
+        ...new Set([
+          ...preferences.avoidTopics,
+          ...recent.map((item) => item.title).filter((title) => title.length > 0),
+        ]),
+      ].slice(0, 40),
+      avoidAngles: [
+        ...new Set(recent.map((item) => item.angle).filter((angle) => angle.length > 0)),
+      ].slice(0, 40),
     });
-    const seen = new Set(recent.map(normalizeIdeaTitle));
+    // The provider is told what was recently shown, but a model can still
+    // reword a card. Compare normalized titles and angles here as the
+    // enforcement point, including duplicates within this batch.
+    const seen: IdeaSignature[] = [...recent];
     const distinct = drafts.filter((draft) => {
-      const key = normalizeIdeaTitle(draft.title);
-      if (key.length === 0 || seen.has(key)) return false;
-      seen.add(key);
+      if (ideaRepeats(draft, seen)) return false;
+      seen.push({ title: draft.title, angle: draft.angle });
       return true;
     });
     if (distinct.length === 0) {
       throw new ApiError(
         409,
         "DISCOVERY_IDEAS_REPEATED",
-        "Every generated idea repeated a title from the last two batches, so no new batch was saved. Update the trend data or change the niche, then generate again.",
+        "Every generated idea repeated a title or angle from the last two batches, so no new batch was saved. Update the trend data or change the niche, then generate again.",
       );
     }
     await input.store.create(ownerId, "idea_batch", batchId, {
@@ -964,12 +1075,26 @@ async function recentIdeaTitles(ownerId: string): Promise<string[]> {
         "The evidence for this idea has expired. Refresh the batch before replacing it.",
       );
     }
+    const recent = await recentIdeaSignatures(
+      ownerId,
+      discoveryPreferencesFingerprint(preferences),
+      format,
+    );
     const drafts = await input.providers.ideas({
       preferences,
       evidence,
       format,
       count: 6,
       avoid: [...preferences.avoidTopics, String(row.data.title ?? "")],
+      // A replacement must not repeat an angle the account is looking at.
+      avoidAngles: [
+        ...new Set([
+          ...recent.map((item) => item.angle),
+          typeof row.data.angle === "string" ? row.data.angle : "",
+        ]),
+      ]
+        .filter((angle) => angle.length > 0)
+        .slice(0, 40),
     });
     const fresh = drafts.find((draft) => draft.title !== row.data.title) ?? drafts[0];
     if (!fresh) throw new ApiError(503, "IDEA_GENERATION_FAILED", "The fake provider returned no replacement idea.");
