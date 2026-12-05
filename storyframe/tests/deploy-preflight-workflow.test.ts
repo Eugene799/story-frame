@@ -21,6 +21,7 @@ import { describe, expect, it } from "vitest";
 
 const REPO_ROOT = fileURLToPath(new URL("../..", import.meta.url));
 const WORKFLOW = readFileSync(join(REPO_ROOT, ".github/workflows/deploy-preflight.yml"), "utf8");
+const RENDER_CONFIG = readFileSync(join(REPO_ROOT, "storyframe/render.yaml"), "utf8");
 const SHA = "668c1fbf680e3270c3eea8ec01fc3eaabd46c1c9";
 const SHORT = SHA.slice(0, 7);
 const NEW_COMMIT = "a".repeat(40);
@@ -1116,5 +1117,17 @@ describe("deploy preflight baseline guard", () => {
     expect(
       evaluateCondition(baseline.if!, { preflight: "success", runbook: "success" }),
     ).toBe(false);
+  });
+});
+
+describe("render deploy trigger", () => {
+  it("deploys on commit so the preflight cannot wait on its own check", () => {
+    // `checksPass` waits for every check on the commit, including this
+    // repository's "Deploy preflight" check, and the preflight waits for the
+    // commit to be live. Pinning `commit` keeps that deadlock from returning.
+    const trigger = /^\s*autoDeployTrigger:[ \t]*(\S+)[ \t]*$/m.exec(RENDER_CONFIG);
+    expect(trigger?.[1]).toBe("commit");
+    // One declaration: a later duplicate could otherwise override this one.
+    expect(RENDER_CONFIG.match(/^\s*autoDeployTrigger:/gm)).toHaveLength(1);
   });
 });

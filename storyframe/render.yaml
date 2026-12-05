@@ -16,7 +16,8 @@ services:
     # the commit, including this repository's "Deploy preflight" check, and that
     # check waits for the commit to be live, so a merge would never deploy. CI
     # gates the pull request instead and the preflight workflow verifies the
-    # live commit afterwards.
+    # live commit afterwards. tests/deploy-preflight-workflow.test.ts fails if
+    # this value changes.
     autoDeployTrigger: commit
     envVars:
       - key: NODE_ENV
