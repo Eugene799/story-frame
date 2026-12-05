@@ -150,9 +150,9 @@ type ConditionValue = string | boolean;
 
 /**
  * Evaluate the subset of GitHub's expression syntax the workflow uses:
- * `!cancelled()`, `steps.<id>.outcome` comparisons, `&&`, `||`, `!`, and
- * parentheses. A condition the evaluator cannot read throws instead of
- * silently passing.
+ * `always()`, `!cancelled()`, `steps.<id>.outcome` comparisons, `&&`, `||`,
+ * `!`, and parentheses. A condition the evaluator cannot read throws instead
+ * of silently passing.
  */
 function evaluateCondition(expression: string, outcomes: Record<string, string>): boolean {
   const tokens =
@@ -181,6 +181,12 @@ function evaluateCondition(expression: string, outcomes: Record<string, string>)
       const value = or();
       take(")");
       return value;
+    }
+    if (token === "always") {
+      take("always");
+      take("(");
+      take(")");
+      return true;
     }
     if (token === "cancelled") {
       take("cancelled");
@@ -772,6 +778,70 @@ describe("deploy preflight baseline guard", () => {
     expect(commentedCalls).toContain("gh issue comment 77");
     expect(commentedCalls).toContain("gh issue edit 77 --add-label post-deploy");
     expect(commentedCalls).not.toContain("gh issue create");
+  });
+
+  it("files the issue from the verify job when the run is cancelled or times out", () => {
+    // A job whose 25-minute limit fires ends `cancelled`. On a cancellation
+    // GitHub re-evaluates the unfinished steps of a job that is already
+    // running and runs only those guarded by `always()`/`cancelled()`; a
+    // dependent job still waiting on `needs` is never re-evaluated, so a
+    // separate record job would leave those runs with no issue at all.
+    expect(WORKFLOW).not.toMatch(/^ {2}record:$/m);
+    expect(issue.if).toContain("always()");
+    expect(issue.if).not.toContain("!cancelled()");
+    // One step files the issue, so a cancelled run cannot file it twice.
+    expect(WORKFLOW.match(/^ +gh issue create /gm)).toHaveLength(1);
+
+    // A passing run still leaves the step off.
+    expect(
+      evaluateCondition(issue.if!, {
+        wait: "success",
+        preflight: "success",
+        runbook: "success",
+        baseline: "skipped",
+      }),
+    ).toBe(false);
+    // It runs whether the cancellation lands in the wait or mid-preflight.
+    expect(
+      evaluateCondition(issue.if!, {
+        wait: "cancelled",
+        preflight: "skipped",
+        runbook: "skipped",
+        baseline: "skipped",
+      }),
+    ).toBe(true);
+    expect(
+      evaluateCondition(issue.if!, {
+        wait: "success",
+        preflight: "cancelled",
+        runbook: "skipped",
+        baseline: "skipped",
+      }),
+    ).toBe(true);
+
+    const fixture = createGuardFixture({ fix: "rewrite-nothing", renderApiKey: "test-render-key" });
+    const result = spawnSync("bash", ["-c", issue.run], {
+      cwd: fixture.directory,
+      env: {
+        ...fixture.env,
+        WAIT_RESULT: "cancelled",
+        PREFLIGHT_RESULT: "skipped",
+        RUNBOOK_RESULT: "skipped",
+        BASELINE_RESULT: "skipped",
+      },
+      encoding: "utf8",
+    });
+
+    expect(result.status).toBe(0);
+    const ghCalls = readFileSync(fixture.ghLog, "utf8");
+    expect(ghCalls).toContain("gh issue create");
+    expect(ghCalls).toContain(`Post-deploy verification failed for ${SHORT}`);
+    expect(ghCalls).toContain("--label post-deploy");
+    expect(ghCalls).toContain(`<!-- post-deploy-commit: ${SHA} -->`);
+    expect(ghCalls).toContain(
+      "Step results: wait=cancelled, preflight=skipped, runbook=skipped, baseline=skipped",
+    );
+    expect(ghCalls).toContain("the run was cancelled before a step could report a failure");
   });
 
   it("pages through the open issues and pull requests instead of stopping at 100", () => {
