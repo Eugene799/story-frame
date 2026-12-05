@@ -64,6 +64,7 @@ import {
   createStudioService,
   isDiscoveryRefreshAction,
   type BackupMediaAdapter,
+  type StudioPublicationDeps,
   type StudioService,
 } from "./studio";
 import {
@@ -103,6 +104,7 @@ import {
 import {
   discoveryStartupWarning,
   ideaStartupWarning,
+  publishStartupWarning,
   selectStudioProviders,
   type StudioProvidersSelection,
 } from "./studio-providers";
@@ -424,6 +426,8 @@ export interface ServerOptions {
   webhookRequest?: WebhookHttpsRequest;
   /** Test seam for a fake-backed Studio provider bundle. */
   studioProviders?: StudioProviders;
+  /** Test seam for the live publication path's render and token lookups. */
+  publicationDeps?: StudioPublicationDeps;
 }
 
 class HttpError extends Error {
@@ -1664,6 +1668,10 @@ export function createStoryframeServer(options: ServerOptions = {}): Server {
         providers: options.studioProviders,
         discovery: { mode: "demo", reason: "disabled" },
         ideas: { mode: "demo", reason: "disabled" },
+        publish:
+          options.studioProviders.publishMode === "youtube"
+            ? { mode: "youtube" }
+            : { mode: "demo", reason: "disabled" },
       }
     : selectStudioProviders({
         env: studioEnv,
@@ -1673,11 +1681,14 @@ export function createStoryframeServer(options: ServerOptions = {}): Server {
         fetchImpl,
         apiKey: config.apiKey,
         ideaTimeoutMs: config.providerTimeoutMs,
+        publishReady: Boolean(youtubeOAuth && videoExports),
       });
   const discoveryWarning = discoveryStartupWarning(studioEnv, studioProviders.discovery);
   if (discoveryWarning) log.warn?.(discoveryWarning);
   const ideaWarning = ideaStartupWarning(studioEnv, studioProviders.ideas);
   if (ideaWarning) log.warn?.(ideaWarning);
+  const publishWarning = publishStartupWarning(studioEnv, studioProviders.publish);
+  if (publishWarning) log.warn?.(publishWarning);
 
   const studio: StudioService | null =
     studioStore && projectStore && projectAccess
@@ -1697,6 +1708,14 @@ export function createStoryframeServer(options: ServerOptions = {}): Server {
               : { allowed: true, planId: null, planName: null, status: null, reason: null },
           backupMedia: studioBackupMedia,
           backupMaxBytes: options.backupBundleMaxBytes,
+          publication:
+            options.publicationDeps ??
+            (youtubeOAuth && videoExports
+              ? {
+                  videoExports,
+                  accessToken: (ownerId) => youtubeOAuth.accessToken(ownerId),
+                }
+              : undefined),
           now,
         })
       : null;

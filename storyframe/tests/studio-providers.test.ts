@@ -384,3 +384,116 @@ describe("live discovery startup warning", () => {
     }
   });
 });
+
+describe("live publishing selection", () => {
+  it("stays demo unless live mode and both publication dependencies are configured", () => {
+    const disabled = selectStudioProviders({ env: {}, publishReady: true });
+    expect(disabled.publish).toEqual({ mode: "demo", reason: "disabled" });
+    expect(disabled.providers.publishMode).toBe("demo");
+
+    const invalid = selectStudioProviders({
+      env: { YOUTUBE_PUBLISH_MODE: "sometimes" },
+      publishReady: true,
+    });
+    expect(invalid.publish).toEqual({ mode: "demo", reason: "invalid-mode" });
+    expect(invalid.providers.publishMode).toBe("demo");
+
+    const unconfigured = selectStudioProviders({
+      env: { YOUTUBE_PUBLISH_MODE: "live" },
+      publishReady: false,
+    });
+    expect(unconfigured.publish).toEqual({ mode: "demo", reason: "not-configured" });
+    expect(unconfigured.providers.publishMode).toBe("demo");
+  });
+
+  it("uploads through the selected adapter with an injected transport", async () => {
+    const requests: string[] = [];
+    const selection = selectStudioProviders({
+      env: { YOUTUBE_PUBLISH_MODE: " Live " },
+      publishReady: true,
+      fetchImpl: (async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = new URL(String(input));
+        const method = init?.method ?? "GET";
+        requests.push(`${method} ${url.host}${url.pathname}`);
+        if (url.host === "media.example.invalid") {
+          return new Response(new Uint8Array([1, 2, 3]), {
+            status: 200,
+            headers: { "Content-Type": "video/mp4", "Content-Length": "3" },
+          });
+        }
+        if (method === "POST") {
+          return new Response("{}", {
+            status: 200,
+            headers: {
+              Location:
+                "https://www.googleapis.com/upload/youtube/v3/videos?uploadType=resumable&upload_id=test",
+            },
+          });
+        }
+        if (method === "PUT") {
+          return new Response(JSON.stringify({ id: "yt_1" }), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+        throw new Error(`unexpected request ${method} ${url.href}`);
+      }) as typeof fetch,
+    });
+
+    expect(selection.publish).toEqual({ mode: "youtube" });
+    expect(selection.providers.publishMode).toBe("youtube");
+    const published = await selection.providers.publish({
+      accountRef: "fake_account_test",
+      title: "A live upload",
+      description: "Uploaded through the adapter.",
+      visibility: "private",
+      scheduledAt: "2027-01-01T12:00:00.000Z",
+      timezone: "UTC",
+      fingerprint: "f".repeat(64),
+      videoUrl: "https://media.example.invalid/render.mp4?sig=test",
+      accessToken: "channel-token",
+    });
+
+    expect(published).toEqual({
+      postId: "yt_1",
+      url: "https://www.youtube.com/watch?v=yt_1",
+    });
+    expect(requests).toEqual([
+      "GET media.example.invalid/render.mp4",
+      "POST www.googleapis.com/upload/youtube/v3/videos",
+      "PUT www.googleapis.com/upload/youtube/v3/videos",
+    ]);
+
+    await expect(
+      selection.providers.publish({
+        accountRef: "fake_account_test",
+        title: "A live upload",
+        description: "Uploaded through the adapter.",
+        visibility: "private",
+        scheduledAt: "2027-01-01T12:00:00.000Z",
+        timezone: "UTC",
+        fingerprint: "f".repeat(64),
+        videoUrl: null,
+        accessToken: "channel-token",
+      }),
+    ).rejects.toMatchObject({ code: "PUBLICATION_RENDER_REQUIRED" });
+  });
+
+  it("warns when live publishing has no OAuth or render wiring", async () => {
+    const warnings: string[] = [];
+    const app = await startTestServer({
+      env: { YOUTUBE_PUBLISH_MODE: "live" },
+      logger: {
+        error: () => undefined,
+        warn: (message) => warnings.push(message),
+      },
+    });
+    try {
+      expect(warnings).toEqual([
+        "[studio] YouTube publishing requested live but stayed demo (not-configured); no upload will be attempted.",
+      ]);
+    } finally {
+      await app.close();
+    }
+  });
+});

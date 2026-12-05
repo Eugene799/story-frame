@@ -34,9 +34,15 @@ import {
   type IdeaGenerator,
 } from "./discovery-ideas";
 import { createYouTubeDiscoveryEvidence } from "./discovery-youtube";
-import { createFakeStudioProviders, type StudioProviders } from "./fake-studio";
+import { ApiError } from "./api-error";
+import {
+  createFakeStudioProviders,
+  type StudioProviders,
+  type StudioPublishInput,
+} from "./fake-studio";
 import { findModel, resolveModels } from "./models";
 import { createYouTubeDataClient, isYouTubeDataApiKey } from "./youtube-data";
+import { createYouTubePublisher, YouTubePublishError } from "./youtube-publish";
 
 export type DiscoveryEvidenceDemoReason =
   | "disabled"
@@ -55,12 +61,18 @@ export type StudioIdeasSelection =
   | { mode: "demo"; reason: IdeaDemoReason }
   | { mode: "ollama"; modelId: string };
 
+export type StudioPublishDemoReason = "disabled" | "invalid-mode" | "not-configured";
+export type StudioPublishSelection =
+  | { mode: "demo"; reason: StudioPublishDemoReason }
+  | { mode: "youtube" };
+
 export type StudioProvidersSelection = {
   providers: StudioProviders;
   discovery:
     | { mode: "demo"; reason: DiscoveryEvidenceDemoReason }
     | { mode: "youtube" };
   ideas: StudioIdeasSelection;
+  publish: StudioPublishSelection;
 };
 
 export interface StudioProvidersSelectionOptions {
@@ -73,6 +85,8 @@ export interface StudioProvidersSelectionOptions {
   apiKey?: string | null;
   /** One idea request must finish inside this bound (the repair is a second call). */
   ideaTimeoutMs?: number;
+  /** Both OAuth token access and completed-render lookup are wired. */
+  publishReady?: boolean;
   fetchImpl?: typeof fetch;
 }
 
@@ -170,6 +184,58 @@ function selectIdeas(
   };
 }
 
+function selectPublish(
+  env: NodeJS.ProcessEnv,
+  options: StudioProvidersSelectionOptions,
+): { selection: StudioPublishSelection; publisher: StudioProviders["publish"] | null } {
+  const demo = (reason: StudioPublishDemoReason) => ({
+    selection: { mode: "demo", reason } as const,
+    publisher: null,
+  });
+
+  const mode = (env.YOUTUBE_PUBLISH_MODE ?? "").trim().toLowerCase();
+  if (mode === "" || mode === "demo") return demo("disabled");
+  if (mode !== "live") return demo("invalid-mode");
+  if (!options.publishReady) return demo("not-configured");
+
+  const uploader = createYouTubePublisher({ fetchImpl: options.fetchImpl });
+  const publisher: StudioProviders["publish"] = async (input: StudioPublishInput) => {
+    if (!input.videoUrl) {
+      throw new ApiError(409, "PUBLICATION_RENDER_REQUIRED", "Render and finish a video before publishing to YouTube.");
+    }
+    if (!input.accessToken) {
+      throw new ApiError(409, "YOUTUBE_NOT_CONNECTED", "Connect a YouTube channel before publishing.");
+    }
+    try {
+      return await uploader.upload({
+        accessToken: input.accessToken,
+        videoUrl: input.videoUrl,
+        title: input.title,
+        description: input.description,
+        visibility: input.visibility,
+        scheduledAt: input.scheduledAt,
+      });
+    } catch (error) {
+      if (!(error instanceof YouTubePublishError)) throw error;
+      if (error.code === "ambiguous") {
+        throw new ApiError(
+          502,
+          "PUBLICATION_AMBIGUOUS",
+          "YouTube did not confirm the upload; the video may already exist. Reconcile before retrying.",
+        );
+      }
+      if (error.code === "auth") {
+        throw new ApiError(409, "YOUTUBE_REAUTH_REQUIRED", "YouTube rejected the channel authorization; connect the channel again.");
+      }
+      if (error.code === "quota") {
+        throw new ApiError(429, "YOUTUBE_QUOTA_EXCEEDED", "The YouTube upload quota is exhausted for today.");
+      }
+      throw new ApiError(502, "PUBLICATION_FAILED", "YouTube did not accept the upload.");
+    }
+  };
+  return { selection: { mode: "youtube" }, publisher };
+}
+
 export function selectStudioProviders(
   options: StudioProvidersSelectionOptions = {},
 ): StudioProvidersSelection {
@@ -177,16 +243,25 @@ export function selectStudioProviders(
   const fake = createFakeStudioProviders();
   const evidence = selectEvidence(fake, env, options);
   const ideas = selectIdeas(env, options);
+  const publish = selectPublish(env, options);
 
-  const providers: StudioProviders = ideas.generator
+  let providers: StudioProviders = ideas.generator
     ? {
         ...evidence.providers,
         ideaMode: "ollama",
         ideas: ideas.generator.ideas,
       }
     : evidence.providers;
+  if (publish.publisher) {
+    providers = { ...providers, publishMode: "youtube", publish: publish.publisher };
+  }
 
-  return { providers, discovery: evidence.discovery, ideas: ideas.selection };
+  return {
+    providers,
+    discovery: evidence.discovery,
+    ideas: ideas.selection,
+    publish: publish.selection,
+  };
 }
 
 /**
@@ -201,6 +276,16 @@ export function discoveryStartupWarning(
   const requested = (env.YOUTUBE_DISCOVERY_MODE ?? "").trim().toLowerCase();
   if (requested !== "live" || discovery.mode !== "demo") return null;
   return `[studio] YouTube discovery requested live but stayed demo (${discovery.reason}); no YouTube request was made.`;
+}
+
+/** The same reason-only warning for an explicit `live` publishing request. */
+export function publishStartupWarning(
+  env: NodeJS.ProcessEnv,
+  publish: StudioProvidersSelection["publish"],
+): string | null {
+  const requested = (env.YOUTUBE_PUBLISH_MODE ?? "").trim().toLowerCase();
+  if (requested !== "live" || publish.mode !== "demo") return null;
+  return `[studio] YouTube publishing requested live but stayed demo (${publish.reason}); no upload will be attempted.`;
 }
 
 /** The same reason-only warning for an explicit `live` idea request. */
