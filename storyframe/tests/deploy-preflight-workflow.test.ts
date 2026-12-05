@@ -347,7 +347,7 @@ function createGuardFixture(options: {
       '  "pr view")',
       '    case "$*" in',
       '      *"--json number"*) echo 1 ;;',
-      '      *"--json mergeStateStatus,statusCheckRollup"*) printf "CLEAN\\n" ;;',
+      '      *"--json mergeStateStatus"*) printf "CLEAN\\t%s\\n" "$MERGE_SHA" ;;',
       '      *"--json mergeCommit"*) echo "$MERGE_SHA" ;;',
       '      *) echo "unexpected pr view: $*" >&2; exit 99 ;;',
       '    esac',
@@ -586,6 +586,23 @@ describe("deploy preflight baseline guard", () => {
     const ghCalls = readFileSync(fixture.ghLog, "utf8");
     expect(ghCalls).toContain("gh issue close 71");
     expect(ghCalls).toContain("Closed automatically");
+  });
+
+  it("pins the squash merge to the head whose check approved it", () => {
+    // A push can land while the workflow polls; the CLEAN state belongs to the
+    // head it read. --match-head-commit makes GitHub refuse the merge if that
+    // head moved, instead of merging a commit whose check never ran.
+    const fixture = createGuardFixture({
+      fix: "miss-then-rewrite",
+      renderApiKey: "test-render-key",
+    });
+    expect(runBaselineStep(fixture, baseline).status).toBe(0);
+
+    const ghCalls = readFileSync(fixture.ghLog, "utf8");
+    expect(ghCalls).toContain(
+      "gh pr view 1 --json mergeStateStatus,headRefOid,statusCheckRollup",
+    );
+    expect(ghCalls).toContain(`gh pr merge 1 --squash --match-head-commit ${MERGE_SHA}`);
   });
 
   it("fails the automation when the post-merge preflight cannot be dispatched", () => {
