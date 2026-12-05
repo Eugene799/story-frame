@@ -1,7 +1,8 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
-import type { ProjectSummary } from "../shared/project-contract";
+import { emptyDocument } from "../shared/project-defaults";
+import type { ProjectRecord, ProjectSummary } from "../shared/project-contract";
 import type {
   AnalyticsObservation,
   ApiKeyCreated,
@@ -22,6 +23,7 @@ const apiMocks = vi.hoisted(() => ({
   listPublishingAccounts: vi.fn(),
   listStudioTemplates: vi.fn(),
   getSavedIdeas: vi.fn(),
+  createProjectFromDiscoveryIdea: vi.fn(),
   refreshDiscovery: vi.fn(),
   putDiscoveryPreferences: vi.fn(),
   listTeam: vi.fn(),
@@ -59,6 +61,13 @@ const PROJECT: ProjectSummary = {
   version: 1,
   createdAt: NOW,
   updatedAt: NOW,
+};
+
+const IDEA_PROJECT: ProjectRecord = {
+  ...PROJECT,
+  id: "project-from-idea",
+  title: "Reviewed coffee project",
+  document: emptyDocument("story", "short"),
 };
 
 const MEMBER: TeamMember = {
@@ -662,5 +671,63 @@ describe("StudioPanel fake expansion", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "Clear filters" }));
     expect(screen.getByText("Showing 3 of 3 cards.")).toBeTruthy();
+  });
+
+  it("reviews an editable project summary and creates nothing until it is accepted", async () => {
+    apiMocks.createProjectFromDiscoveryIdea.mockResolvedValue({
+      project: IDEA_PROJECT,
+      idea: { ...DISCOVERY.ideas[0], state: "used", projectId: IDEA_PROJECT.id },
+    });
+    render(<StudioPanel getAccessToken={async () => "token"} />);
+    await screen.findByText("The three-minute coffee ritual");
+
+    fireEvent.click(screen.getByRole("button", { name: "Review project" }));
+
+    // Opening the summary must not create a project by itself.
+    expect(apiMocks.createProjectFromDiscoveryIdea).not.toHaveBeenCalled();
+    expect(screen.getByLabelText("Project title")).toHaveValue("The three-minute coffee ritual");
+    expect(screen.getByLabelText("Topic")).toHaveValue("The three-minute coffee ritual");
+    expect(screen.getByLabelText("Audience")).toHaveValue("first-time buyers");
+    expect(screen.getByLabelText("Duration (seconds)")).toHaveValue(45);
+    expect(screen.getByLabelText("Summary")).toHaveValue("Show the smallest useful setup.");
+    expect(screen.getByLabelText("Scene outline (one scene per line)")).toHaveValue(
+      "Opening\nSetup",
+    );
+
+    fireEvent.change(screen.getByLabelText("Project title"), {
+      target: { value: "Reviewed coffee project" },
+    });
+    fireEvent.change(screen.getByLabelText("Topic"), { target: { value: "A calmer morning" } });
+    fireEvent.change(screen.getByLabelText("Duration (seconds)"), { target: { value: "30" } });
+    fireEvent.change(screen.getByLabelText("Scene outline (one scene per line)"), {
+      target: { value: "Cold open\nGrind\nBrew" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Create project" }));
+
+    await waitFor(() =>
+      expect(apiMocks.createProjectFromDiscoveryIdea).toHaveBeenCalledWith("token", "idea-1", {
+        title: "Reviewed coffee project",
+        topic: "A calmer morning",
+        audience: "first-time buyers",
+        goal: "educate",
+        tone: "clear",
+        durationSeconds: 30,
+        summary: "Show the smallest useful setup.",
+        outline: ["Cold open", "Grind", "Brew"],
+      }),
+    );
+    expect(await screen.findByText(/Created "Reviewed coffee project"/)).toBeTruthy();
+    expect(screen.queryByLabelText("Project title")).toBeNull();
+  });
+
+  it("cancels the project summary without creating anything", async () => {
+    render(<StudioPanel getAccessToken={async () => "token"} />);
+    await screen.findByText("The three-minute coffee ritual");
+
+    fireEvent.click(screen.getByRole("button", { name: "Review project" }));
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+
+    expect(screen.queryByLabelText("Project title")).toBeNull();
+    expect(apiMocks.createProjectFromDiscoveryIdea).not.toHaveBeenCalled();
   });
 });

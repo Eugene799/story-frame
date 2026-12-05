@@ -556,6 +556,103 @@ describe("studio fake expansion", () => {
     expect(longProject.document.brief.targetDurationSeconds).toBe(120);
   });
 
+  it("creates the project from the reviewed summary and refuses an empty outline", async () => {
+    const stamp = new Date().toISOString();
+    app.supabase.studioRecords.push({
+      id: randomUUID(),
+      owner_id: USER_A.id,
+      kind: "preference",
+      record_key: "default",
+      data: { preferences: PREFERENCES },
+      version: 1,
+      created_at: stamp,
+      updated_at: stamp,
+    });
+    const ideaId = randomUUID();
+    app.supabase.studioRecords.push({
+      id: ideaId,
+      owner_id: USER_A.id,
+      kind: "idea",
+      record_key: ideaId,
+      data: {
+        id: ideaId,
+        batchId: `batch-${ideaId}`,
+        format: "short",
+        index: 0,
+        state: "new",
+        projectId: null,
+        createdAt: stamp,
+        title: "Original card title",
+        hook: "Original hook",
+        angle: "Original angle",
+        audienceFit: "",
+        durationSeconds: 45,
+        contentGoal: "educate",
+        prompt: "Prompt",
+        outline: ["Original one", "Original two"],
+        evidenceIds: [],
+        evidenceClass: "none",
+        demo: true,
+        limitations: [],
+      },
+      version: 1,
+      created_at: stamp,
+      updated_at: stamp,
+    });
+
+    const draft = {
+      title: "Reviewed project",
+      topic: "Reviewed topic",
+      audience: "returning viewers",
+      goal: "entertain",
+      tone: "warm",
+      durationSeconds: 60,
+      summary: "An edited summary.",
+      outline: ["First beat", "Second beat", "Third beat"],
+    };
+
+    const emptyOutline = await apiRequest(app.url, `/api/studio/ideas/${ideaId}/project`, {
+      method: "POST",
+      body: JSON.stringify({ ...draft, outline: [] }),
+    });
+    expect(emptyOutline.status).toBe(422);
+    expect(await emptyOutline.json()).toMatchObject({ error: { code: "IDEA_OUTLINE_MISSING" } });
+    const projectsBefore = (await (await apiRequest(app.url, "/api/projects")).json()) as {
+      projects: unknown[];
+    };
+    expect(projectsBefore.projects).toHaveLength(0);
+
+    const response = await apiRequest(app.url, `/api/studio/ideas/${ideaId}/project`, {
+      method: "POST",
+      body: JSON.stringify(draft),
+    });
+    expect(response.status).toBe(201);
+    const created = (await response.json()) as { project: ProjectRecord; idea: DiscoveryIdea };
+    expect(created.project.title).toBe("Reviewed project");
+    expect(created.project.document.summary).toBe("An edited summary.");
+    expect(created.project.document.brief).toMatchObject({
+      topic: "Reviewed topic",
+      audience: "returning viewers",
+      goal: "entertain",
+      tone: "warm",
+      format: "short",
+      targetDurationSeconds: 60,
+      mode: "factual",
+    });
+    expect(created.project.document.scenes.map((scene) => scene.body)).toEqual([
+      "First beat",
+      "Second beat",
+      "Third beat",
+    ]);
+    expect(
+      created.project.document.scenes.reduce((sum, scene) => sum + scene.durationSeconds, 0),
+    ).toBeCloseTo(60, 5);
+    expect(created.idea).toMatchObject({ state: "used", projectId: created.project.id });
+    // The accepted summary shapes the project; the stored card keeps its own
+    // fields so its provenance stays intact.
+    expect(created.idea.title).toBe("Original card title");
+  });
+
   it("floors a long-form template at the store boundary", async () => {
     const id = randomUUID();
     const stamp = new Date().toISOString();

@@ -1599,7 +1599,11 @@ for comments and exact-fingerprint approval.
   shows a new token and webhook secret once, and documents the public routes.
 - **D1–D5 discovery:** preferences (short-form ideas are clamped to 60 seconds, the plan's per-movie cap; a stored legacy value outside that range is normalized to 60 on read; project briefs carry a durable short/long marker and short-form writes are clamped to 60 seconds while long-form writes are floored at 120 seconds, and the render gate remains 1 second), six demo evidence-backed idea cards, save,
   dismiss, replace, feedback, new-batch refresh, and conversion into an editable
-  story project with provenance retained in the idea record. Every card is
+  story project with provenance retained in the idea record. **Review project**
+  first opens an editable summary (title, topic, audience, goal, tone, duration,
+  summary, and one scene per outline line); only **Create project** sends that
+  reviewed summary, so opening or cancelling the form creates nothing and starts
+  no media or render job. Every card is
   labeled demo by default; no live trend source, metric, or claim is fabricated. A read-only
   YouTube evidence adapter with an injected Data API client and a durable
   Pacific-Time quota ledger exists in `server/discovery-youtube.ts` and is tested
