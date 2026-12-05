@@ -1,8 +1,10 @@
 import { describe, expect, it } from "vitest";
 import type { DiscoveryEvidence, DiscoveryPreferences } from "../shared/studio-contract";
 import {
+  DISCOVERY_IDEA_LIMITS,
   DISCOVERY_IDEA_OUTPUT_TOKENS,
   IdeaGenerationError,
+  buildIdeaPrompt,
   createOllamaIdeaGenerator,
   type IdeaGeneratorInput,
 } from "../server/discovery-ideas";
@@ -180,6 +182,40 @@ describe("Ollama idea generator", () => {
     expect(ideas[0]).toMatchObject({ evidenceClass: "none", demo: false });
     expect(ideas[0].limitations.join(" ")).not.toContain("Demo evidence");
     expect(promptOf(stub.calls[0])).toContain("42 views observed");
+  });
+
+  it("clips a long recently shown angle list instead of truncating the reply schema", () => {
+    const longAngles = Array.from({ length: 40 }, (_, index) =>
+      `Угол ${index + 1}: ${"одно ограниченное измерение и его результат ".repeat(30)}`.slice(
+        0,
+        DISCOVERY_IDEA_LIMITS.angleChars,
+      ),
+    );
+    expect(longAngles.join("\n").length).toBeGreaterThan(DISCOVERY_IDEA_LIMITS.promptTotalChars);
+
+    const prompt = buildIdeaPrompt({
+      preferences: PREFS,
+      evidence: [evidence()],
+      format: "short",
+      count: 6,
+      avoid: ["A topic already shown"],
+      avoidAngles: longAngles,
+    });
+
+    // The angle list is clipped to its own budget, so the reply schema and its
+    // field limits still reach the model instead of being cut off the end.
+    expect(prompt.length).toBeLessThanOrEqual(DISCOVERY_IDEA_LIMITS.promptTotalChars);
+    expect(prompt).not.toContain("[prompt truncated to the model input limit]");
+    expect(prompt).toContain('Return one JSON object with only the key "ideas"');
+    expect(prompt).toContain("Keep JSON valid: double quotes, no trailing commas, no comments.");
+
+    const angleSection = prompt.slice(
+      prompt.indexOf("Angles shown recently"),
+      prompt.indexOf("Supplied evidence"),
+    );
+    expect(angleSection).toContain("Угол 1:");
+    expect(angleSection.length).toBeLessThanOrEqual(DISCOVERY_IDEA_LIMITS.avoidAngleChars + 120);
+    expect(angleSection.length).toBeLessThan(longAngles.join("\n").length);
   });
 
   it("repairs one reply that cites an invented evidence id", async () => {

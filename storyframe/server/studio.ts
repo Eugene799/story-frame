@@ -645,13 +645,35 @@ const IDEA_COMPARE_STOPWORDS = new Set([
   "will", "with", "would", "you", "your", "yours",
 ]);
 
-/** A title or angle compared without case, accents, punctuation, or spacing noise. */
+/**
+ * Scripts written without spaces between words. A whole Han or kana run would
+ * otherwise be one token, so no rewording of a Japanese or Chinese card could
+ * ever collide.
+ */
+const UNSPACED_SCRIPT_RUN = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}]+/gu;
+
+/**
+ * The Latin diacritics NFKD splits off, so "café" and "cafe" compare equal.
+ * Marks in other scripts carry meaning and are left alone.
+ */
+const LATIN_DIACRITICS = /[\u0300-\u036f]/g;
+
+/**
+ * A title or angle compared without case, accents, punctuation, or spacing
+ * noise. Letters and digits from every script are kept: an ASCII-only class
+ * reduces a Cyrillic, Arabic, or Japanese title to an empty key, so two such
+ * cards could never collide and a refresh would hand them back forever. Han
+ * and kana runs are split per character because they have no spaces to split
+ * on; everything else keeps its whitespace-separated words.
+ */
 function normalizeIdeaText(value: string): string {
   return value
-    .toLowerCase()
     .normalize("NFKD")
-    .replace(/[\u0300-\u036f]/g, "")
-    .replace(/[^a-z0-9]+/g, " ")
+    .replace(LATIN_DIACRITICS, "")
+    .toLowerCase()
+    .normalize("NFC")
+    .replace(UNSPACED_SCRIPT_RUN, (run) => ` ${[...run].join(" ")} `)
+    .replace(/[^\p{L}\p{N}]+/gu, " ")
     .trim();
 }
 

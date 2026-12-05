@@ -402,6 +402,89 @@ describe("discovery refresh", () => {
     );
   });
 
+  it("refuses a refresh whose non-Latin titles repeat the last batch", async () => {
+    const first = [
+      ideaDraft(1, { title: "Как выбрать кофемолку" }),
+      ideaDraft(2, { title: "Пять ошибок при заваривании" }),
+      ideaDraft(3, { title: "Утренний кофе без сахара" }),
+      ideaDraft(4, { title: "Бюджетная кофемолка для дома" }),
+      ideaDraft(5, { title: "Одна ошибка, которая всё портит" }),
+      ideaDraft(6, { title: "自宅で作るラテ" }),
+    ];
+    const second = [
+      // Case, punctuation, a suffix, a diacritic, and a kana suffix all resolve
+      // to a card the account has already seen. Before normalization kept
+      // non-Latin letters, every key here was empty and nothing collided.
+      ideaDraft(10, { title: "КАК ВЫБРАТЬ КОФЕМОЛКУ!", angle: "Первый новый угол." }),
+      ideaDraft(11, { title: "Пять ошибок при заваривании кофе", angle: "Второй новый угол." }),
+      ideaDraft(12, { title: "Утренний кофе без сахара и спешки", angle: "Третий новый угол." }),
+      ideaDraft(13, { title: "Бюджетная кофемолка для дома — тест", angle: "Четвёртый новый угол." }),
+      ideaDraft(14, { title: "Одна ошибка, которая все портит", angle: "Пятый новый угол." }),
+      ideaDraft(15, { title: "自宅で作るラテ5選", angle: "Шестой новый угол." }),
+    ];
+    const scripted = scriptedIdeas([first, second]);
+
+    await app.close();
+    app = await startTestServer({ studioProviders: scripted.providers });
+    await apiRequest(app.url, "/api/studio/preferences", {
+      method: "PUT",
+      body: JSON.stringify(PREFERENCES),
+    });
+    expect(
+      (await apiRequest(app.url, "/api/studio/discover/refresh", { method: "POST" })).status,
+    ).toBe(200);
+
+    const repeated = await apiRequest(app.url, "/api/studio/discover/refresh", {
+      method: "POST",
+    });
+    expect(repeated.status).toBe(409);
+    expect(((await repeated.json()) as { error: { code: string } }).error.code).toBe(
+      "DISCOVERY_IDEAS_REPEATED",
+    );
+    expect(app.supabase.studioRecords.filter((row) => row.kind === "idea_batch")).toHaveLength(1);
+  });
+
+  it("drops a new title whose non-Latin angle repeats a recently shown one", async () => {
+    const repeatedAngle =
+      "Покажите одно ограниченное измерение и его результат, затем назовите цену решения";
+    const first = Array.from({ length: 6 }, (_, index) =>
+      ideaDraft(index + 1, index === 0 ? { angle: repeatedAngle } : {}),
+    );
+    const second = [
+      ideaDraft(10, {
+        title: "Dial in a grinder without a scale",
+        // The same angle with one added word, in Cyrillic throughout.
+        angle: `${repeatedAngle} честно`,
+      }),
+      ideaDraft(11, { title: "The cheapest grinder upgrade that works", angle: "Второй новый угол." }),
+      ideaDraft(12, { title: "A five-minute morning routine", angle: "Третий новый угол." }),
+      ideaDraft(13, { title: "When to replace a burr set", angle: "Четвёртый новый угол." }),
+      ideaDraft(14, { title: "One number to watch every week", angle: "Пятый новый угол." }),
+      ideaDraft(15, { title: "A completely different title", angle: "Шестой новый угол." }),
+    ];
+    const scripted = scriptedIdeas([first, second]);
+
+    await app.close();
+    app = await startTestServer({ studioProviders: scripted.providers });
+    await apiRequest(app.url, "/api/studio/preferences", {
+      method: "PUT",
+      body: JSON.stringify(PREFERENCES),
+    });
+    expect(
+      (await apiRequest(app.url, "/api/studio/discover/refresh", { method: "POST" })).status,
+    ).toBe(200);
+
+    const refreshed = await apiRequest(app.url, "/api/studio/discover/refresh", {
+      method: "POST",
+    });
+    expect(refreshed.status).toBe(200);
+    const state = (await refreshed.json()) as DiscoveryStateResponse;
+    expect(state.ideas).toHaveLength(5);
+    expect(state.ideas.map((idea) => idea.title)).not.toContain(
+      "Dial in a grinder without a scale",
+    );
+  });
+
   it("drops a new title whose angle repeats a recently shown one", async () => {
     const first = Array.from({ length: 6 }, (_, index) => ideaDraft(index + 1));
     const second = [

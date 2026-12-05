@@ -37,6 +37,13 @@ export const DISCOVERY_IDEA_LIMITS = {
   limitationChars: 500,
   avoidTopics: 40,
   avoidAngles: 40,
+  /**
+   * Characters the recently shown angles may take in the prompt. Angles allow
+   * 1,000 characters each, so an unbounded list would push the reply schema
+   * past the prompt limit and get the schema truncated; the list is clipped to
+   * this budget instead.
+   */
+  avoidAngleChars: 4_000,
   promptTotalChars: 16_000,
   evidenceBlocks: 8,
 } as const;
@@ -241,6 +248,26 @@ export interface IdeaPromptInput {
   avoidAngles: readonly string[];
 }
 
+/**
+ * The recently shown angles within their prompt budget, in order. The full
+ * angle is kept while it fits; the one that crosses the budget is clipped so a
+ * batch of long angles cannot push the reply schema out of the prompt.
+ */
+function recentlyShownAngles(angles: readonly string[]): string[] {
+  const block: string[] = [];
+  let used = 0;
+  for (const angle of angles.slice(0, DISCOVERY_IDEA_LIMITS.avoidAngles)) {
+    const text = angle.trim();
+    if (text.length === 0) continue;
+    const room = DISCOVERY_IDEA_LIMITS.avoidAngleChars - used;
+    if (room <= 1) break;
+    const clipped = text.length <= room ? text : `${text.slice(0, room - 1).trimEnd()}…`;
+    block.push(clipped);
+    used += clipped.length;
+  }
+  return block;
+}
+
 function evidenceBlock(item: DiscoveryEvidence): string {
   const observed = [
     item.region ? `region ${item.region}` : "",
@@ -259,7 +286,7 @@ export function buildIdeaPrompt(input: IdeaPromptInput): string {
       ? preferences.shortFormDurationSeconds
       : preferences.longFormDurationSeconds;
   const avoid = input.avoid.slice(0, DISCOVERY_IDEA_LIMITS.avoidTopics);
-  const avoidAngles = input.avoidAngles.slice(0, DISCOVERY_IDEA_LIMITS.avoidAngles);
+  const avoidAngles = recentlyShownAngles(input.avoidAngles);
   const evidence = input.evidence.slice(0, DISCOVERY_IDEA_LIMITS.evidenceBlocks);
 
   const parts = [
