@@ -300,6 +300,12 @@ function createGuardFixture(options: {
   failIssueListing?: boolean;
   /** Makes the open-pull listing fail. */
   failPullListing?: boolean;
+  /** Merge states the pull request reports, in order; the last one repeats. */
+  mergeStates?: string;
+  /** The head an update-branch produces, returned after the first behind read. */
+  updatedHead?: string;
+  /** Makes the update-branch call fail, as a conflicted branch would. */
+  failBranchUpdate?: boolean;
 }): GuardFixture {
   const directory = mkdtempSync(join(tmpdir(), "preflight-guard-"));
   mkdirSync(join(directory, "docs/runbooks"), { recursive: true });
@@ -352,7 +358,20 @@ function createGuardFixture(options: {
       '  "pr view")',
       '    case "$*" in',
       '      *"--json number"*) echo 1 ;;',
-      '      *"--json mergeStateStatus"*) printf "CLEAN\\t%s\\n" "$MERGE_SHA" ;;',
+      '      *"--json mergeStateStatus"*)',
+      '        if [ -n "${MERGE_STATE_SEQUENCE:-}" ]; then',
+      '          count=0',
+      '          if [ -f "$PR_VIEW_COUNT" ]; then count="$(cat "$PR_VIEW_COUNT")"; fi',
+      '          count=$((count + 1))',
+      '          printf "%s\\n" "$count" > "$PR_VIEW_COUNT"',
+      '          state="$(printf "%s" "$MERGE_STATE_SEQUENCE" | cut -d, -f"$count")"',
+      '          if [ -z "$state" ]; then state="CLEAN"; fi',
+      '          head="$MERGE_SHA"',
+      '          if [ "$count" -gt "${BEHIND_READS:-1}" ] && [ -n "${UPDATED_HEAD:-}" ]; then head="$UPDATED_HEAD"; fi',
+      '          printf "%s\\t%s\\n" "$state" "$head"',
+      '        else',
+      '          printf "CLEAN\\t%s\\n" "$MERGE_SHA"',
+      '        fi ;;',
       '      *"--json mergeCommit"*) echo "$MERGE_SHA" ;;',
       '      *) echo "unexpected pr view: $*" >&2; exit 99 ;;',
       '    esac',
@@ -380,6 +399,7 @@ function createGuardFixture(options: {
       '          echo "[]"',
       '        fi ;;',
       '      *"/pulls?state=open"*) if [ "${FAIL_PULL_LISTING:-}" = "1" ]; then echo "simulated pull listing failure" >&2; exit 1; fi; echo "[]" ;;',
+      '      *"/update-branch"*) if [ "${FAIL_BRANCH_UPDATE:-}" = "1" ]; then echo "simulated branch update failure" >&2; exit 1; fi; echo "{}" ;;',
       '    esac',
       '    exit 0 ;;',
       '  *) echo "unexpected gh call: $*" >&2; exit 99 ;;',
@@ -471,6 +491,13 @@ function createGuardFixture(options: {
   else delete env.FAIL_ISSUE_LISTING;
   if (options.failPullListing) env.FAIL_PULL_LISTING = "1";
   else delete env.FAIL_PULL_LISTING;
+  if (options.mergeStates === undefined) delete env.MERGE_STATE_SEQUENCE;
+  else env.MERGE_STATE_SEQUENCE = options.mergeStates;
+  if (options.updatedHead === undefined) delete env.UPDATED_HEAD;
+  else env.UPDATED_HEAD = options.updatedHead;
+  if (options.failBranchUpdate) env.FAIL_BRANCH_UPDATE = "1";
+  else delete env.FAIL_BRANCH_UPDATE;
+  env.PR_VIEW_COUNT = join(directory, "pr-view.count");
 
   return { directory, runbookPath, runbook: RUNBOOK_FIXTURE, ghLog, npmLog, curlLog, env };
 }
@@ -605,6 +632,62 @@ describe("deploy preflight baseline guard", () => {
     const ghCalls = readFileSync(fixture.ghLog, "utf8");
     expect(ghCalls).toContain("gh issue close 71");
     expect(ghCalls).toContain("Closed automatically");
+  });
+
+  it("updates a behind baseline pull request and merges the new head", () => {
+    // A baseline pull request goes behind whenever another merge lands first.
+    // Failing after 9 minutes of polling cannot fix that; the branch update is
+    // the fix, and the merge has to pin the head the update produces.
+    const updated = "b".repeat(40);
+    const fixture = createGuardFixture({
+      fix: "miss-then-rewrite",
+      renderApiKey: "test-render-key",
+      mergeStates: "BEHIND,CLEAN",
+      updatedHead: updated,
+    });
+    const { status, output } = runBaselineStep(fixture, baseline);
+
+    expect(status).toBe(0);
+    expect(output).toContain("was behind story-frame");
+    expect(output).not.toContain("did not become mergeable");
+
+    const ghCalls = readFileSync(fixture.ghLog, "utf8");
+    expect(ghCalls).toContain("gh api --method PUT repos/Eugene799/story-frame/pulls/1/update-branch");
+    expect(ghCalls).toContain(`expected_head_sha=${MERGE_SHA}`);
+    expect(ghCalls).toContain(`gh pr merge 1 --squash --match-head-commit ${updated}`);
+  });
+
+  it("fails with the update error when the behind branch cannot be updated", () => {
+    const fixture = createGuardFixture({
+      fix: "miss-then-rewrite",
+      renderApiKey: "test-render-key",
+      mergeStates: "BEHIND",
+      updatedHead: "b".repeat(40),
+      failBranchUpdate: true,
+    });
+    const { status, output } = runBaselineStep(fixture, baseline);
+
+    expect(status).toBe(1);
+    expect(output).toContain("updating its branch failed");
+    expect(readFileSync(fixture.ghLog, "utf8")).not.toContain("gh pr merge");
+  });
+
+  it("stops after two updates instead of updating forever", () => {
+    const fixture = createGuardFixture({
+      fix: "miss-then-rewrite",
+      renderApiKey: "test-render-key",
+      mergeStates: "BEHIND,BEHIND,BEHIND,BEHIND",
+      updatedHead: "b".repeat(40),
+    });
+    const { status, output } = runBaselineStep(fixture, baseline);
+
+    expect(status).toBe(1);
+    expect(output).toContain("still BEHIND story-frame after 2 branch updates");
+    const updates = readFileSync(fixture.ghLog, "utf8")
+      .split("\n")
+      .filter((call) => call.includes("/update-branch"));
+    expect(updates).toHaveLength(2);
+    expect(readFileSync(fixture.ghLog, "utf8")).not.toContain("gh pr merge");
   });
 
   it("pins the squash merge to the head whose check approved it", () => {
