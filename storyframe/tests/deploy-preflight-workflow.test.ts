@@ -942,6 +942,23 @@ describe("deploy preflight baseline guard", () => {
     expect(readFileSync(fixture.runbookPath, "utf8")).toContain("| Last deploy | `dep-recovered`");
   });
 
+  it("stays quiet when the deploy-list probe answers 200", () => {
+    // 200 is the key working. Warning here put a "could not confirm"
+    // annotation on every successful baseline step.
+    const fixture = createGuardFixture({
+      fix: "miss-then-rewrite",
+      renderApiKey: "test-render-key",
+      renderProbeStatus: "200",
+    });
+    const { status, output } = runBaselineStep(fixture, baseline);
+
+    expect(status).toBe(0);
+    expect(output).not.toContain("Could not confirm RENDER_API_KEY");
+    expect(output).not.toContain("cannot read the deploys");
+    expect(output).toContain("retrying the baseline lookup");
+    expect(readFileSync(fixture.runbookPath, "utf8")).toContain("| Last deploy | `dep-recovered`");
+  });
+
   it("fails the run and files the issue when --fix rewrites nothing", () => {
     const fixture = createGuardFixture({ fix: "rewrite-nothing", renderApiKey: "test-render-key" });
     const { status, output } = runBaselineStep(fixture, baseline);
