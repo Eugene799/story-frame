@@ -44,13 +44,14 @@ function documentFor(): ProjectDocumentV2 {
 function render(
   projectId: string,
   id: string,
+  projectRevision: number,
   status: VideoExportStatus,
   createdAt: string,
 ): VideoExportRecord {
   return {
     id,
     projectId,
-    projectRevision: 1,
+    projectRevision,
     status,
     provider: "json2video",
     providerStatus: status === "ready" ? "done" : "running",
@@ -127,6 +128,8 @@ describe("YouTube publication confirmation", () => {
     records: (projectId: string) => VideoExportRecord[];
     accessToken?: (ownerId: string) => Promise<string>;
     captured: StudioPublishInput[];
+    beforePublish?: () => Promise<void>;
+    failWith?: ApiError;
   }): Promise<{ tokenOwnerIds: string[]; listed: string[]; played: string[] }> {
     const tokenOwnerIds: string[] = [];
     const listed: string[] = [];
@@ -137,6 +140,8 @@ describe("YouTube publication confirmation", () => {
       publishMode: "youtube",
       async publish(input) {
         options.captured.push(input);
+        if (options.beforePublish) await options.beforePublish();
+        if (options.failWith) throw options.failWith;
         return {
           postId: "yt_video_1",
           url: "https://www.youtube.com/watch?v=yt_video_1",
@@ -172,17 +177,21 @@ describe("YouTube publication confirmation", () => {
 
   it("uploads the newest finished render with the authorized channel token", async () => {
     const captured: StudioPublishInput[] = [];
+    let renderRevision = 1;
     const calls = await liveApp({
       captured,
       records: (projectId) => [
-        render(projectId, "render-older", "ready", "2026-12-01T10:00:00.000Z"),
-        render(projectId, "render-newer", "ready", "2026-12-01T11:00:00.000Z"),
-        render(projectId, "render-failed", "failed", "2026-12-01T12:00:00.000Z"),
-        render(projectId, "render-pending", "pending", "2026-12-01T13:00:00.000Z"),
+        render(projectId, "render-older", renderRevision, "ready", "2026-12-01T10:00:00.000Z"),
+        render(projectId, "render-newer", renderRevision, "ready", "2026-12-01T11:00:00.000Z"),
+        // Newer, but for a different project version and must not be chosen.
+        render(projectId, "render-next-version", renderRevision + 1, "ready", "2026-12-01T14:00:00.000Z"),
+        render(projectId, "render-failed", renderRevision, "failed", "2026-12-01T12:00:00.000Z"),
+        render(projectId, "render-pending", renderRevision, "pending", "2026-12-01T13:00:00.000Z"),
       ],
     });
 
     const project = await createProject(app);
+    renderRevision = project.version;
     const account = await connectAccount(app);
     const publication = await draftPublication(app, project.id, account.id);
 
@@ -213,8 +222,8 @@ describe("YouTube publication confirmation", () => {
     const calls = await liveApp({
       captured,
       records: (projectId) => [
-        render(projectId, "render-pending", "pending", "2026-12-01T12:00:00.000Z"),
-        render(projectId, "render-failed", "failed", "2026-12-01T13:00:00.000Z"),
+        render(projectId, "render-pending", 1, "pending", "2026-12-01T12:00:00.000Z"),
+        render(projectId, "render-failed", 1, "failed", "2026-12-01T13:00:00.000Z"),
       ],
     });
 
@@ -240,7 +249,7 @@ describe("YouTube publication confirmation", () => {
         throw new ApiError(409, "YOUTUBE_NOT_CONNECTED", "Connect a YouTube channel before publishing.");
       },
       records: (projectId) => [
-        render(projectId, "render-ready", "ready", "2026-12-01T12:00:00.000Z"),
+        render(projectId, "render-ready", 1, "ready", "2026-12-01T12:00:00.000Z"),
       ],
     });
 
@@ -257,5 +266,106 @@ describe("YouTube publication confirmation", () => {
     expect(calls.listed).toEqual([]);
     expect(calls.played).toEqual([]);
     expect(captured).toHaveLength(0);
+  });
+
+  it("refuses a finished render from a different project version", async () => {
+    const captured: StudioPublishInput[] = [];
+    let renderRevision = 1;
+    const calls = await liveApp({
+      captured,
+      records: (projectId) => [
+        render(projectId, "render-other-version", renderRevision + 1, "ready", "2026-12-01T12:00:00.000Z"),
+      ],
+    });
+
+    const project = await createProject(app);
+    renderRevision = project.version;
+    const account = await connectAccount(app);
+    const publication = await draftPublication(app, project.id, account.id);
+
+    const refused = await confirm(app, publication);
+    expect(refused.status).toBe(409);
+    expect(((await refused.json()) as { error: { code: string } }).error.code).toBe(
+      "PUBLICATION_RENDER_STALE",
+    );
+    expect(calls.played).toEqual([]);
+    expect(captured).toHaveLength(0);
+  });
+
+  it("allows only one upload when confirmations overlap", async () => {
+    const captured: StudioPublishInput[] = [];
+    let renderRevision = 1;
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let entered!: () => void;
+    const enteredPublish = new Promise<void>((resolve) => {
+      entered = resolve;
+    });
+    const calls = await liveApp({
+      captured,
+      records: (projectId) => [
+        render(projectId, "render-ready", renderRevision, "ready", "2026-12-01T12:00:00.000Z"),
+      ],
+      beforePublish: async () => {
+        entered();
+        await gate;
+      },
+    });
+
+    const project = await createProject(app);
+    renderRevision = project.version;
+    const account = await connectAccount(app);
+    const publication = await draftPublication(app, project.id, account.id);
+
+    const first = confirm(app, publication);
+    await enteredPublish;
+    const second = await confirm(app, publication);
+    release();
+    const firstResponse = await first;
+
+    expect(second.status).toBe(409);
+    expect(((await second.json()) as { error: { code: string } }).error.code).toBe(
+      "PUBLICATION_IN_PROGRESS",
+    );
+    expect(firstResponse.status).toBe(200);
+    expect(captured).toHaveLength(1);
+    expect(calls.tokenOwnerIds).toHaveLength(1);
+  });
+
+  it("does not retry an ambiguous confirmation", async () => {
+    const captured: StudioPublishInput[] = [];
+    let renderRevision = 1;
+    const calls = await liveApp({
+      captured,
+      failWith: new ApiError(502, "PUBLICATION_AMBIGUOUS", "YouTube did not confirm the upload."),
+      records: (projectId) => [
+        render(projectId, "render-ready", renderRevision, "ready", "2026-12-01T12:00:00.000Z"),
+      ],
+    });
+
+    const project = await createProject(app);
+    renderRevision = project.version;
+    const account = await connectAccount(app);
+    const publication = await draftPublication(app, project.id, account.id);
+
+    const first = await confirm(app, publication);
+    expect(first.status).toBe(502);
+    expect(((await first.json()) as { error: { code: string } }).error.code).toBe(
+      "PUBLICATION_AMBIGUOUS",
+    );
+
+    const listed = await apiRequest(app.url, "/api/studio/publications");
+    const rows = ((await listed.json()) as { publications: Publication[] }).publications;
+    expect(rows.find((row) => row.id === publication.id)?.status).toBe("ambiguous");
+
+    const second = await confirm(app, publication);
+    expect(second.status).toBe(409);
+    expect(((await second.json()) as { error: { code: string } }).error.code).toBe(
+      "PUBLICATION_AMBIGUOUS",
+    );
+    expect(captured).toHaveLength(1);
+    expect(calls.tokenOwnerIds).toHaveLength(1);
   });
 });
