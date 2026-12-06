@@ -113,6 +113,10 @@ export function PreviewPanel({
         {scenes.map((scene, index) => {
           const approved =
             scene.approved && scene.approvedFingerprint === sceneFingerprint(scene);
+          const placeholderRemaining = Math.max(
+            0,
+            (scene.placeholderAssetCount ?? 0) - scene.assetIds.length,
+          );
           return (
             <article className="preview-card" key={scene.id}>
               <header>
@@ -132,7 +136,12 @@ export function PreviewPanel({
                 </div>
                 <div>
                   <dt>Media</dt>
-                  <dd>{scene.assetIds.length === 0 ? "None attached" : `${scene.assetIds.length} attached`}</dd>
+                  <dd>
+                    {scene.assetIds.length === 0 ? "None attached" : `${scene.assetIds.length} attached`}
+                    {placeholderRemaining > 0
+                      ? ` · ${placeholderRemaining} template slot${placeholderRemaining === 1 ? "" : "s"} to fill`
+                      : ""}
+                  </dd>
                 </div>
                 <div>
                   <dt>Approval</dt>

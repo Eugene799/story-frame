@@ -1636,9 +1636,11 @@ for comments and exact-fingerprint approval.
   a legacy row without one reads as 1, and `PUT /api/studio/templates/:id` with an
   editable `projectId` re-captures the sanitized snapshot and advances the revision.
   A capture also records explicit placeholder asset slots (scene id, heading, and
-  the number of removed references) so the applied project knows how many empty
-  media slots to fill without retaining any private asset id. Applying any revision
-  always mints new project and scene ids. The **Developer** tab creates and revokes keys,
+  the number of removed references) without retaining any private asset id. The
+  applied project carries each slot as an optional per-scene `placeholderAssetCount`,
+  so Storyboard and Preview show how many template media slots a scene still needs;
+  the field survives normal project saves and is absent on legacy templates.
+  Applying any revision always mints new project and scene ids. The **Developer** tab creates and revokes keys,
   shows a new token and webhook secret once, and documents the public routes.
 - **D1–D5 discovery:** preferences (short-form ideas are clamped to 60 seconds, the plan's per-movie cap; a stored legacy value outside that range is normalized to 60 on read; project briefs carry a durable short/long marker and short-form writes are clamped to 60 seconds while long-form writes are floored at 120 seconds, and the render gate remains 1 second), six demo evidence-backed idea cards, save,
   dismiss, replace, feedback, new-batch refresh, and conversion into an editable

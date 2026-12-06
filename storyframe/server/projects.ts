@@ -236,6 +236,7 @@ const SCENE_KEYS = [
   "approved",
   "approvedFingerprint",
   "locks",
+  "placeholderAssetCount",
 ] as const;
 
 function parseScene(value: unknown, index: number): ProjectScene {
@@ -298,6 +299,23 @@ function parseScene(value: unknown, index: number): ProjectScene {
     throw new ApiError(400, "INVALID_PROJECT", `${label}.approvedFingerprint must be a string or null.`);
   }
 
+  const rawPlaceholderCount = value.placeholderAssetCount;
+  if (
+    rawPlaceholderCount !== undefined &&
+    (typeof rawPlaceholderCount !== "number" ||
+      !Number.isInteger(rawPlaceholderCount) ||
+      rawPlaceholderCount < 1 ||
+      rawPlaceholderCount > PROJECT_LIMITS.sceneAssets)
+  ) {
+    throw new ApiError(
+      400,
+      "INVALID_PROJECT",
+      `${label}.placeholderAssetCount must be an integer between 1 and ${PROJECT_LIMITS.sceneAssets}.`,
+    );
+  }
+  const placeholderAssetCount =
+    rawPlaceholderCount === undefined ? undefined : (rawPlaceholderCount as number);
+
   return {
     id,
     heading,
@@ -315,6 +333,7 @@ function parseScene(value: unknown, index: number): ProjectScene {
     approved: readBoolean(value.approved, `${label}.approved`),
     approvedFingerprint: fingerprint as string | null,
     locks: parseLocks(value.locks, `${label}.locks`),
+    ...(placeholderAssetCount === undefined ? {} : { placeholderAssetCount }),
   };
 }
 

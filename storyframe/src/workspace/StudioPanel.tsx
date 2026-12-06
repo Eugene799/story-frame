@@ -1172,7 +1172,12 @@ export function StudioPanel({
       const project = await applyStudioTemplate(token, template.id);
       setProjects((current) => [project, ...current]);
       setSelectedProjectId(project.id);
-      setNotice(`Created "${project.title}" from a sanitized template.`);
+      const slots = template.placeholderAssetSlots.reduce((sum, slot) => sum + slot.count, 0);
+      setNotice(
+        slots > 0
+          ? `Created "${project.title}" from a sanitized template with ${slots} media slot${slots === 1 ? "" : "s"} to fill.`
+          : `Created "${project.title}" from a sanitized template.`,
+      );
     });
   }
 

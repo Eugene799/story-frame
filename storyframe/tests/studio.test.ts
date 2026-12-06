@@ -794,6 +794,60 @@ describe("studio fake expansion", () => {
     expect(appliedProject.document.scenes.some((scene) => sourceIds.has(scene.id))).toBe(false);
   });
 
+  it("marks each applied template scene with the media slots it must fill", async () => {
+    const document = documentFor();
+    document.scenes.push({
+      ...document.scenes[0],
+      id: `scene-${randomUUID()}`,
+      heading: "Second beat",
+      assetIds: [],
+    });
+    const created = await apiRequest(app.url, "/api/projects", {
+      method: "POST",
+      body: JSON.stringify({ projectType: "story", title: "Two-scene source", document }),
+    });
+    expect(created.status).toBe(201);
+    const project = ((await created.json()) as { project: ProjectRecord }).project;
+    const row = app.supabase.projects.find((entry) => entry.id === project.id)!;
+    const assets = [randomUUID(), randomUUID(), randomUUID()];
+    (row.document as ProjectDocumentV2).scenes[0].assetIds = [assets[0]];
+    (row.document as ProjectDocumentV2).scenes[1].assetIds = [assets[1], assets[2]];
+
+    const captured = await apiRequest(app.url, "/api/studio/templates", {
+      method: "POST",
+      body: JSON.stringify({ projectId: project.id, name: "Two-scene template" }),
+    });
+    expect(captured.status).toBe(201);
+    const template = ((await captured.json()) as { template: { id: string } }).template;
+
+    const applied = await apiRequest(app.url, `/api/studio/templates/${template.id}/apply`, { method: "POST" });
+    expect(applied.status).toBe(201);
+    const appliedProject = ((await applied.json()) as { project: ProjectRecord }).project;
+    expect(appliedProject.document.scenes.map((scene) => scene.placeholderAssetCount)).toEqual([1, 2]);
+    expect(appliedProject.document.scenes.every((scene) => scene.assetIds.length === 0)).toBe(true);
+
+    // A normal edit sends the document back through the strict parser; the
+    // per-scene slots must survive so the project keeps showing what is missing.
+    const edited = {
+      ...appliedProject.document,
+      scenes: appliedProject.document.scenes.map((scene, index) =>
+        index === 0 ? { ...scene, body: "Revised first beat" } : scene,
+      ),
+    };
+    const updated = await apiRequest(app.url, `/api/projects/${appliedProject.id}`, {
+      method: "PUT",
+      body: JSON.stringify({
+        title: appliedProject.title,
+        document: edited,
+        version: appliedProject.version,
+      }),
+    });
+    expect(updated.status).toBe(200);
+    const saved = ((await updated.json()) as { project: ProjectRecord }).project;
+    expect(saved.document.scenes[0].body).toBe("Revised first beat");
+    expect(saved.document.scenes.map((scene) => scene.placeholderAssetCount)).toEqual([1, 2]);
+  });
+
   it("refuses to refresh a template owned by another account", async () => {
     const project = await createProject(app);
     const created = await apiRequest(app.url, "/api/studio/templates", {
