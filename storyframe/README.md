@@ -44,9 +44,9 @@ and would overflow a shortened track. Before any paid narration, assembly valida
 below the floor, with an empty scripted chapter, a non-positive scene duration, more than the renderer's 50-scene
 limit, or narration text above the hard 15-character-per-second scene timeline budget is refused. The budget counts every character regardless of spacing or word length, so an unspaced blob or whitespace-separated chunks cannot evade it; a 300-second timeline allows 4,500 characters. The 700-long-word case is rejected because that text cannot fit 300 seconds. Phases 16, 19–21, and D1–D5 add the mostly
 fake-backed studio expansion: teams and review, backups, brands, formats, languages,
-publishing and demo analytics, API keys and templates, and discovery. Resend invitation
-email and durable outbound webhooks are opt-in real adapters; the remaining provider paths
-stay explicitly fake. The dashboard **Studio** panel and the
+publishing and analytics, API keys and templates, and discovery. Resend invitation
+email, durable outbound webhooks, and YouTube upload/analytics are opt-in real adapters;
+the remaining provider paths stay explicitly fake. The dashboard **Studio** panel and the
 project **Review** tab now expose those workflows. See [ROADMAP.md](ROADMAP.md) for the
 phase-by-phase status, the local 17/22/D6 gates, and the real-provider work that still
 requires hosted verification.
@@ -1493,8 +1493,8 @@ included allowances are still pending.
 
 `studio_records` is one owner-scoped, server-only record table for the remaining
 slices. Most external adapters are still local deterministic fakes; Resend invitation
-email and durable outbound webhooks are opt-in real adapters with explicit readiness or
-fallback behavior. The dashboard
+email, durable outbound webhooks, and YouTube upload/analytics are opt-in real adapters
+with explicit readiness or fallback behavior. The dashboard
 **Studio** panel exposes **Discover ideas, Brands, Project tools, Team & review,
 Publishing, Developer, and Templates**; the project editor adds a **Review** tab
 for comments and exact-fingerprint approval.
