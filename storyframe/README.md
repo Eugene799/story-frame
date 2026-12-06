@@ -1579,7 +1579,13 @@ for comments and exact-fingerprint approval.
   explicit `confirmed: true` plus the current project fingerprint before posting,
   stale-draft refusal, and demo analytics with definitions and windows. The
   **Publishing** tab lists recent fake publications and loads those clearly
-  labeled demo analytics. Nothing auto-publishes after rendering. Publication
+  labeled demo analytics. When live publishing is selected, a live publication
+  instead loads views, likes, and comments from the YouTube Analytics API
+  (`server/youtube-analytics.ts`) for a seven-day window with the owner's
+  channel token; each observation keeps its exact metric definition and
+  reporting window, and a refused or unreadable report returns an error rather
+  than an invented number. A demo publication always keeps the labeled demo
+  metrics. Nothing auto-publishes after rendering. Publication
   confirmation can use a real resumable upload (`server/youtube-publish.ts`,
   injected transport, bounded MP4 size, upload-session host pinning) only when
   `YOUTUBE_PUBLISH_MODE=live`, OAuth is configured, and the owner has

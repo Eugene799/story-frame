@@ -406,6 +406,40 @@ describe("live publishing selection", () => {
     expect(unconfigured.providers.publishMode).toBe("demo");
   });
 
+  it("selects the YouTube analytics reader with the same live gate", async () => {
+    const demo = selectStudioProviders({ env: {}, publishReady: true });
+    expect(demo.providers.analyticsMode).toBe("demo");
+    expect(demo.providers.liveAnalytics).toBeUndefined();
+
+    const requested: URL[] = [];
+    const selection = selectStudioProviders({
+      env: { YOUTUBE_PUBLISH_MODE: "live" },
+      publishReady: true,
+      fetchImpl: (async (input: RequestInfo | URL) => {
+        requested.push(new URL(String(input)));
+        return new Response(
+          JSON.stringify({
+            columnHeaders: [{ name: "views" }, { name: "likes" }, { name: "comments" }],
+            rows: [[5, 1, 0]],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }) as typeof fetch,
+    });
+    expect(selection.providers.analyticsMode).toBe("youtube");
+
+    const observations = await selection.providers.liveAnalytics!({
+      accessToken: "channel-token",
+      postId: "dQw4w9WgXcQ",
+      now: Date.parse("2026-12-06T12:00:00.000Z"),
+    });
+    expect(requested[0].searchParams.get("filters")).toBe("video==dQw4w9WgXcQ");
+    expect(requested[0].searchParams.get("startDate")).toBe("2026-11-30");
+    expect(requested[0].searchParams.get("endDate")).toBe("2026-12-06");
+    expect(observations.map((observation) => observation.value)).toEqual([5, 1, 0]);
+    expect(observations.every((observation) => observation.demo === false)).toBe(true);
+  });
+
   it("uploads through the selected adapter with an injected transport", async () => {
     const requests: string[] = [];
     const selection = selectStudioProviders({

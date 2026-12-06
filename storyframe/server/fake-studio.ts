@@ -31,6 +31,7 @@ export interface IdeaDraft {
 
 export type StudioEvidenceMode = "demo" | "youtube";
 export type StudioPublishMode = "demo" | "youtube";
+export type StudioAnalyticsMode = "demo" | "youtube";
 
 export interface StudioPublishInput {
   accountRef: string;
@@ -55,6 +56,17 @@ export interface StudioProviders {
   readonly ideaMode: "demo" | "ollama";
   /** Which publisher confirms a publication: the local fake or YouTube. */
   readonly publishMode: StudioPublishMode;
+  /** Which source answers analytics: demo measurements or YouTube Analytics. */
+  readonly analyticsMode: StudioAnalyticsMode;
+  /**
+   * Present only when live publishing is selected. A published live row calls
+   * this with the owner's channel token; a demo publication never does.
+   */
+  liveAnalytics?(input: {
+    accessToken: string;
+    postId: string;
+    now: number;
+  }): Promise<AnalyticsObservation[]>;
   /** Looks up an ambiguous live upload; absent on the fake publisher. */
   reconcile?(input: YouTubeReconcileInput): Promise<YouTubeReconcileOutcome>;
   /** Recent channel uploads for candidate selection and manual attachment. */
@@ -148,6 +160,7 @@ export function createFakeStudioProviders(): StudioProviders {
     evidenceMode: "demo",
     ideaMode: "demo",
     publishMode: "demo",
+    analyticsMode: "demo",
 
     async evidence(_ownerId, preferences, now) {
       return fakeEvidence(preferences, now);

@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { emptyDocument } from "../shared/project-defaults";
 import type { ProjectDocumentV2, ProjectRecord } from "../shared/project-contract";
 import type {
+  AnalyticsObservation,
   Publication,
   PublicationCandidate,
   PublishingAccount,
@@ -150,6 +151,11 @@ describe("YouTube publication confirmation", () => {
     failures?: ApiError[];
     reconcile?: (input: YouTubeReconcileInput) => Promise<YouTubeReconcileOutcome>;
     recentUploads?: (input: { accessToken: string }) => Promise<YouTubeUpload[]>;
+    analytics?: (input: {
+      accessToken: string;
+      postId: string;
+      now: number;
+    }) => Promise<AnalyticsObservation[]>;
     now?: () => number;
   }): Promise<{
     tokenOwnerIds: string[];
@@ -168,6 +174,14 @@ describe("YouTube publication confirmation", () => {
     const providers: StudioProviders = {
       ...base,
       publishMode: "youtube",
+      ...(options.analytics
+        ? {
+            analyticsMode: "youtube" as const,
+            async liveAnalytics(input: { accessToken: string; postId: string; now: number }) {
+              return options.analytics!(input);
+            },
+          }
+        : {}),
       async publish(input) {
         options.captured.push(input);
         if (options.beforePublish) await options.beforePublish();
@@ -271,6 +285,66 @@ describe("YouTube publication confirmation", () => {
       videoUrl: "https://media.example.invalid/render-newer.mp4?sig=test",
       accessToken: "channel-token",
     });
+  });
+
+  it("reads live analytics with the owner's channel token", async () => {
+    const captured: StudioPublishInput[] = [];
+    const analyticsCalls: { accessToken: string; postId: string; now: number }[] = [];
+    const observations: AnalyticsObservation[] = [
+      {
+        metric: "views",
+        value: 42,
+        definition: "YouTube Analytics views for the requested window.",
+        windowStart: "2026-11-30T00:00:00.000Z",
+        windowEnd: "2026-12-06T23:59:59.999Z",
+        observedAt: "2026-12-06T12:00:00.000Z",
+        demo: false,
+      },
+      {
+        metric: "likes",
+        value: 7,
+        definition: "YouTube Analytics likes for the requested window.",
+        windowStart: "2026-11-30T00:00:00.000Z",
+        windowEnd: "2026-12-06T23:59:59.999Z",
+        observedAt: "2026-12-06T12:00:00.000Z",
+        demo: false,
+      },
+      {
+        metric: "comments",
+        value: 3,
+        definition: "YouTube Analytics comments for the requested window.",
+        windowStart: "2026-11-30T00:00:00.000Z",
+        windowEnd: "2026-12-06T23:59:59.999Z",
+        observedAt: "2026-12-06T12:00:00.000Z",
+        demo: false,
+      },
+    ];
+    await liveApp({
+      captured,
+      records: (projectId) => [
+        render(projectId, "render-ready", 1, "ready", "2026-12-01T12:00:00.000Z"),
+      ],
+      analytics: async (input) => {
+        analyticsCalls.push(input);
+        return observations;
+      },
+      now: () => Date.parse("2026-12-06T12:00:00.000Z"),
+    });
+
+    const project = await createProject(app);
+    const account = await connectAccount(app);
+    const publication = await draftPublication(app, project.id, account.id);
+    const confirmed = await confirm(app, publication);
+    expect(confirmed.status).toBe(200);
+    const published = ((await confirmed.json()) as { publication: Publication }).publication;
+    expect(published.demo).toBe(false);
+
+    const response = await apiRequest(app.url, `/api/studio/publications/${published.id}/analytics`);
+    expect(response.status).toBe(200);
+    const rows = ((await response.json()) as { analytics: AnalyticsObservation[] }).analytics;
+    expect(rows).toEqual(observations);
+    expect(analyticsCalls).toHaveLength(1);
+    expect(analyticsCalls[0]).toMatchObject({ accessToken: "channel-token", postId: "yt_video_1" });
   });
 
   it("refuses to publish when no finished render exists", async () => {

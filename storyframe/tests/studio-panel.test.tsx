@@ -628,7 +628,7 @@ describe("StudioPanel fake expansion", () => {
     expect(screen.getByText(/Next check/)).toBeTruthy();
 
     // The background refresh replaces the card in place, with no reload.
-    expect(await screen.findByRole("button", { name: "Load demo analytics" })).toBeTruthy();
+    expect(await screen.findByRole("button", { name: "Load analytics" })).toBeTruthy();
     expect(screen.queryByRole("button", { name: "Reconcile with YouTube" })).toBeNull();
     expect(screen.queryByText(/Automatic checks:/)).toBeNull();
   });

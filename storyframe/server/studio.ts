@@ -3395,6 +3395,22 @@ async function recentIdeaSignatures(
     if (row.data.status !== "published" || typeof row.data.providerPostId !== "string") {
       throw new ApiError(409, "ANALYTICS_NOT_AVAILABLE", "Analytics are available only for a confirmed publication.");
     }
+    // A demo confirmation never had a platform video, so it keeps the labeled
+    // demo observations even when live analytics are configured.
+    if (row.data.demo === false && input.providers.liveAnalytics) {
+      if (!input.publication) {
+        throw new ApiError(503, "ANALYTICS_UNAVAILABLE", "Live analytics are not configured on the server.");
+      }
+      const accessToken = await input.publication.accessToken(found.ownerId);
+      if (!accessToken.trim()) {
+        throw new ApiError(409, "YOUTUBE_NOT_CONNECTED", "Connect a YouTube channel before loading analytics.");
+      }
+      return input.providers.liveAnalytics({
+        accessToken,
+        postId: row.data.providerPostId,
+        now: now(),
+      });
+    }
     return input.providers.analytics(row.data.providerPostId, now());
   }
 

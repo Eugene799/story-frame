@@ -344,7 +344,8 @@ export interface AnalyticsObservation {
   windowStart: string;
   windowEnd: string;
   observedAt: string;
-  demo: true;
+  /** False only for a verified YouTube Analytics report. */
+  demo: boolean;
 }
 
 export interface ApiKeyView {
