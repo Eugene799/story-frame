@@ -7,7 +7,9 @@
  * once the attempts run out the owner is told instead of the row being
  * reconciled forever. A notice failure only delays the notice: it is retried
  * on the same backoff, because an unresolved publication should not silently
- * disappear.
+ * disappear. A failure no retry can heal (a revoked token, no connected
+ * channel, several matching uploads) is reported immediately with the action
+ * the owner must take, and it never spends the retry budget.
  */
 
 import { ApiError } from "./api-error";
@@ -24,12 +26,19 @@ export interface PublicationSweepResult {
   notified: number;
 }
 
+/** Why the owner is being told; each names the action that can settle the row. */
+export type PublicationNoticeReason = "unresolved" | "reauth" | "connect" | "multiple";
+
 export interface PublicationSweepOptions {
   store: StudioStore;
   /** The service's claimed reconcile; it throws when the row stays unresolved. */
   reconcile: (row: StudioRow) => Promise<{ reconciled: "published" | "not-uploaded" }>;
-  /** Sends the one "still unresolved" notice. Absent leaves the row ambiguous. */
-  notify?: (input: { ownerId: string; row: StudioRow }) => Promise<void>;
+  /** Sends the one notice. Absent leaves the row ambiguous. */
+  notify?: (input: {
+    ownerId: string;
+    row: StudioRow;
+    reason: PublicationNoticeReason;
+  }) => Promise<void>;
   now?: () => number;
   limit?: number;
   graceMs?: number;
@@ -47,6 +56,26 @@ export const PUBLICATION_SWEEP_MAX_DELAY_MS = 30 * 60_000;
 
 function attemptsFrom(value: unknown): number {
   return typeof value === "number" && Number.isInteger(value) && value > 0 ? value : 0;
+}
+
+/**
+ * Reconcile failures a retry cannot heal. Each needs an owner action, so the
+ * sweep reports it once instead of spending the ambiguous budget on it.
+ */
+function terminalReasonFor(
+  error: unknown,
+): Exclude<PublicationNoticeReason, "unresolved"> | null {
+  if (!(error instanceof ApiError)) return null;
+  if (error.code === "YOUTUBE_REAUTH_REQUIRED") return "reauth";
+  if (error.code === "YOUTUBE_NOT_CONNECTED") return "connect";
+  if (error.code === "PUBLICATION_MULTIPLE_MATCHES") return "multiple";
+  return null;
+}
+
+function storedTerminalReason(
+  value: unknown,
+): Exclude<PublicationNoticeReason, "unresolved"> | null {
+  return value === "reauth" || value === "connect" || value === "multiple" ? value : null;
 }
 
 /** Delay before the next pass: 2, 4, 8, 16 minutes, then the cap. */
@@ -115,6 +144,45 @@ export async function sweepAmbiguousPublications(
     }
   };
 
+  /**
+   * Sends one notice and records its outcome. A failed send is retried on the
+   * backoff; with no notifier the row is parked instead of re-checked, because
+   * a terminal failure has nothing left to discover.
+   */
+  const sendNotice = async (
+    row: StudioRow,
+    reason: PublicationNoticeReason,
+    attemptCount: number,
+  ): Promise<boolean> => {
+    const terminal = reason === "unresolved" ? {} : { reconcileTerminalReason: reason };
+    if (!options.notify) {
+      await mark(row, {
+        reconcileAttempts: attemptCount,
+        ...terminal,
+        reconcileNextAttemptAt: null,
+      });
+      return false;
+    }
+    try {
+      await options.notify({ ownerId: row.ownerId, row, reason });
+    } catch {
+      await mark(row, {
+        reconcileAttempts: attemptCount,
+        ...terminal,
+        reconcileNextAttemptAt: new Date(
+          now() + delayFor(Math.max(1, attemptCount), baseDelayMs, maxDelayMs),
+        ).toISOString(),
+      });
+      return false;
+    }
+    return mark(row, {
+      reconcileAttempts: attemptCount,
+      ...terminal,
+      reconcileNextAttemptAt: null,
+      reconcileNotifiedAt: new Date(now()).toISOString(),
+    });
+  };
+
   for (const row of dueRows) {
     const attempts = attemptsFrom(row.data.reconcileAttempts);
     const nextAttemptMs = Date.parse(String(row.data.reconcileNextAttemptAt ?? ""));
@@ -122,10 +190,19 @@ export async function sweepAmbiguousPublications(
 
     result.checked += 1;
 
+    const storedReason = storedTerminalReason(row.data.reconcileTerminalReason);
+    if (storedReason) {
+      // A previous pass already learned this cannot heal; retry only the notice.
+      if (!options.notify) continue;
+      const marked = await sendNotice(row, storedReason, attempts);
+      if (marked) result.notified += 1;
+      continue;
+    }
+
     if (attempts >= maxAttempts) {
       if (!options.notify) continue;
       try {
-        await options.notify({ ownerId: row.ownerId, row });
+        await options.notify({ ownerId: row.ownerId, row, reason: "unresolved" });
         const marked = await mark(row, {
           reconcileAttempts: attempts,
           reconcileNextAttemptAt: null,
@@ -148,6 +225,14 @@ export async function sweepAmbiguousPublications(
     } catch (error) {
       // A concurrent pass owns the row; skipping it consumes no attempt.
       if (error instanceof ApiError && error.code === "PUBLICATION_RECONCILIATION_IN_PROGRESS") continue;
+      const terminal = terminalReasonFor(error);
+      if (terminal) {
+        // Retrying cannot heal this; the owner must reconnect, connect, or
+        // choose the video, so report it once without spending an attempt.
+        const marked = await sendNotice(row, terminal, attempts);
+        if (marked) result.notified += 1;
+        continue;
+      }
       // Any other failure keeps the row ambiguous and is retried on backoff.
     }
     if (resolved) {
@@ -161,7 +246,7 @@ export async function sweepAmbiguousPublications(
     let noticeFailed = false;
     if (nextAttempts >= maxAttempts && options.notify) {
       try {
-        await options.notify({ ownerId: row.ownerId, row: fresh });
+        await options.notify({ ownerId: row.ownerId, row: fresh, reason: "unresolved" });
         const marked = await mark(fresh, {
           reconcileAttempts: nextAttempts,
           reconcileNextAttemptAt: null,

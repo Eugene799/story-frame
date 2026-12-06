@@ -3,6 +3,7 @@
  * invitation and a failed-payment notice. The API key and recipient address
  * are never logged.
  */
+import type { PublicationNoticeReason } from "./publication-sweep";
 export interface ResendSettings {
   apiKey: string;
   from: string;
@@ -131,13 +132,51 @@ export async function sendInvitationEmail(input: {
   });
 }
 
+const PUBLICATION_NOTICE_SUBJECTS: Record<PublicationNoticeReason, string> = {
+  unresolved: "Action needed: a StoryFrame publication is unresolved",
+  reauth: "Action needed: reconnect YouTube to finish a StoryFrame publication",
+  connect: "Action needed: connect YouTube to finish a StoryFrame publication",
+  multiple: "Action needed: choose the right video for a StoryFrame publication",
+};
+
+/** Each stopped-reconciliation reason says what the owner has to do next. */
+function publicationNoticeText(
+  reason: PublicationNoticeReason,
+  title: string,
+): { summary: string; action: string } {
+  if (reason === "reauth") {
+    return {
+      summary: `YouTube rejected the channel authorization, so StoryFrame stopped checking whether \u201c${title}\u201d reached YouTube.`,
+      action: "Reconnect the channel from the Studio, then reconcile the publication. It stays ambiguous so a retry cannot create a duplicate.",
+    };
+  }
+  if (reason === "connect") {
+    return {
+      summary: `No YouTube channel is connected, so StoryFrame stopped checking whether \u201c${title}\u201d reached YouTube.`,
+      action: "Connect the channel from the Studio, then reconcile the publication. It stays ambiguous so a retry cannot create a duplicate.",
+    };
+  }
+  if (reason === "multiple") {
+    return {
+      summary: `More than one recent YouTube upload matches \u201c${title}\u201d, so StoryFrame cannot choose one automatically.`,
+      action: "Open the publication, compare the matching videos, and attach the right one. It stays ambiguous so a retry cannot create a duplicate.",
+    };
+  }
+  return {
+    summary: `StoryFrame could not confirm whether \u201c${title}\u201d reached YouTube.`,
+    action: "Automatic reconciliation has stopped after several attempts, and the publication stays ambiguous so a retry cannot create a duplicate.",
+  };
+}
+
 export function publicationUnresolvedEmailHtml(input: {
   title: string;
   studioUrl: string;
+  reason?: PublicationNoticeReason;
 }): string {
+  const { summary, action } = publicationNoticeText(input.reason ?? "unresolved", input.title);
   return [
-    `<p>StoryFrame could not confirm whether \u201c${escapeHtml(input.title)}\u201d reached YouTube.</p>`,
-    `<p>Automatic reconciliation has stopped after several attempts, and the publication stays ambiguous so a retry cannot create a duplicate.</p>`,
+    `<p>${escapeHtml(summary)}</p>`,
+    `<p>${escapeHtml(action)}</p>`,
     `<p><a href="${escapeHtml(input.studioUrl)}">Review the publication</a></p>`,
   ].join("");
 }
@@ -148,13 +187,14 @@ export async function sendPublicationUnresolvedEmail(input: {
   to: string;
   title: string;
   studioUrl: string;
+  reason?: PublicationNoticeReason;
   fetchImpl?: typeof fetch;
   timeoutMs?: number;
 }): Promise<{ id: string | null }> {
   return sendResendEmail({
     settings: input.settings,
     to: input.to,
-    subject: "Action needed: a StoryFrame publication is unresolved",
+    subject: PUBLICATION_NOTICE_SUBJECTS[input.reason ?? "unresolved"],
     html: publicationUnresolvedEmailHtml(input),
     fetchImpl: input.fetchImpl,
     timeoutMs: input.timeoutMs,
