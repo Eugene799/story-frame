@@ -309,6 +309,10 @@ export interface Publication {
   confirmedAt: string | null;
   /** False only for a publication confirmed by a live provider. */
   demo: boolean;
+  /** Automatic reconciliation state; zeroed once the outcome is known. */
+  reconcileAttempts: number;
+  reconcileNextAttemptAt: string | null;
+  reconcileNotifiedAt: string | null;
 }
 
 export interface PublicationCandidate {

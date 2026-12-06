@@ -1151,6 +1151,11 @@ describe("YouTube publication confirmation", () => {
     const listed = await apiRequest(app.url, "/api/studio/publications");
     const rows = ((await listed.json()) as { publications: Publication[] }).publications;
     expect(rows.find((row) => row.id === publication.id)?.status).toBe("ambiguous");
+    expect(rows.find((row) => row.id === publication.id)).toMatchObject({
+      reconcileAttempts: 0,
+      reconcileNextAttemptAt: null,
+      reconcileNotifiedAt: null,
+    });
     expect(captured).toHaveLength(1);
     expect(calls.reconciled).toHaveLength(1);
   });

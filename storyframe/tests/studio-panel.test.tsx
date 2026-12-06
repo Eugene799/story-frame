@@ -114,6 +114,9 @@ const PUBLICATION: Publication = {
   providerUrl: null,
   confirmedAt: NOW,
   demo: true,
+  reconcileAttempts: 0,
+  reconcileNextAttemptAt: null,
+  reconcileNotifiedAt: null,
 };
 
 const YOUTUBE_DISCONNECTED: YouTubeConnectionStatus = {
@@ -588,6 +591,64 @@ describe("StudioPanel fake expansion", () => {
       expect(apiMocks.reconcilePublication).toHaveBeenCalledWith("token", ambiguous.id, false),
     );
     expect(await screen.findByText(/Resolved: YouTube confirmed the upload/)).toBeTruthy();
+  });
+
+  it("shows the automatic reconciliation state and heals the card without a reload", async () => {
+    const ambiguous: Publication = {
+      ...PUBLICATION,
+      status: "ambiguous",
+      providerPostId: null,
+      providerUrl: null,
+      confirmedAt: null,
+      reconcileAttempts: 2,
+      reconcileNextAttemptAt: "2026-11-28T12:00:10.000Z",
+      reconcileNotifiedAt: null,
+    };
+    const healed: Publication = {
+      ...ambiguous,
+      status: "published",
+      providerPostId: "yt_auto",
+      providerUrl: "https://www.youtube.com/watch?v=yt_auto",
+      confirmedAt: NOW,
+      demo: false,
+      reconcileAttempts: 0,
+      reconcileNextAttemptAt: null,
+    };
+    apiMocks.listPublications.mockResolvedValueOnce([ambiguous]).mockResolvedValue([healed]);
+
+    render(<StudioPanel getAccessToken={async () => "token"} publicationPollMs={100} />);
+    await screen.findByText("The three-minute coffee ritual");
+    fireEvent.click(screen.getByRole("tab", { name: "Publishing" }));
+
+    expect(await screen.findByText(/Automatic checks: 2\./)).toBeTruthy();
+    expect(screen.getByText(/Next check/)).toBeTruthy();
+
+    // The background refresh replaces the card in place, with no reload.
+    expect(await screen.findByRole("button", { name: "Load demo analytics" })).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Reconcile with YouTube" })).toBeNull();
+    expect(screen.queryByText(/Automatic checks:/)).toBeNull();
+  });
+
+  it("shows when automatic reconciliation stopped and notified the owner", async () => {
+    const stopped: Publication = {
+      ...PUBLICATION,
+      status: "ambiguous",
+      providerPostId: null,
+      providerUrl: null,
+      confirmedAt: null,
+      reconcileAttempts: 3,
+      reconcileNextAttemptAt: null,
+      reconcileNotifiedAt: NOW,
+    };
+    apiMocks.listPublications.mockResolvedValue([stopped]);
+
+    render(<StudioPanel getAccessToken={async () => "token"} publicationPollMs={60_000} />);
+    await screen.findByText("The three-minute coffee ritual");
+    fireEvent.click(screen.getByRole("tab", { name: "Publishing" }));
+
+    expect(
+      await screen.findByText(/Automatic reconciliation stopped after 3 checks; the owner was notified/),
+    ).toBeTruthy();
   });
 
   it("attaches a matching candidate from the video picker", async () => {

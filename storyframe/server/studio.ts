@@ -2588,6 +2588,16 @@ async function recentIdeaSignatures(
       providerUrl: typeof data.providerUrl === "string" ? data.providerUrl : null,
       confirmedAt: typeof data.confirmedAt === "string" ? data.confirmedAt : null,
       demo: data.demo !== false,
+      reconcileAttempts: integer(
+        data.reconcileAttempts ?? 0,
+        "publication.reconcileAttempts",
+        0,
+        1000,
+      ),
+      reconcileNextAttemptAt:
+        typeof data.reconcileNextAttemptAt === "string" ? data.reconcileNextAttemptAt : null,
+      reconcileNotifiedAt:
+        typeof data.reconcileNotifiedAt === "string" ? data.reconcileNotifiedAt : null,
     };
   }
 
