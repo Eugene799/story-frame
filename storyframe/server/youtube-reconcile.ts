@@ -51,8 +51,18 @@ export type YouTubeReconcileOutcome =
   | { status: "not-found" }
   | { status: "multiple" };
 
+export interface YouTubeUpload {
+  postId: string;
+  title: string;
+  description: string;
+  publishedAt: string;
+  url: string;
+}
+
 export interface YouTubeReconciler {
   reconcile(input: YouTubeReconcileInput): Promise<YouTubeReconcileOutcome>;
+  /** The channel's recent uploads, used to offer candidates and attach a choice. */
+  recentUploads(input: { accessToken: string }): Promise<YouTubeUpload[]>;
 }
 
 export interface YouTubeReconcilerOptions {
@@ -60,18 +70,57 @@ export interface YouTubeReconcilerOptions {
   timeoutMs?: number;
 }
 
-interface RecentUpload {
-  postId: string;
-  title: string;
-  description: string;
-  publishedAt: string;
-}
-
 const DEFAULT_TIMEOUT_MS = 15_000;
 const MAX_UPLOADS = 50;
 /** YouTube may list an upload slightly before the local attempt clock. */
 const CLOCK_TOLERANCE_MS = 5 * 60_000;
 const WATCH_URL = "https://www.youtube.com/watch?v=";
+const VIDEO_ID = /^[A-Za-z0-9_-]{11}$/;
+
+/** Accepts a raw 11-character id or a common YouTube watch/short URL. */
+export function youTubeVideoId(value: string): string | null {
+  const trimmed = value.trim();
+  if (VIDEO_ID.test(trimmed)) return trimmed;
+  let url: URL;
+  try {
+    url = new URL(trimmed);
+  } catch {
+    return null;
+  }
+  if (url.protocol !== "https:" && url.protocol !== "http:") return null;
+  const host = url.hostname.toLowerCase().replace(/^(?:www\.|m\.)/, "");
+  if (host === "youtu.be") {
+    const id = url.pathname.split("/")[1] ?? "";
+    return VIDEO_ID.test(id) ? id : null;
+  }
+  if (host === "youtube.com" || host === "music.youtube.com" || host === "youtube-nocookie.com") {
+    if (url.pathname === "/watch") {
+      const id = url.searchParams.get("v") ?? "";
+      return VIDEO_ID.test(id) ? id : null;
+    }
+    const match = /^\/(?:shorts|embed|live)\/([A-Za-z0-9_-]{11})(?:\/|$)/.exec(url.pathname);
+    return match ? match[1]! : null;
+  }
+  return null;
+}
+
+/** The same match rule reconcile uses, exposed so candidates cannot drift. */
+export function matchesReconcileInput(
+  input: YouTubeReconcileInput,
+  upload: YouTubeUpload,
+): boolean {
+  const correlationToken = input.correlationToken?.trim() ?? "";
+  if (correlationToken) return hasCorrelationToken(upload.description, correlationToken);
+  const attemptedAt = Date.parse(input.attemptedAt);
+  const publishedAt = Date.parse(upload.publishedAt);
+  return (
+    upload.title.trim() === input.title.trim() &&
+    upload.description.trim() === input.description.trim() &&
+    Number.isFinite(publishedAt) &&
+    Number.isFinite(attemptedAt) &&
+    publishedAt >= attemptedAt - CLOCK_TOLERANCE_MS
+  );
+}
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -123,7 +172,7 @@ export function createYouTubeReconciler(options: YouTubeReconcilerOptions = {}):
     }
   }
 
-  async function recentUploads(accessToken: string): Promise<RecentUpload[]> {
+  async function fetchRecentUploads(accessToken: string): Promise<YouTubeUpload[]> {
     const channels = await getJson(YOUTUBE_CHANNELS_URL, accessToken, "the channel lookup");
     const channelItems = isRecord(channels) && Array.isArray(channels.items) ? channels.items : [];
     let uploadsPlaylist: string | null = null;
@@ -145,7 +194,7 @@ export function createYouTubeReconciler(options: YouTubeReconcilerOptions = {}):
     url.searchParams.set("maxResults", String(MAX_UPLOADS));
     const listing = await getJson(url.toString(), accessToken, "the uploads lookup");
     const items = isRecord(listing) && Array.isArray(listing.items) ? listing.items : [];
-    const uploads: RecentUpload[] = [];
+    const uploads: YouTubeUpload[] = [];
     for (const raw of items) {
       if (!isRecord(raw)) continue;
       const snippet = isRecord(raw.snippet) ? raw.snippet : null;
@@ -168,35 +217,29 @@ export function createYouTubeReconciler(options: YouTubeReconcilerOptions = {}):
         title: snippet.title,
         description: snippet.description,
         publishedAt: snippet.publishedAt,
+        url: `${WATCH_URL}${postId}`,
       });
     }
     return uploads;
   }
 
   return {
+    async recentUploads(input) {
+      const accessToken = input.accessToken.trim();
+      if (!accessToken) invalid("A channel access token is required.");
+      return fetchRecentUploads(accessToken);
+    },
+
     async reconcile(input) {
       const accessToken = input.accessToken.trim();
       if (!accessToken) invalid("A channel access token is required.");
       const title = input.title.trim();
       if (!title) invalid("A title is required.");
-      const description = input.description.trim();
       const attemptedAt = Date.parse(input.attemptedAt);
       if (!Number.isFinite(attemptedAt)) invalid("attemptedAt must be an ISO timestamp.");
 
-      const correlationToken = input.correlationToken?.trim() ?? "";
-      const uploads = await recentUploads(accessToken);
-      const matches = uploads.filter((upload) => {
-        // The token is authoritative: title and time are no longer evidence.
-        if (correlationToken) return hasCorrelationToken(upload.description, correlationToken);
-        const publishedAt = Date.parse(upload.publishedAt);
-        return (
-          upload.title.trim() === title &&
-          upload.description.trim() === description &&
-          Number.isFinite(publishedAt) &&
-          // No upper bound: a scheduled upload may list a future publishAt.
-          publishedAt >= attemptedAt - CLOCK_TOLERANCE_MS
-        );
-      });
+      const uploads = await fetchRecentUploads(accessToken);
+      const matches = uploads.filter((upload) => matchesReconcileInput(input, upload));
 
       if (matches.length === 1) {
         return {

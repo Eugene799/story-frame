@@ -17,6 +17,7 @@ import type {
   IdeaProjectDraft,
   LanguageVariant,
   Publication,
+  PublicationCandidate,
   PublishingAccount,
   StudioTemplate,
   TeamMember,
@@ -50,6 +51,7 @@ import {
   listProjectFormats,
   listProjectLanguages,
   listProjects,
+  listPublicationCandidates,
   listPublications,
   listPublishingAccounts,
   listStudioTemplates,
@@ -288,6 +290,12 @@ export function StudioPanel({ getAccessToken, onBusyChange, onProjectCreated }: 
   const [publications, setPublications] = useState<Publication[]>([]);
   const [reconciliationBusyId, setReconciliationBusyId] = useState<string | null>(null);
   const [reconciliation, setReconciliation] = useState<ReconciliationView | null>(null);
+  const [candidateState, setCandidateState] = useState<{
+    publicationId: string;
+    items: PublicationCandidate[];
+  } | null>(null);
+  const [candidateBusyId, setCandidateBusyId] = useState<string | null>(null);
+  const [videoPick, setVideoPick] = useState("");
   const [analytics, setAnalytics] = useState<{
     publication: Publication;
     observations: AnalyticsObservation[];
@@ -849,17 +857,21 @@ export function StudioPanel({ getAccessToken, onBusyChange, onProjectCreated }: 
     });
   }
 
-  async function reconcileAmbiguous(item: Publication, confirmedNotUploaded = false) {
+  async function reconcileAmbiguous(
+    item: Publication,
+    confirmedNotUploaded = false,
+    videoId?: string,
+  ) {
     if (reconciliationBusyId) return;
     setReconciliationBusyId(item.id);
     setError(null);
     setNotice(null);
     try {
-      const result: PublicationReconciliationResult = await reconcilePublication(
-        await getAccessToken(),
-        item.id,
-        confirmedNotUploaded,
-      );
+      const accessToken = await getAccessToken();
+      const result: PublicationReconciliationResult = videoId
+        ? await reconcilePublication(accessToken, item.id, confirmedNotUploaded, videoId)
+        : await reconcilePublication(accessToken, item.id, confirmedNotUploaded);
+      setCandidateState(null);
       setPublication((current) => (current?.id === result.publication.id ? result.publication : current));
       setPublications((current) =>
         current.map((entry) => (entry.id === result.publication.id ? result.publication : entry)),
@@ -906,20 +918,94 @@ export function StudioPanel({ getAccessToken, onBusyChange, onProjectCreated }: 
     }
   }
 
+  async function loadCandidates(item: Publication) {
+    if (candidateBusyId) return;
+    setCandidateBusyId(item.id);
+    setError(null);
+    setNotice(null);
+    try {
+      const items = await listPublicationCandidates(await getAccessToken(), item.id);
+      setCandidateState({ publicationId: item.id, items });
+      setVideoPick("");
+    } catch (cause) {
+      setReconciliation({
+        publicationId: item.id,
+        kind: "error",
+        message: toError(cause).message,
+      });
+    } finally {
+      setCandidateBusyId(null);
+    }
+  }
+
   function renderReconciliation(item: Publication) {
+    const picked = candidateState?.publicationId === item.id ? candidateState.items : null;
+    const pickBusy = reconciliationBusyId === item.id || candidateBusyId === item.id;
     const result = reconciliation?.publicationId === item.id ? reconciliation : null;
     if (item.status !== "ambiguous" && !result) return null;
     return (
       <div>
         {item.status === "ambiguous" && (
-          <button
-            type="button"
-            className="button-secondary button-small"
-            onClick={() => void reconcileAmbiguous(item)}
-            disabled={busy || reconciliationBusyId !== null}
-          >
-            {reconciliationBusyId === item.id ? "Checking YouTube..." : "Reconcile with YouTube"}
-          </button>
+          <>
+            <button
+              type="button"
+              className="button-secondary button-small"
+              onClick={() => void reconcileAmbiguous(item)}
+              disabled={busy || reconciliationBusyId !== null}
+            >
+              {reconciliationBusyId === item.id ? "Checking YouTube..." : "Reconcile with YouTube"}
+            </button>
+            <button
+              type="button"
+              className="button-secondary button-small"
+              onClick={() => void loadCandidates(item)}
+              disabled={busy || reconciliationBusyId !== null || candidateBusyId !== null}
+            >
+              {candidateBusyId === item.id ? "Loading videos..." : "Choose the video"}
+            </button>
+          </>
+        )}
+        {picked && (
+          <div className="studio-notice">
+            <p className="hint">
+              Pick the upload StoryFrame should attach, or paste its YouTube URL or video ID.
+            </p>
+            {picked.length === 0 ? (
+              <p className="hint">No recent upload matches this draft.</p>
+            ) : (
+              <ul>
+                {picked.slice(0, 5).map((candidate) => (
+                  <li key={candidate.videoId}>
+                    <span>
+                      {candidate.title} · {new Date(candidate.publishedAt).toLocaleString()}
+                    </span>{" "}
+                    <button
+                      type="button"
+                      className="button-secondary button-small"
+                      onClick={() => void reconcileAmbiguous(item, false, candidate.videoId)}
+                      disabled={busy || pickBusy}
+                    >
+                      Use this video
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            )}
+            <input
+              value={videoPick}
+              onChange={(event) => setVideoPick(event.target.value)}
+              placeholder="YouTube URL or video ID"
+              aria-label="YouTube video URL or ID"
+            />
+            <button
+              type="button"
+              className="button-secondary button-small"
+              onClick={() => void reconcileAmbiguous(item, false, videoPick.trim())}
+              disabled={busy || pickBusy || !videoPick.trim()}
+            >
+              Attach video
+            </button>
+          </div>
         )}
         {result && (
           <p

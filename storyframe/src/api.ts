@@ -52,6 +52,7 @@ import type {
   ProjectApprovalState,
   ProjectComment,
   Publication,
+  PublicationCandidate,
   PublishingAccount,
   StudioTemplate,
   YouTubeConnectionStatus,
@@ -718,12 +719,28 @@ export async function reconcilePublication(
   accessToken: string,
   publicationId: string,
   confirmedNotUploaded = false,
+  videoId?: string,
 ): Promise<PublicationReconciliationResult> {
   return authorizedJson<{ ok: true; publication: Publication; reconciled: "published" | "not-uploaded" }>(
     `/api/studio/publications/${encodeURIComponent(publicationId)}/reconcile`,
     accessToken,
-    { method: "POST", body: { confirmedNotUploaded } },
+    {
+      method: "POST",
+      body: { confirmedNotUploaded, ...(videoId ? { videoId } : {}) },
+    },
   );
+}
+
+export async function listPublicationCandidates(
+  accessToken: string,
+  publicationId: string,
+): Promise<PublicationCandidate[]> {
+  return (
+    await authorizedJson<{ ok: true; candidates: PublicationCandidate[] }>(
+      `/api/studio/publications/${encodeURIComponent(publicationId)}/candidates`,
+      accessToken,
+    )
+  ).candidates;
 }
 
 export async function listStudioTemplates(accessToken: string): Promise<StudioTemplate[]> {

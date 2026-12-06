@@ -5,6 +5,7 @@ import {
   YOUTUBE_PLAYLIST_ITEMS_URL,
   YouTubeReconcileError,
   createYouTubeReconciler,
+  youTubeVideoId,
 } from "../server/youtube-reconcile";
 
 const ATTEMPTED_AT = "2026-12-05T12:00:00.000Z";
@@ -54,13 +55,49 @@ function reconcilerFor(uploads: UploadFixture[], status = 200) {
     }
     throw new Error(`unexpected request ${url.toString()}`);
   }) as typeof fetch;
+  const reconciler = createYouTubeReconciler({ fetchImpl });
   return {
     calls,
-    reconcile: createYouTubeReconciler({ fetchImpl }).reconcile,
+    reconcile: reconciler.reconcile,
+    recentUploads: reconciler.recentUploads,
   };
 }
 
 describe("YouTube upload reconciliation", () => {
+  it("lists recent uploads with watch URLs for candidate selection", async () => {
+    const client = reconcilerFor([
+      {
+        id: "video-123",
+        title: "A live upload",
+        description: "Uploaded through the adapter.",
+        publishedAt: "2026-12-05T12:01:00.000Z",
+      },
+    ]);
+
+    const uploads = await client.recentUploads({ accessToken: "channel-token" });
+
+    expect(uploads).toEqual([
+      {
+        postId: "video-123",
+        title: "A live upload",
+        description: "Uploaded through the adapter.",
+        publishedAt: "2026-12-05T12:01:00.000Z",
+        url: "https://www.youtube.com/watch?v=video-123",
+      },
+    ]);
+  });
+
+  it("parses a raw video id and the common watch URLs", () => {
+    expect(youTubeVideoId("dQw4w9WgXcQ")).toBe("dQw4w9WgXcQ");
+    expect(youTubeVideoId("https://www.youtube.com/watch?v=dQw4w9WgXcQ&t=30")).toBe(
+      "dQw4w9WgXcQ",
+    );
+    expect(youTubeVideoId("https://youtu.be/dQw4w9WgXcQ")).toBe("dQw4w9WgXcQ");
+    expect(youTubeVideoId("https://www.youtube.com/shorts/dQw4w9WgXcQ")).toBe("dQw4w9WgXcQ");
+    expect(youTubeVideoId("https://example.com/watch?v=dQw4w9WgXcQ")).toBeNull();
+    expect(youTubeVideoId("not a video")).toBeNull();
+  });
+
   it("finds the one recent upload with the exact title and description", async () => {
     const client = reconcilerFor([
       {
