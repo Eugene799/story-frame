@@ -3,13 +3,17 @@
  * authorized channel's recent uploads.
  *
  * A resumable upload has no idempotency key and its session URL is not stored,
- * so the only safe lookup is the channel itself. A match must have the exact
- * title and description and have appeared no earlier than the attempt. A
- * future listing time still matches: a scheduled video can report its
- * publishAt rather than its upload time. Zero matches leaves the publication
- * ambiguous (never retryable); more than one means a human must choose. The
- * adapter never retries an upload.
+ * so the only safe lookup is the channel itself. A publication created with a
+ * correlation token matches the token in the uploaded description, so an
+ * edited title, a delayed listing, or another draft's upload cannot hide or
+ * multiply the result. Older publications without a token fall back to an
+ * exact title and description no earlier than the attempt; a future listing
+ * time still matches because a scheduled video can report its publishAt.
+ * Zero matches leaves the publication ambiguous (never retryable); more than
+ * one means a human must choose. The adapter never retries an upload.
  */
+
+import { hasCorrelationToken } from "./publication-token";
 
 export const YOUTUBE_CHANNELS_URL =
   "https://www.googleapis.com/youtube/v3/channels?part=contentDetails&mine=true";
@@ -35,6 +39,11 @@ export interface YouTubeReconcileInput {
   description: string;
   /** When the upload attempt began; a match older than this is not ours. */
   attemptedAt: string;
+  /**
+   * Marker written into the uploaded description. Present for publications
+   * drafted after correlation tokens landed; older rows match heuristically.
+   */
+  correlationToken?: string | null;
 }
 
 export type YouTubeReconcileOutcome =
@@ -174,8 +183,11 @@ export function createYouTubeReconciler(options: YouTubeReconcilerOptions = {}):
       const attemptedAt = Date.parse(input.attemptedAt);
       if (!Number.isFinite(attemptedAt)) invalid("attemptedAt must be an ISO timestamp.");
 
+      const correlationToken = input.correlationToken?.trim() ?? "";
       const uploads = await recentUploads(accessToken);
       const matches = uploads.filter((upload) => {
+        // The token is authoritative: title and time are no longer evidence.
+        if (correlationToken) return hasCorrelationToken(upload.description, correlationToken);
         const publishedAt = Date.parse(upload.publishedAt);
         return (
           upload.title.trim() === title &&
