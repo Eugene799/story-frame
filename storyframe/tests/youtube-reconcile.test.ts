@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { withCorrelationToken } from "../server/publication-token";
 import {
   YOUTUBE_CHANNELS_URL,
   YOUTUBE_PLAYLIST_ITEMS_URL,
@@ -172,6 +173,86 @@ describe("YouTube upload reconciliation", () => {
     });
 
     expect(outcome).toEqual({ status: "multiple" });
+  });
+
+  it("matches by correlation token even when the title and listing time differ", async () => {
+    const client = reconcilerFor([
+      {
+        id: "video-edited",
+        title: "Title edited in YouTube Studio",
+        description: withCorrelationToken("Uploaded through the adapter.", "token-abc"),
+        publishedAt: "2026-11-01T00:00:00.000Z",
+      },
+      {
+        id: "video-title-only",
+        title: "A live upload",
+        description: "Uploaded through the adapter.",
+        publishedAt: "2026-12-05T12:01:00.000Z",
+      },
+    ]);
+
+    const outcome = await client.reconcile({
+      accessToken: "channel-token",
+      title: "A live upload",
+      description: "Uploaded through the adapter.",
+      attemptedAt: ATTEMPTED_AT,
+      correlationToken: "token-abc",
+    });
+
+    expect(outcome).toEqual({
+      status: "published",
+      postId: "video-edited",
+      url: "https://www.youtube.com/watch?v=video-edited",
+    });
+  });
+
+  it("reports multiple when several uploads carry the same token", async () => {
+    const token = "token-dup";
+    const client = reconcilerFor([
+      {
+        id: "video-a",
+        title: "First copy",
+        description: withCorrelationToken("first", token),
+        publishedAt: "2026-12-05T12:01:00.000Z",
+      },
+      {
+        id: "video-b",
+        title: "Second copy",
+        description: withCorrelationToken("second", token),
+        publishedAt: "2026-12-05T12:02:00.000Z",
+      },
+    ]);
+
+    const outcome = await client.reconcile({
+      accessToken: "channel-token",
+      title: "A live upload",
+      description: "",
+      attemptedAt: ATTEMPTED_AT,
+      correlationToken: token,
+    });
+
+    expect(outcome).toEqual({ status: "multiple" });
+  });
+
+  it("does not fall back to the title when the token finds nothing", async () => {
+    const client = reconcilerFor([
+      {
+        id: "video-same-title",
+        title: "A live upload",
+        description: "Uploaded through the adapter.",
+        publishedAt: "2026-12-05T12:01:00.000Z",
+      },
+    ]);
+
+    const outcome = await client.reconcile({
+      accessToken: "channel-token",
+      title: "A live upload",
+      description: "Uploaded through the adapter.",
+      attemptedAt: ATTEMPTED_AT,
+      correlationToken: "token-missing",
+    });
+
+    expect(outcome).toEqual({ status: "not-found" });
   });
 
   it("reports an expired channel token as auth", async () => {

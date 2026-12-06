@@ -239,7 +239,7 @@ describe("YouTube publication confirmation", () => {
     expect(captured).toHaveLength(1);
     expect(captured[0]).toMatchObject({
       title: "A live publication",
-      description: "Uploaded through the adapter.",
+      description: expect.stringContaining("Uploaded through the adapter."),
       visibility: "private",
       scheduledAt: "2027-01-01T12:00:00.000Z",
       videoUrl: "https://media.example.invalid/render-newer.mp4?sig=test",
@@ -454,6 +454,39 @@ describe("YouTube publication confirmation", () => {
     expect(calls.reconciled).toHaveLength(2);
   });
 
+  it("uploads a correlation token and reconciles by it", async () => {
+    let clock = Date.parse("2026-12-05T12:00:00.000Z");
+    let renderRevision = 1;
+    const captured: StudioPublishInput[] = [];
+    const calls = await liveApp({
+      captured,
+      now: () => clock,
+      failures: [new ApiError(502, "PUBLICATION_AMBIGUOUS", "YouTube did not confirm the upload.")],
+      reconcile: async () => ({ status: "not-found" }),
+      records: (projectId) => [
+        render(projectId, "render-ready", renderRevision, "ready", "2026-12-01T12:00:00.000Z"),
+      ],
+    });
+
+    const project = await createProject(app);
+    renderRevision = project.version;
+    const account = await connectAccount(app);
+    const publication = await draftPublication(app, project.id, account.id);
+    expect((await confirm(app, publication)).status).toBe(502);
+
+    const uploaded = captured[0]!.description;
+    expect(uploaded).toContain("Uploaded through the adapter.");
+    const token = /\[storyframe:([^\]]+)\]/.exec(uploaded)?.[1];
+    expect(token).toBeTruthy();
+
+    clock += 61_000;
+    await reconcile(app, publication);
+    expect(calls.reconciled).toHaveLength(1);
+    expect(calls.reconciled[0]!.correlationToken).toBe(token);
+    // The stored description stays clean; only the upload carries the marker.
+    expect(calls.reconciled[0]!.description).toBe("Uploaded through the adapter.");
+  });
+
   it("waits out the grace period, then resolves a matching upload", async () => {
     let clock = Date.parse("2026-12-05T12:00:00.000Z");
     let renderRevision = 1;
@@ -503,6 +536,7 @@ describe("YouTube publication confirmation", () => {
         title: "A live publication",
         description: "Uploaded through the adapter.",
         attemptedAt: "2026-12-05T12:00:00.000Z",
+        correlationToken: expect.any(String),
       },
     ]);
     expect(captured).toHaveLength(1);

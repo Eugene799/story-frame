@@ -66,6 +66,7 @@ import type { StudioKind, StudioRow, StudioStore } from "./studio-store";
 import type { VideoExportService } from "./video-exports";
 import type { ProjectAccessContext, ProjectAccessResolver } from "./project-access";
 import type { IdeaDraft, StudioEvidenceMode, StudioProviders } from "./fake-studio";
+import { withCorrelationToken } from "./publication-token";
 import type { YouTubeReconcileOutcome } from "./youtube-reconcile";
 
 const SUPPORTED_LANGUAGES = ["es", "fr", "de", "ja"] as const;
@@ -2608,6 +2609,7 @@ async function recentIdeaSignatures(
       projectId,
       accountId,
       createdBy: access.actorId,
+      correlationToken: id,
       title: text(body.title, "title", 100),
       description: optionalText(body.description, "description", 5000),
       visibility: oneOf(body.visibility, "visibility", ["private", "unlisted", "public"] as const),
@@ -2740,12 +2742,19 @@ async function recentIdeaSignatures(
       }
       throw error;
     }
+    // The stored description stays clean; only the uploaded copy carries the
+    // marker that reconciliation matches on.
+    const correlationToken =
+      typeof row.data.correlationToken === "string" ? row.data.correlationToken : null;
+    const uploadDescription = correlationToken
+      ? withCorrelationToken(String(row.data.description ?? ""), correlationToken)
+      : String(row.data.description ?? "");
     let providerSettled = false;
     try {
       const published = await input.providers.publish({
         accountRef: String(account.data.accountRef),
         title: String(row.data.title),
-        description: String(row.data.description ?? ""),
+        description: uploadDescription,
         visibility: oneOf(row.data.visibility, "publication.visibility", ["private", "unlisted", "public"] as const),
         scheduledAt: String(row.data.scheduledAt),
         timezone: String(row.data.timezone),
@@ -2915,6 +2924,8 @@ async function recentIdeaSignatures(
         title: String(row.data.title),
         description: String(row.data.description ?? ""),
         attemptedAt,
+        correlationToken:
+          typeof row.data.correlationToken === "string" ? row.data.correlationToken : null,
       });
     } catch (error) {
       // A failed lookup has no side effect, so release the claim for a retry.
