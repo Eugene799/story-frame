@@ -2627,7 +2627,9 @@ async function recentIdeaSignatures(
       projectId,
       accountId,
       createdBy: access.actorId,
-      correlationToken: id,
+      // Minted at confirm, once per upload attempt, so a retry after an
+      // ambiguous failure cannot share its marker with the earlier upload.
+      correlationToken: null,
       title: text(body.title, "title", 100),
       description: optionalText(body.description, "description", 5000),
       visibility: oneOf(body.visibility, "visibility", ["private", "unlisted", "public"] as const),
@@ -2751,6 +2753,7 @@ async function recentIdeaSignatures(
         publishClaimId: claimId,
         publishClaimExpiresAt: new Date(now() + PUBLICATION_CLAIM_MS).toISOString(),
         publishAttemptedAt: new Date(now()).toISOString(),
+        correlationToken: randomUUID(),
         // A fresh attempt starts its own automatic reconciliation budget.
         reconcileAttempts: 0,
         reconcileNextAttemptAt: null,
@@ -2768,9 +2771,10 @@ async function recentIdeaSignatures(
       throw error;
     }
     // The stored description stays clean; only the uploaded copy carries the
-    // marker that reconciliation matches on.
+    // marker that reconciliation matches on. Read it from the claim, not the
+    // draft, so this attempt's marker is always the one just minted.
     const correlationToken =
-      typeof row.data.correlationToken === "string" ? row.data.correlationToken : null;
+      typeof claimed.data.correlationToken === "string" ? claimed.data.correlationToken : null;
     const uploadDescription = correlationToken
       ? withCorrelationToken(String(row.data.description ?? ""), correlationToken)
       : String(row.data.description ?? "");

@@ -504,6 +504,48 @@ describe("YouTube publication confirmation", () => {
     expect(calls.reconciled[0]!.description).toBe("Uploaded through the adapter.");
   });
 
+  it("mints a fresh correlation token for each publish attempt", async () => {
+    let clock = Date.parse("2026-12-05T12:00:00.000Z");
+    let renderRevision = 1;
+    const captured: StudioPublishInput[] = [];
+    const calls = await liveApp({
+      captured,
+      now: () => clock,
+      failures: [
+        new ApiError(502, "PUBLICATION_AMBIGUOUS", "YouTube did not confirm the upload."),
+        new ApiError(502, "PUBLICATION_AMBIGUOUS", "YouTube did not confirm the upload."),
+      ],
+      reconcile: async () => ({ status: "not-found" }),
+      records: (projectId) => [
+        render(projectId, "render-ready", renderRevision, "ready", "2026-12-01T12:00:00.000Z"),
+      ],
+    });
+
+    const project = await createProject(app);
+    renderRevision = project.version;
+    const account = await connectAccount(app);
+    const publication = await draftPublication(app, project.id, account.id);
+    expect((await confirm(app, publication)).status).toBe(502);
+
+    const firstToken = /\[storyframe:([^\]]+)\]/.exec(captured[0]!.description)?.[1];
+    expect(firstToken).toBeTruthy();
+
+    clock += 61_000;
+    const reopened = await reconcile(app, publication, { confirmedNotUploaded: true });
+    expect(reopened.status).toBe(200);
+    expect(calls.reconciled[0]!.correlationToken).toBe(firstToken);
+
+    expect((await confirm(app, publication)).status).toBe(502);
+    const secondToken = /\[storyframe:([^\]]+)\]/.exec(captured[1]!.description)?.[1];
+    expect(secondToken).toBeTruthy();
+    expect(secondToken).not.toBe(firstToken);
+
+    clock += 61_000;
+    await reconcile(app, publication);
+    expect(calls.reconciled).toHaveLength(2);
+    expect(calls.reconciled[1]!.correlationToken).toBe(secondToken);
+  });
+
   it("lists matching uploads and attaches the chosen video", async () => {
     let renderRevision = 1;
     const captured: StudioPublishInput[] = [];
