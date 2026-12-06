@@ -1183,9 +1183,9 @@ export function StudioPanel({
         <span className="status status-warn">Fake integrations · demo content</span>
       </div>
       <p className="muted">
-        Discovery, collaboration, backup, format, language, publishing, and template tools run against local
-        fake providers. The YouTube channel connection uses real Google OAuth when configured; publishing and
-        analytics remain fake.
+        Discovery, collaboration, backup, format, language, and template tools run against local fake providers.
+        The YouTube channel connection uses real Google OAuth when configured; live publishing and analytics are
+        selected by YOUTUBE_PUBLISH_MODE=live and stay demo otherwise.
       </p>
 
       <div className="studio-tabs" role="tablist" aria-label="Studio sections">
@@ -2140,7 +2140,7 @@ export function StudioPanel({
                       onClick={() => void loadAnalytics(item)}
                       disabled={busy}
                     >
-                      Load demo analytics
+                      {item.demo ? "Load demo analytics" : "Load analytics"}
                     </button>
                   )}
                   {item.status === "published" && !item.demo && (
@@ -2187,10 +2187,16 @@ export function StudioPanel({
 
           {analytics && (
             <div className="studio-notice" role="status">
-              <strong>Demo analytics · {analytics.publication.title}</strong>
+              <strong>
+                {analytics.observations.every((observation) => observation.demo)
+                  ? "Demo analytics"
+                  : "YouTube Analytics"}{" "}
+                · {analytics.publication.title}
+              </strong>
               <p className="hint">
-                Every metric is simulated. Definitions and observation windows are shown so they cannot be mistaken
-                for live platform data.
+                {analytics.observations.every((observation) => observation.demo)
+                  ? "Every metric is simulated. Definitions and observation windows are shown so they cannot be mistaken for live platform data."
+                  : "Metrics come from YouTube Analytics for the requested window. Definitions and windows are preserved; they describe observations, not a guarantee of future performance."}
               </p>
               <ul>
                 {analytics.observations.map((observation) => (

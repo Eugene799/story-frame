@@ -44,6 +44,7 @@ import { findModel, resolveModels } from "./models";
 import { createYouTubeDataClient, isYouTubeDataApiKey } from "./youtube-data";
 import { createYouTubePublisher, YouTubePublishError } from "./youtube-publish";
 import { createYouTubeReconciler, YouTubeReconcileError } from "./youtube-reconcile";
+import { createYouTubeAnalytics, YouTubeAnalyticsError } from "./youtube-analytics";
 
 export type DiscoveryEvidenceDemoReason =
   | "disabled"
@@ -193,6 +194,7 @@ function selectPublish(
   publisher: StudioProviders["publish"] | null;
   reconciler: StudioProviders["reconcile"] | null;
   recentUploads?: StudioProviders["recentUploads"] | null;
+  liveAnalytics?: StudioProviders["liveAnalytics"] | null;
 } {
   const demo = (reason: StudioPublishDemoReason) => ({
     selection: { mode: "demo", reason } as const,
@@ -207,6 +209,7 @@ function selectPublish(
 
   const uploader = createYouTubePublisher({ fetchImpl: options.fetchImpl });
   const reconciler = createYouTubeReconciler({ fetchImpl: options.fetchImpl });
+  const analyticsReport = createYouTubeAnalytics({ fetchImpl: options.fetchImpl });
   const publisher: StudioProviders["publish"] = async (input: StudioPublishInput) => {
     if (!input.videoUrl) {
       throw new ApiError(409, "PUBLICATION_RENDER_REQUIRED", "Render and finish a video before publishing to YouTube.");
@@ -265,7 +268,42 @@ function selectPublish(
       return mapReconcileError(error);
     }
   };
-  return { selection: { mode: "youtube" }, publisher, reconciler: reconcile, recentUploads };
+  const reportDay = (at: number): string => new Date(at).toISOString().slice(0, 10);
+  const liveAnalytics: NonNullable<StudioProviders["liveAnalytics"]> = async (input) => {
+    try {
+      return await analyticsReport.query({
+        accessToken: input.accessToken,
+        videoId: input.postId,
+        // Seven inclusive reporting days ending on the observation day.
+        startDate: reportDay(input.now - 6 * 24 * 60 * 60 * 1000),
+        endDate: reportDay(input.now),
+      });
+    } catch (error) {
+      if (!(error instanceof YouTubeAnalyticsError)) throw error;
+      if (error.code === "auth") {
+        throw new ApiError(
+          409,
+          "YOUTUBE_REAUTH_REQUIRED",
+          "YouTube rejected the channel authorization; connect the channel again.",
+        );
+      }
+      if (error.code === "quota") {
+        throw new ApiError(
+          429,
+          "YOUTUBE_ANALYTICS_REFUSED",
+          "YouTube refused analytics; confirm the channel's analytics access or wait for the quota to reset.",
+        );
+      }
+      throw new ApiError(502, "YOUTUBE_ANALYTICS_FAILED", "YouTube Analytics could not be read.");
+    }
+  };
+  return {
+    selection: { mode: "youtube" },
+    publisher,
+    reconciler: reconcile,
+    recentUploads,
+    liveAnalytics,
+  };
 }
 
 export function selectStudioProviders(
@@ -288,9 +326,11 @@ export function selectStudioProviders(
     providers = {
       ...providers,
       publishMode: "youtube",
+      analyticsMode: "youtube",
       publish: publish.publisher,
       reconcile: publish.reconciler,
       ...(publish.recentUploads ? { recentUploads: publish.recentUploads } : {}),
+      ...(publish.liveAnalytics ? { liveAnalytics: publish.liveAnalytics } : {}),
     };
   }
 

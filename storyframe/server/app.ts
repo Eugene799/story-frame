@@ -1667,8 +1667,8 @@ export function createStoryframeServer(options: ServerOptions = {}): Server {
 
   // Discovery evidence and idea generation are separate opt-ins in this seam:
   // each stays on the fake bundle unless its own mode, credential, and (for
-  // evidence) ledger prerequisites are present. Translation, publishing, and
-  // analytics stay demo in every combination.
+  // evidence) ledger prerequisites are present. Translation keeps its demo
+  // adapter; publishing and analytics follow the one live YouTube selection.
   const studioEnv = options.env ?? process.env;
   const studioProviders: StudioProvidersSelection = options.studioProviders
     ? {
