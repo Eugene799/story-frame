@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { emptyDocument } from "../shared/project-defaults";
 import type { ProjectDocumentV2, ProjectRecord } from "../shared/project-contract";
-import type { Publication, PublishingAccount } from "../shared/studio-contract";
+import type { Publication, PublishingAccount, TeamMember } from "../shared/studio-contract";
 import type { VideoExportRecord, VideoExportStatus, VideoUsageSummary } from "../shared/video-contract";
 import { ApiError } from "../server/api-error";
 import {
@@ -12,7 +12,7 @@ import {
 } from "../server/fake-studio";
 import type { StudioPublicationDeps } from "../server/studio";
 import type { YouTubeReconcileInput, YouTubeReconcileOutcome } from "../server/youtube-reconcile";
-import { USER_A } from "./fake-supabase";
+import { USER_A, USER_B } from "./fake-supabase";
 import { apiRequest, startTestServer, type TestApp } from "./server-helpers";
 
 const USAGE: VideoUsageSummary = {
@@ -532,6 +532,102 @@ describe("YouTube publication confirmation", () => {
     expect(retried.status).toBe(200);
     expect(captured).toHaveLength(2);
     expect(calls.reconciled).toHaveLength(2);
+  });
+
+  it("refuses an editor's owner confirmation and leaves the publication ambiguous", async () => {
+    let renderRevision = 1;
+    const captured: StudioPublishInput[] = [];
+    const calls = await liveApp({
+      captured,
+      failures: [new ApiError(502, "PUBLICATION_AMBIGUOUS", "YouTube did not confirm the upload.")],
+      reconcile: async () => ({ status: "not-found" }),
+      records: (projectId) => [
+        render(projectId, "render-ready", renderRevision, "ready", "2026-12-01T12:00:00.000Z"),
+      ],
+    });
+
+    const project = await createProject(app);
+    renderRevision = project.version;
+
+    // The owner invites the second account as an editor of this workspace.
+    const invite = await apiRequest(app.url, "/api/studio/team/invitations", {
+      method: "POST",
+      body: JSON.stringify({ email: USER_B.email, role: "editor" }),
+    });
+    expect(invite.status).toBe(201);
+    const invitation = ((await invite.json()) as { member: TeamMember & { inviteToken: string } })
+      .member;
+    const accepted = await apiRequest(
+      app.url,
+      "/api/studio/team/accept",
+      { method: "POST", body: JSON.stringify({ token: invitation.inviteToken }) },
+      USER_B.token,
+    );
+    expect(accepted.status).toBe(200);
+
+    // The editor drafts and confirms against the owner's shared project, then
+    // the provider outcome is unknown.
+    const accounts = await apiRequest(
+      app.url,
+      "/api/studio/publishing/accounts",
+      { method: "POST", body: JSON.stringify({ displayName: "Editor channel" }) },
+      USER_B.token,
+    );
+    expect(accounts.status).toBe(201);
+    const account = ((await accounts.json()) as { account: PublishingAccount }).account;
+    const drafted = await apiRequest(
+      app.url,
+      "/api/studio/publications",
+      {
+        method: "POST",
+        body: JSON.stringify({
+          projectId: project.id,
+          accountId: account.id,
+          title: "An editor's publication",
+          description: "Drafted by a workspace editor.",
+          visibility: "private",
+          scheduledAt: "2027-01-01T12:00:00.000Z",
+          timezone: "UTC",
+        }),
+      },
+      USER_B.token,
+    );
+    expect(drafted.status).toBe(201);
+    const publication = ((await drafted.json()) as { publication: Publication }).publication;
+    const confirmed = await apiRequest(
+      app.url,
+      `/api/studio/publications/${publication.id}/confirm`,
+      {
+        method: "POST",
+        body: JSON.stringify({
+          confirmed: true,
+          expectedFingerprint: publication.renderFingerprint,
+        }),
+      },
+      USER_B.token,
+    );
+    expect(confirmed.status).toBe(502);
+    expect(((await confirmed.json()) as { error: { code: string } }).error.code).toBe(
+      "PUBLICATION_AMBIGUOUS",
+    );
+
+    const reopened = await apiRequest(
+      app.url,
+      `/api/studio/publications/${publication.id}/reconcile`,
+      { method: "POST", body: JSON.stringify({ confirmedNotUploaded: true }) },
+      USER_B.token,
+    );
+    expect(reopened.status).toBe(403);
+    expect(((await reopened.json()) as { error: { code: string } }).error.code).toBe(
+      "PUBLICATION_OWNER_CONFIRMATION_REQUIRED",
+    );
+    // The refusal happens before the channel lookup, so nothing was reconciled.
+    expect(calls.reconciled).toHaveLength(0);
+
+    const listed = await apiRequest(app.url, "/api/studio/publications", {}, USER_B.token);
+    const rows = ((await listed.json()) as { publications: Publication[] }).publications;
+    expect(rows.find((row) => row.id === publication.id)?.status).toBe("ambiguous");
+    expect(captured).toHaveLength(1);
   });
 
   it("leaves the publication ambiguous when several uploads match", async () => {
