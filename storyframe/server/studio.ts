@@ -436,6 +436,17 @@ export interface StudioService {
   connectAccount(ownerId: string, input: unknown): Promise<PublishingAccount>;
   publications(ownerId: string): Promise<Publication[]>;
   draftPublication(accessForProject: ProjectAccessResolver, input: unknown): Promise<Publication>;
+  updatePublicationDraft(
+    accessForProject: ProjectAccessResolver,
+    actorId: string,
+    id: string,
+    input: unknown,
+  ): Promise<Publication>;
+  cancelPublicationDraft(
+    accessForProject: ProjectAccessResolver,
+    actorId: string,
+    id: string,
+  ): Promise<Publication>;
   confirmPublication(
     accessForProject: ProjectAccessResolver,
     actorId: string,
@@ -2595,7 +2606,7 @@ async function recentIdeaSignatures(
       timezone: text(data.timezone, "timezone", 80),
       projectVersion: integer(data.projectVersion, "projectVersion", 1, 1_000_000),
       renderFingerprint: text(data.renderFingerprint, "renderFingerprint", 64),
-      status: oneOf(data.status, "status", ["draft", "published", "ambiguous"] as const),
+      status: oneOf(data.status, "status", ["draft", "published", "ambiguous", "canceled"] as const),
       providerPostId: typeof data.providerPostId === "string" ? data.providerPostId : null,
       providerUrl: typeof data.providerUrl === "string" ? data.providerUrl : null,
       confirmedAt: typeof data.confirmedAt === "string" ? data.confirmedAt : null,
@@ -2696,6 +2707,115 @@ async function recentIdeaSignatures(
     return publicationFrom(row);
   }
 
+  /**
+   * A draft can be corrected or retired only by the project owner while no
+   * upload has been claimed. The owner check runs first so an editor cannot
+   * use the error to learn whether an attempt is in progress.
+   */
+  async function publicationDraftForOwner(
+    accessForProject: ProjectAccessResolver,
+    actorId: string,
+    id: string,
+    action: "edit" | "cancel",
+  ): Promise<{ row: StudioRow; ownerId: string }> {
+    const found = await findPublication(actorId, id);
+    if (!found) {
+      throw new ApiError(404, "PUBLICATION_NOT_FOUND", "No publication draft with that id belongs to this account.");
+    }
+    const { row, ownerId } = found;
+    const projectId = String(row.data.projectId);
+    const access = await accessForProject(projectId);
+    await input.projects.get(access.ownerId, projectId);
+    if (access.role !== "owner") {
+      throw new ApiError(
+        403,
+        action === "edit"
+          ? "PUBLICATION_OWNER_EDIT_REQUIRED"
+          : "PUBLICATION_OWNER_CANCEL_REQUIRED",
+        `Only the project owner can ${action} a publication draft.`,
+      );
+    }
+    if (row.data.status === "canceled") {
+      throw new ApiError(409, "PUBLICATION_CANCELED", "This draft was canceled.");
+    }
+    if (row.data.status !== "draft") {
+      throw new ApiError(409, "PUBLICATION_NOT_DRAFT", "Only a draft publication can be edited or canceled.");
+    }
+    if (row.data.publishClaimId) {
+      throw new ApiError(
+        409,
+        "PUBLICATION_IN_PROGRESS",
+        "This draft has an upload attempt in progress; reconcile it instead.",
+      );
+    }
+    return { row, ownerId };
+  }
+
+  async function updatePublicationDraft(
+    accessForProject: ProjectAccessResolver,
+    actorId: string,
+    id: string,
+    body: unknown,
+  ): Promise<Publication> {
+    const { row, ownerId } = await publicationDraftForOwner(accessForProject, actorId, id, "edit");
+    if (!isRecord(body)) {
+      throw new ApiError(400, "INVALID_PUBLICATION", "A publication draft update must be a JSON object.");
+    }
+    const title = text(body.title, "title", 100);
+    const visibility = oneOf(body.visibility, "visibility", ["private", "unlisted", "public"] as const);
+    const scheduledAt = text(body.scheduledAt, "scheduledAt", 80);
+    if (Number.isNaN(Date.parse(scheduledAt))) {
+      throw new ApiError(400, "INVALID_PUBLICATION", "scheduledAt must be an ISO timestamp.");
+    }
+    const timezone = text(body.timezone, "timezone", 80);
+    try {
+      const updated = await input.store.update(
+        ownerId,
+        "publication",
+        row.id,
+        { ...row.data, title, visibility, scheduledAt, timezone },
+        row.version,
+      );
+      return publicationFrom(updated);
+    } catch (error) {
+      if (error instanceof ApiError && error.code === "STUDIO_RECORD_STALE") {
+        throw new ApiError(
+          409,
+          "PUBLICATION_EDIT_CONFLICT",
+          "The draft changed while saving; reload it and try again.",
+        );
+      }
+      throw error;
+    }
+  }
+
+  async function cancelPublicationDraft(
+    accessForProject: ProjectAccessResolver,
+    actorId: string,
+    id: string,
+  ): Promise<Publication> {
+    const { row, ownerId } = await publicationDraftForOwner(accessForProject, actorId, id, "cancel");
+    try {
+      const canceled = await input.store.update(
+        ownerId,
+        "publication",
+        row.id,
+        { ...row.data, status: "canceled" },
+        row.version,
+      );
+      return publicationFrom(canceled);
+    } catch (error) {
+      if (error instanceof ApiError && error.code === "STUDIO_RECORD_STALE") {
+        throw new ApiError(
+          409,
+          "PUBLICATION_CANCEL_CONFLICT",
+          "The draft changed while canceling; reload it and try again.",
+        );
+      }
+      throw error;
+    }
+  }
+
   async function confirmPublication(
     accessForProject: ProjectAccessResolver,
     actorId: string,
@@ -2712,6 +2832,9 @@ async function recentIdeaSignatures(
     if (row.data.status === "published") return publicationFrom(row);
     if (row.data.status === "ambiguous") {
       throw new ApiError(409, "PUBLICATION_AMBIGUOUS", "This publication's outcome is unknown; reconcile it before retrying.");
+    }
+    if (row.data.status === "canceled") {
+      throw new ApiError(409, "PUBLICATION_CANCELED", "This draft was canceled; start a new draft to publish.");
     }
     const claimExpiresAt =
       typeof row.data.publishClaimExpiresAt === "string"
@@ -2814,6 +2937,9 @@ async function recentIdeaSignatures(
       if (error instanceof ApiError && error.code === "STUDIO_RECORD_STALE") {
         const current = await input.store.get(ownerId, "publication", row.id);
         if (current?.data.status === "published") return publicationFrom(current);
+        if (current?.data.status === "canceled") {
+          throw new ApiError(409, "PUBLICATION_CANCELED", "This draft was canceled; start a new draft to publish.");
+        }
         if (current?.data.status === "ambiguous") {
           throw new ApiError(409, "PUBLICATION_AMBIGUOUS", "This publication's outcome is unknown; reconcile it before retrying.");
         }
@@ -3829,10 +3955,13 @@ async function recentIdeaSignatures(
       // An id belongs to one scope; the map only guards a repeated scope.
       const byId = new Map(rows.map((row) => [row.id, row]));
       return [...byId.values()]
+        .filter((row) => row.data.status !== "canceled")
         .sort((left, right) => Date.parse(right.updatedAt) - Date.parse(left.updatedAt))
         .map(publicationFrom);
     },
     draftPublication,
+    updatePublicationDraft,
+    cancelPublicationDraft,
     confirmPublication,
     reconcilePublication,
     publicationCandidates,

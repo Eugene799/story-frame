@@ -28,6 +28,7 @@ import {
   AiRequestError,
   acceptTeamInvitation,
   applyStudioTemplate,
+  cancelPublicationDraft,
   confirmPublication,
   connectFakePublishingAccount,
   createApiKey,
@@ -66,6 +67,7 @@ import {
   revokeApiKey,
   revokeTeamMember,
   startYouTubeConnection,
+  updatePublicationDraft,
 } from "../api";
 import type { PublicationReconciliationResult } from "../api";
 
@@ -353,6 +355,12 @@ export function StudioPanel({
   const [candidateBusyId, setCandidateBusyId] = useState<string | null>(null);
   const [releaseBusyId, setReleaseBusyId] = useState<string | null>(null);
   const [releaseConfirmId, setReleaseConfirmId] = useState<string | null>(null);
+  const [editingPublicationId, setEditingPublicationId] = useState<string | null>(null);
+  const [editDraftTitle, setEditDraftTitle] = useState("");
+  const [editDraftVisibility, setEditDraftVisibility] = useState<Publication["visibility"]>("private");
+  const [editDraftScheduledAt, setEditDraftScheduledAt] = useState("");
+  const [editDraftTimezone, setEditDraftTimezone] = useState("UTC");
+  const [cancelConfirmId, setCancelConfirmId] = useState<string | null>(null);
   const [videoPick, setVideoPick] = useState("");
   const [analytics, setAnalytics] = useState<{
     publication: Publication;
@@ -916,6 +924,52 @@ export function StudioPanel({
       setPublication(draft);
       setPublications((current) => [draft, ...current.filter((item) => item.id !== draft.id)]);
       setNotice("Draft created. Review the exact account, project version, metadata, visibility, and time before confirming.");
+    });
+  }
+
+  function beginDraftEdit(item: Publication) {
+    setEditingPublicationId(item.id);
+    setEditDraftTitle(item.title);
+    setEditDraftVisibility(item.visibility);
+    setEditDraftScheduledAt(item.scheduledAt);
+    setEditDraftTimezone(item.timezone);
+    setCancelConfirmId(null);
+    setError(null);
+    setNotice(null);
+  }
+
+  function discardDraftEdit() {
+    setEditingPublicationId(null);
+  }
+
+  async function saveDraftEdit() {
+    if (!editingPublicationId) return;
+    await withBusy(async () => {
+      const token = await getAccessToken();
+      const updated = await updatePublicationDraft(token, editingPublicationId, {
+        title: editDraftTitle,
+        visibility: editDraftVisibility,
+        scheduledAt: editDraftScheduledAt,
+        timezone: editDraftTimezone,
+      });
+      setPublication((current) => (current?.id === updated.id ? updated : current));
+      setPublications((current) =>
+        current.map((item) => (item.id === updated.id ? updated : item)),
+      );
+      setEditingPublicationId(null);
+      setNotice(`Updated draft "${updated.title}". Review the metadata before confirming.`);
+    });
+  }
+
+  async function cancelDraft(item: Publication) {
+    await withBusy(async () => {
+      const token = await getAccessToken();
+      const canceled = await cancelPublicationDraft(token, item.id);
+      setPublications((current) => current.filter((entry) => entry.id !== canceled.id));
+      setPublication((current) => (current?.id === canceled.id ? null : current));
+      setEditingPublicationId((current) => (current === canceled.id ? null : current));
+      setCancelConfirmId(null);
+      setNotice(`Canceled draft "${canceled.title}". It cannot be confirmed.`);
     });
   }
 
@@ -2100,6 +2154,66 @@ export function StudioPanel({
               Create draft
             </button>
           </div>
+          {editingPublicationId && (
+            <div className="studio-notice">
+              <h4>Edit draft</h4>
+              <label className="field">
+                <span className="field-label">Draft title</span>
+                <input
+                  value={editDraftTitle}
+                  maxLength={100}
+                  onChange={(event) => setEditDraftTitle(event.target.value)}
+                />
+              </label>
+              <div className="button-row">
+                <label className="field">
+                  <span className="field-label">Draft visibility</span>
+                  <select
+                    value={editDraftVisibility}
+                    onChange={(event) =>
+                      setEditDraftVisibility(event.target.value as Publication["visibility"])
+                    }
+                  >
+                    <option value="private">Private</option>
+                    <option value="unlisted">Unlisted</option>
+                    <option value="public">Public</option>
+                  </select>
+                </label>
+                <label className="field">
+                  <span className="field-label">Draft scheduled at</span>
+                  <input
+                    value={editDraftScheduledAt}
+                    onChange={(event) => setEditDraftScheduledAt(event.target.value)}
+                  />
+                </label>
+                <label className="field">
+                  <span className="field-label">Draft timezone</span>
+                  <input
+                    value={editDraftTimezone}
+                    maxLength={80}
+                    onChange={(event) => setEditDraftTimezone(event.target.value)}
+                  />
+                </label>
+              </div>
+              <div className="button-row">
+                <button type="button" onClick={() => void saveDraftEdit()} disabled={busy}>
+                  Save draft
+                </button>
+                <button
+                  type="button"
+                  className="button-secondary"
+                  onClick={() => discardDraftEdit()}
+                  disabled={busy}
+                >
+                  Discard changes
+                </button>
+              </div>
+              <p className="hint">
+                Owner only. These fields change the draft metadata; the project version and render
+                fingerprint stay the same.
+              </p>
+            </div>
+          )}
           {publication && (
             <div className="studio-notice">
               <p>
@@ -2110,9 +2224,53 @@ export function StudioPanel({
               <p className="hint">Status: {publication.status}</p>
               {renderReconciliation(publication)}
               {publication.status === "draft" && (
-                <button type="button" onClick={() => void confirmDraft()} disabled={busy}>
-                  Confirm exact fake publication
-                </button>
+                <>
+                  <div className="button-row">
+                    <button
+                      type="button"
+                      className="button-secondary"
+                      onClick={() => beginDraftEdit(publication)}
+                      disabled={busy}
+                    >
+                      Edit draft
+                    </button>
+                    {cancelConfirmId === publication.id ? (
+                      <>
+                        <button
+                          type="button"
+                          className="button-secondary"
+                          onClick={() => void cancelDraft(publication)}
+                          disabled={busy}
+                        >
+                          Confirm cancel
+                        </button>
+                        <button
+                          type="button"
+                          className="button-secondary"
+                          onClick={() => setCancelConfirmId(null)}
+                          disabled={busy}
+                        >
+                          Keep draft
+                        </button>
+                      </>
+                    ) : (
+                      <button
+                        type="button"
+                        className="button-secondary"
+                        onClick={() => setCancelConfirmId(publication.id)}
+                        disabled={busy}
+                      >
+                        Cancel draft
+                      </button>
+                    )}
+                  </div>
+                  <p className="hint">
+                    Owner only. Cancel retires the draft before confirmation; it cannot be published.
+                  </p>
+                  <button type="button" onClick={() => void confirmDraft()} disabled={busy}>
+                    Confirm exact fake publication
+                  </button>
+                </>
               )}
               {publication.status === "published" && (
                 <p className="hint">
@@ -2138,6 +2296,16 @@ export function StudioPanel({
                     {item.projectVersion}
                   </p>
                   {renderReconciliation(item)}
+                  {item.status === "draft" && (
+                    <button
+                      type="button"
+                      className="button-secondary button-small"
+                      onClick={() => setPublication(item)}
+                      disabled={busy}
+                    >
+                      Review draft
+                    </button>
+                  )}
                   {item.status === "published" && (
                     <button
                       type="button"

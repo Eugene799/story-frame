@@ -1577,7 +1577,9 @@ for comments and exact-fingerprint approval.
   and `ja`; Portuguese remains deferred. No voice provider is called by language variants.
 - **20 publishing/analytics:** fake account connection, an exact draft preview,
   explicit `confirmed: true` plus the current project fingerprint before posting,
-  stale-draft refusal, and demo analytics with definitions and windows. The
+  stale-draft refusal, an owner-only edit and cancel for a draft's title,
+  visibility, or schedule before confirmation, and demo analytics with
+  definitions and windows. The
   **Publishing** tab lists recent fake publications and loads those clearly
   labeled demo analytics. When live publishing is selected, a live publication
   instead loads views, likes, and comments from the YouTube Analytics API

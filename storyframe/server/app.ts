@@ -3812,6 +3812,29 @@ export function createStoryframeServer(options: ServerOptions = {}): Server {
           return;
         }
       }
+      if (segments.length === 2 && method === "PUT") {
+        sendJson(response, 200, {
+          ok: true,
+          publication: await service.updatePublicationDraft(
+            accessForProject,
+            user.id,
+            segments[1],
+            await json(),
+          ),
+        });
+        return;
+      }
+      if (segments.length === 2 && method === "DELETE") {
+        sendJson(response, 200, {
+          ok: true,
+          publication: await service.cancelPublicationDraft(
+            accessForProject,
+            user.id,
+            segments[1],
+          ),
+        });
+        return;
+      }
       if (segments[2] === "confirm" && method === "POST") {
         sendJson(response, 200, {
           ok: true,

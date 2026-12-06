@@ -53,6 +53,7 @@ import type {
   ProjectComment,
   Publication,
   PublicationCandidate,
+  PublicationDraftUpdate,
   PublishingAccount,
   StudioTemplate,
   YouTubeConnectionStatus,
@@ -693,6 +694,33 @@ export async function draftPublication(
       method: "POST",
       body: input,
     })
+  ).publication;
+}
+
+export async function updatePublicationDraft(
+  accessToken: string,
+  publicationId: string,
+  input: PublicationDraftUpdate,
+): Promise<Publication> {
+  return (
+    await authorizedJson<{ ok: true; publication: Publication }>(
+      `/api/studio/publications/${encodeURIComponent(publicationId)}`,
+      accessToken,
+      { method: "PUT", body: input },
+    )
+  ).publication;
+}
+
+export async function cancelPublicationDraft(
+  accessToken: string,
+  publicationId: string,
+): Promise<Publication> {
+  return (
+    await authorizedJson<{ ok: true; publication: Publication }>(
+      `/api/studio/publications/${encodeURIComponent(publicationId)}`,
+      accessToken,
+      { method: "DELETE" },
+    )
   ).publication;
 }
 
