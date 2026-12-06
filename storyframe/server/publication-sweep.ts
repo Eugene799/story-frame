@@ -12,7 +12,10 @@
  * the owner must take, and it never spends the retry budget. An exhausted
  * provider quota is not a failure at all: the lookup works again after the
  * daily reset, so the row is parked until then without spending an attempt or
- * telling the owner that reconciliation stopped.
+ * telling the owner that reconciliation stopped. A row the owner paused by
+ * releasing its linked video is skipped entirely until an explicit reconcile
+ * or a new publish attempt, because the released upload is still in the
+ * channel and an automatic pass would attach it straight back.
  */
 
 import { ApiError } from "./api-error";
@@ -151,6 +154,9 @@ export async function sweepAmbiguousPublications(
     for (const row of rows) {
       if (row.data.status !== "ambiguous") continue;
       if (typeof row.data.reconcileNotifiedAt === "string") continue;
+      // A released video is still in the channel, so an automatic pass would
+      // attach it straight back. Only an explicit owner action resumes checks.
+      if (typeof row.data.reconcilePausedAt === "string") continue;
       const attemptedMs = Date.parse(String(row.data.publishAttemptedAt ?? ""));
       if (!Number.isFinite(attemptedMs) || attemptedMs + graceMs > now()) continue;
       const nextAttemptMs = Date.parse(String(row.data.reconcileNextAttemptAt ?? ""));

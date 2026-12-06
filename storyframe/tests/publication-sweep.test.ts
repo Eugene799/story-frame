@@ -184,6 +184,26 @@ describe("ambiguous publication sweep", () => {
     expect(() => nextYouTubeQuotaResetMs(Number.NaN)).toThrow(/finite timestamp/);
   });
 
+  it("does not re-check a publication paused after its owner released a video", async () => {
+    const { store } = fakeStore([
+      publicationRow("row-paused", {
+        reconcilePausedAt: new Date(NOW - MINUTE).toISOString(),
+      }),
+    ]);
+    const reconcile = vi.fn(async (_row: StudioRow) => ({ reconciled: "published" as const }));
+    const notify = vi.fn(
+      async (_input: { ownerId: string; row: StudioRow; reason: string }) => undefined,
+    );
+
+    const result = await sweepAmbiguousPublications({ store, reconcile, notify, now: () => NOW });
+
+    // The released upload still exists in the channel, so a pass here would
+    // attach it back. Only an explicit owner action may resume checks.
+    expect(result).toEqual({ checked: 0, resolved: 0, retried: 0, notified: 0 });
+    expect(reconcile).not.toHaveBeenCalled();
+    expect(notify).not.toHaveBeenCalled();
+  });
+
   it("notifies the owner once the attempts run out and keeps the publication ambiguous", async () => {
     const { store, rows } = fakeStore([publicationRow("row-due", { title: "Episode 9" })]);
     const reconcile = vi.fn(async (_row: StudioRow) => {

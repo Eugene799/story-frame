@@ -322,6 +322,12 @@ export interface Publication {
   reconcileNotifiedAt: string | null;
   /** Set when automatic reconciliation stopped for a reason retrying cannot fix. */
   reconcileTerminalReason: PublicationTerminalReason | null;
+  /**
+   * Set when the owner released a linked video. Automatic checks stay paused
+   * until the owner reconciles or publishes again, so the sweep cannot attach
+   * the same released upload back to this publication.
+   */
+  reconcilePausedAt: string | null;
 }
 
 export interface PublicationCandidate {

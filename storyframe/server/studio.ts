@@ -2611,6 +2611,8 @@ async function recentIdeaSignatures(
         data.reconcileTerminalReason === "multiple"
           ? data.reconcileTerminalReason
           : null,
+      reconcilePausedAt:
+        typeof data.reconcilePausedAt === "string" ? data.reconcilePausedAt : null,
     };
   }
 
@@ -2683,6 +2685,7 @@ async function recentIdeaSignatures(
       reconcileNextAttemptAt: null,
       reconcileNotifiedAt: null,
       reconcileTerminalReason: null,
+      reconcilePausedAt: null,
     });
     return publicationFrom(row);
   }
@@ -2799,6 +2802,7 @@ async function recentIdeaSignatures(
         reconcileNextAttemptAt: null,
         reconcileNotifiedAt: null,
         reconcileTerminalReason: null,
+        reconcilePausedAt: null,
       }, row.version);
     } catch (error) {
       if (error instanceof ApiError && error.code === "STUDIO_RECORD_STALE") {
@@ -3081,6 +3085,7 @@ async function recentIdeaSignatures(
           reconcileNextAttemptAt: null,
           reconcileNotifiedAt: null,
           reconcileTerminalReason: null,
+          reconcilePausedAt: null,
         }, claimed.version);
         return { publication: publicationFrom(updated), reconciled: "published" };
       } catch (error) {
@@ -3137,6 +3142,7 @@ async function recentIdeaSignatures(
           reconcileNextAttemptAt: null,
           reconcileNotifiedAt: null,
           reconcileTerminalReason: null,
+          reconcilePausedAt: null,
         }, claimed.version);
         return { publication: publicationFrom(updated), reconciled: "published" };
       } catch (error) {
@@ -3175,6 +3181,7 @@ async function recentIdeaSignatures(
           reconcileNextAttemptAt: null,
           reconcileNotifiedAt: null,
           reconcileTerminalReason: null,
+          reconcilePausedAt: null,
         }, claimed.version);
         return { publication: publicationFrom(updated), reconciled: "not-uploaded" };
       } catch (error) {
@@ -3256,6 +3263,10 @@ async function recentIdeaSignatures(
         reconcileNextAttemptAt: null,
         reconcileNotifiedAt: null,
         reconcileTerminalReason: null,
+        // The upload is still in the channel, so an automatic pass would
+        // immediately re-link the video the owner just released. Wait for an
+        // explicit reconcile or a new publish attempt instead.
+        reconcilePausedAt: stamp(),
       }, row.version);
       return publicationFrom(updated);
     } catch (error) {

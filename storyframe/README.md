@@ -1598,6 +1598,18 @@ for comments and exact-fingerprint approval.
   project owner can send `confirmedNotUploaded: true` to reopen the draft. The
   Publishing tab exposes this per ambiguous publication as **Reconcile with
   YouTube** and reports resolved, pending, multiple-match, or retry outcomes.
+  A live publication records the channel that received its upload; reconciling
+  under a different channel is refused with `409 YOUTUBE_CHANNEL_CHANGED`.
+  Automatic checks record their attempt count, next check, and notice time, and
+  a failure no retry can heal stores a terminal reason (reconnect YouTube,
+  connect a channel, reconnect the upload's channel, or choose the matching
+  video) that the Publishing tab shows as the owner's next action even when
+  email is not configured. An exhausted YouTube quota is parked until the next
+  midnight Pacific reset instead of spending the attempt budget and sending the
+  generic unresolved notice. Only the project owner can release a wrongly
+  linked live video (`POST /api/studio/publications/:id/release-video`); it
+  unlinks locally, returns the publication to ambiguous, and pauses automatic
+  checks so the sweep cannot immediately re-link the same upload.
 - **21 API/templates:** one-time API tokens are stored only as SHA-256 digests;
   scoped `POST /api/public/projects` and `GET /api/public/projects/:id` work for an
   external client, and revoking the key rejects it. Public keys are strictly
