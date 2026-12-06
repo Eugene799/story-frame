@@ -704,8 +704,8 @@ evidence; they do not close a gate by themselves.
 ## Cross-cutting alignment completed
 
 - The Studio panel now exposes every existing fake slice instead of leaving Team/Review and
-  API-key workflows API-only: **Team & review**, **Developer**, and demo analytics in
-  **Publishing**.
+  API-key workflows API-only: **Team & review**, **Developer**, and publishing analytics
+  (demo or live) in **Publishing**.
 - The project editor has a **Review** tab for comments and exact-fingerprint approval. A new
   `GET /api/studio/projects/:id/approval` returns the current fingerprint and latest approval
   so the browser does not have to reimplement the server's canonical hash.

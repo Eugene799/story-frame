@@ -69,7 +69,7 @@ Node HTTP server (one process, 0.0.0.0:PORT)
 | Resend | `RESEND_API_KEY`, `RESEND_FROM_EMAIL` | Key working; sender missing | Without the sender, invitations create a token but send no email |
 | Stripe | `BILLING_PROVIDER=stripe`, `STRIPE_SECRET_KEY`, `STRIPE_WEBHOOK_SECRET` | Configured (test mode), unverified hosted | A selected provider with a missing credential refuses startup |
 | YouTube Data | `YOUTUBE_DATA_API_KEY`, `YOUTUBE_DISCOVERY_MODE` | Mode absent → demo | Live evidence also needs migrations 41–42 and the service-role ledger |
-| YouTube OAuth | `YOUTUBE_DATA_CLIENT_ID`, `YOUTUBE_DATA_CLIENT_SECRET`, `YOUTUBE_TOKEN_ENCRYPTION_KEY`, `YOUTUBE_OAUTH_FLOW` | Configured, no authorized channel | OAuth plumbing exists; upload/analytics adapters do not |
+| YouTube OAuth | `YOUTUBE_DATA_CLIENT_ID`, `YOUTUBE_DATA_CLIENT_SECRET`, `YOUTUBE_TOKEN_ENCRYPTION_KEY`, `YOUTUBE_OAUTH_FLOW`, `YOUTUBE_PUBLISH_MODE` | Configured, no app-authorized channel | OAuth plumbing, a resumable upload adapter (`server/youtube-publish.ts`), and a YouTube Analytics adapter (`server/youtube-analytics.ts`) exist and are tested against injected transports; live mode still needs an app-authorized channel and approved Data Access |
 
 Exact model IDs are **unresolved until tested**. The only per-family evidence is
 the 2026-11-24 historical table in the application README (five successes,
@@ -121,7 +121,7 @@ Names only. Defaults and bounds are in [`../../.env.example`](../../.env.example
 | Billing | `BILLING_PROVIDER`, `BILLING_WEBHOOK_SECRET`, `STRIPE_SECRET_KEY`, `STRIPE_WEBHOOK_SECRET`, `BILLING_PLANS_JSON` |
 | Long-form | `LONG_FORM_PROVIDER`, `LONG_FORM_MIN_SECONDS` |
 | Jobs | `JOB_LEASE_TTL_MS`, `JOB_ROW_DEADLINE_MS` |
-| Discovery | `YOUTUBE_DATA_API_KEY`, `YOUTUBE_DISCOVERY_MODE`, YouTube OAuth values |
+| Discovery and publishing | `YOUTUBE_DATA_API_KEY`, `YOUTUBE_DISCOVERY_MODE`, `YOUTUBE_PUBLISH_MODE`, YouTube OAuth values |
 
 Twenty-two values are `sync: false` in `render.yaml`; the rest have code
 defaults. `VITE_SUPABASE_*` are build-time and must exist before the first
@@ -172,7 +172,8 @@ so a price change never rewrites history.
 - P8 (real narration) → P10, P18; P12B (real STT) → P12C → P12D.
 - P14 (reconciled spend) → P15 metering and prices.
 - P16B email sender → P17 invitation evidence.
-- P20, P21, P22, D6 → only after their real adapters and environments exist.
+- P20 → after an app-authorized channel (upload and analytics scopes) and approved Data Access; the upload and analytics adapters exist.
+- P21, P22, D6 → only after their remaining environments and acceptance evidence exist.
 
 ## 8. Approval boundaries
 
@@ -181,3 +182,39 @@ calls, live charges, and any change to hosted configuration each need the
 owner's explicit approval, and the live calls stay inside the limits in the
 audit's retest checklist. Model IDs remain unverified until P1 records a reply
 for each family.
+
+## 9. Revision — 2026-12-06
+
+Two code changes moved since the 2026-12-05 plan, and the provider matrix now
+records the upload adapter that the plan understated; no provider contract, cost
+rate, or deployment shape changed.
+
+- **P20 upload (already shipped, now recorded):** `server/youtube-publish.ts` is
+  a real resumable upload adapter, selected only by `YOUTUBE_PUBLISH_MODE=live`
+  with OAuth and video exports configured. Confirmation still requires an exact
+  draft and a finished render.
+- **P20 analytics:** `server/youtube-analytics.ts` reads views, likes, and
+  comments for one video over an inclusive seven-day window with the owner's
+  channel token. It preserves the API's metric names, definitions, and window,
+  refuses a missing or malformed report instead of inventing a value, and never
+  claims causation. A demo publication keeps its labeled demo metrics.
+- **P21B templates:** a template is an owner-scoped, sanitized snapshot with a
+  monotonic `version`; `PUT /api/studio/templates/:id` re-captures it from an
+  editable project and advances the revision. Applying any revision mints new
+  project and scene ids, clears every private asset id, and leaves empty asset
+  slots for the new owner to fill.
+
+**Credential state in this checkout (2026-12-06, names only).** Present: Ollama,
+Supabase URL and service-role key, Deepgram, JSON2Video, the Cloudflare account
+id, Leonardo, EveryPixel, Pexels, Pixabay, ElevenLabs, the Resend key, the Stripe
+secret key, and the YouTube Data API key plus OAuth client id, client secret,
+and token-encryption key. Absent here: the R2 endpoint/bucket/key names, the
+Cloudflare AI token, `RESEND_FROM_EMAIL`, `STRIPE_WEBHOOK_SECRET`,
+`YOUTUBE_PUBLISH_MODE`, `YOUTUBE_OAUTH_FLOW`, and the public Supabase build
+values. Hosted project settings and the Integrations page are the authority; a
+local absence is not evidence that the project lacks a key.
+
+Keys alone cannot make P20 live. The remaining gate is an app-authorized channel
+with the `youtube.upload` and `yt-analytics.readonly` scopes, plus approved Data
+Access for public uploads. Until then the fake publisher and demo analytics
+remain the only reachable paths.
