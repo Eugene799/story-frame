@@ -1725,7 +1725,7 @@ export function createStoryframeServer(options: ServerOptions = {}): Server {
               : undefined),
           notifyPublicationUnresolved:
             resendSettings && publicationNoticeUrl && accountService
-              ? async ({ ownerId, publication }) => {
+              ? async ({ ownerId, publication, reason }) => {
                   const to = await accountService.ownerEmail(ownerId);
                   if (!to) throw new Error("The publication owner has no email address.");
                   await sendPublicationUnresolvedEmail({
@@ -1733,6 +1733,7 @@ export function createStoryframeServer(options: ServerOptions = {}): Server {
                     to,
                     title: publication.title,
                     studioUrl: publicationNoticeUrl,
+                    reason,
                     fetchImpl,
                   });
                 }

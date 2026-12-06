@@ -196,6 +196,84 @@ describe("ambiguous publication sweep", () => {
     expect(reconcile).toHaveBeenCalledTimes(1);
   });
 
+  it.each([
+    ["YOUTUBE_REAUTH_REQUIRED", "reauth"],
+    ["YOUTUBE_NOT_CONNECTED", "connect"],
+    ["PUBLICATION_MULTIPLE_MATCHES", "multiple"],
+  ] as const)(
+    "reports %s to the owner with the right action and no attempt spent",
+    async (code, reason) => {
+      const { store, rows } = fakeStore([publicationRow("row-due")]);
+      const reconcile = vi.fn(async (_row: StudioRow) => {
+        throw new ApiError(409, code, "This failure cannot heal by retrying.");
+      });
+      const notify = vi.fn(
+        async (_input: { ownerId: string; row: StudioRow; reason: string }) => undefined,
+      );
+      const options = { store, reconcile, notify, now: () => NOW };
+
+      const result = await sweepAmbiguousPublications(options);
+
+      expect(result).toEqual({ checked: 1, resolved: 0, retried: 0, notified: 1 });
+      expect(notify).toHaveBeenCalledWith(
+        expect.objectContaining({
+          ownerId: "owner-1",
+          reason,
+          row: expect.objectContaining({ id: "row-due" }),
+        }),
+      );
+      // The row stays ambiguous for a manual reconcile, but the sweep has
+      // recorded why it stopped and spent none of the retry budget.
+      expect(rows[0]!.data.status).toBe("ambiguous");
+      expect(rows[0]!.data.reconcileAttempts).toBe(0);
+      expect(rows[0]!.data.reconcileTerminalReason).toBe(reason);
+      expect(rows[0]!.data.reconcileNextAttemptAt).toBeNull();
+      expect(rows[0]!.data.reconcileNotifiedAt).toBe(new Date(NOW).toISOString());
+
+      const again = await sweepAmbiguousPublications({ ...options, now: () => NOW + 60 * MINUTE });
+      expect(again.checked).toBe(0);
+      expect(reconcile).toHaveBeenCalledTimes(1);
+      expect(notify).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it("retries a terminal notice without checking the channel again", async () => {
+    const { store, rows } = fakeStore([publicationRow("row-due")]);
+    const reconcile = vi.fn(async (_row: StudioRow) => {
+      throw new ApiError(409, "YOUTUBE_REAUTH_REQUIRED", "Connect the channel again.");
+    });
+    const notify = vi.fn<
+      (input: { ownerId: string; row: StudioRow; reason: string }) => Promise<void>
+    >(async () => {
+      throw new Error("Resend is down");
+    });
+    const options = {
+      store,
+      reconcile,
+      notify,
+      now: () => NOW,
+      baseDelayMs: 2 * MINUTE,
+    };
+
+    const first = await sweepAmbiguousPublications(options);
+    expect(first.notified).toBe(0);
+    expect(rows[0]!.data.reconcileAttempts).toBe(0);
+    expect(rows[0]!.data.reconcileTerminalReason).toBe("reauth");
+    expect(rows[0]!.data.reconcileNextAttemptAt).toBe(new Date(NOW + 2 * MINUTE).toISOString());
+
+    notify.mockImplementation(async () => undefined);
+    const second = await sweepAmbiguousPublications({
+      ...options,
+      now: () => NOW + 2 * MINUTE + 1,
+    });
+    expect(second.notified).toBe(1);
+    expect(rows[0]!.data.reconcileNotifiedAt).toBe(
+      new Date(NOW + 2 * MINUTE + 1).toISOString(),
+    );
+    // The second pass only retried the notice; the channel was not checked.
+    expect(reconcile).toHaveBeenCalledTimes(1);
+  });
+
   it("does not consume an attempt while another reconciliation holds the claim", async () => {
     const { store, rows } = fakeStore([publicationRow("row-due")]);
     const reconcile = vi.fn(async (_row: StudioRow) => {

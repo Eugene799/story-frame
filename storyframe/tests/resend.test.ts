@@ -79,6 +79,57 @@ describe("Resend invitation email", () => {
     expect(result.id).toBe("email-unresolved");
   });
 
+  it("names the owner action for each stopped-reconciliation reason", async () => {
+    const subjects: string[] = [];
+    const fetchImpl = vi.fn(async (_url: string, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body));
+      subjects.push(body.subject);
+      expect(body.html).toContain("Episode 4");
+      return new Response(JSON.stringify({ id: "email-notice" }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    });
+
+    for (const reason of ["reauth", "connect", "multiple"] as const) {
+      await sendPublicationUnresolvedEmail({
+        settings: { apiKey: "re_test", from: "notices@example.com" },
+        to: "owner@example.com",
+        title: "Episode 4",
+        studioUrl: "https://storyframe.test/studio",
+        reason,
+        fetchImpl: fetchImpl as typeof fetch,
+      });
+    }
+
+    expect(subjects).toEqual([
+      "Action needed: reconnect YouTube to finish a StoryFrame publication",
+      "Action needed: connect YouTube to finish a StoryFrame publication",
+      "Action needed: choose the right video for a StoryFrame publication",
+    ]);
+    expect(
+      publicationUnresolvedEmailHtml({
+        title: "Episode 4",
+        studioUrl: "https://storyframe.test/studio",
+        reason: "reauth",
+      }),
+    ).toContain("Reconnect the channel");
+    expect(
+      publicationUnresolvedEmailHtml({
+        title: "Episode 4",
+        studioUrl: "https://storyframe.test/studio",
+        reason: "connect",
+      }),
+    ).toContain("Connect the channel");
+    expect(
+      publicationUnresolvedEmailHtml({
+        title: "Episode 4",
+        studioUrl: "https://storyframe.test/studio",
+        reason: "multiple",
+      }),
+    ).toContain("attach the right one");
+  });
+
   it("sends the dunning message with a link back to billing", async () => {
     const fetchImpl = vi.fn(async (_url: string, init?: RequestInit) => {
       const body = JSON.parse(String(init?.body));

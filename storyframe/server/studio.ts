@@ -71,7 +71,7 @@ import type { IdeaDraft, StudioEvidenceMode, StudioProviders } from "./fake-stud
 import { withCorrelationToken } from "./publication-token";
 import { sweepAmbiguousPublications } from "./publication-sweep";
 import { matchesReconcileInput, youTubeVideoId } from "./youtube-reconcile";
-import type { PublicationSweepResult } from "./publication-sweep";
+import type { PublicationNoticeReason, PublicationSweepResult } from "./publication-sweep";
 import type { YouTubeReconcileOutcome } from "./youtube-reconcile";
 
 const SUPPORTED_LANGUAGES = ["es", "fr", "de", "ja"] as const;
@@ -505,6 +505,7 @@ export function createStudioService(input: {
   notifyPublicationUnresolved?: (input: {
     ownerId: string;
     publication: Publication;
+    reason: PublicationNoticeReason;
   }) => Promise<void>;
   now?: () => number;
 }): StudioService {
@@ -2649,6 +2650,7 @@ async function recentIdeaSignatures(
       reconcileAttempts: 0,
       reconcileNextAttemptAt: null,
       reconcileNotifiedAt: null,
+      reconcileTerminalReason: null,
     });
     return publicationFrom(row);
   }
@@ -2758,6 +2760,7 @@ async function recentIdeaSignatures(
         reconcileAttempts: 0,
         reconcileNextAttemptAt: null,
         reconcileNotifiedAt: null,
+        reconcileTerminalReason: null,
       }, row.version);
     } catch (error) {
       if (error instanceof ApiError && error.code === "STUDIO_RECORD_STALE") {
@@ -3017,6 +3020,7 @@ async function recentIdeaSignatures(
           reconcileAttempts: 0,
           reconcileNextAttemptAt: null,
           reconcileNotifiedAt: null,
+          reconcileTerminalReason: null,
         }, claimed.version);
         return { publication: publicationFrom(updated), reconciled: "published" };
       } catch (error) {
@@ -3076,6 +3080,7 @@ async function recentIdeaSignatures(
           reconcileAttempts: 0,
           reconcileNextAttemptAt: null,
           reconcileNotifiedAt: null,
+          reconcileTerminalReason: null,
         }, claimed.version);
         return { publication: publicationFrom(updated), reconciled: "published" };
       } catch (error) {
@@ -3113,6 +3118,7 @@ async function recentIdeaSignatures(
           reconcileAttempts: 0,
           reconcileNextAttemptAt: null,
           reconcileNotifiedAt: null,
+          reconcileTerminalReason: null,
         }, claimed.version);
         return { publication: publicationFrom(updated), reconciled: "not-uploaded" };
       } catch (error) {
@@ -3218,8 +3224,8 @@ async function recentIdeaSignatures(
         return { reconciled: reconciled.reconciled };
       },
       notify: notify
-        ? async ({ ownerId, row }) => {
-            await notify({ ownerId, publication: publicationFrom(row) });
+        ? async ({ ownerId, row, reason }) => {
+            await notify({ ownerId, publication: publicationFrom(row), reason });
           }
         : undefined,
     });
