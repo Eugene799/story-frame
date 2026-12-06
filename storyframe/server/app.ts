@@ -3839,6 +3839,13 @@ export function createStoryframeServer(options: ServerOptions = {}): Server {
         });
         return;
       }
+      if (segments[2] === "release-video" && method === "POST") {
+        sendJson(response, 200, {
+          ok: true,
+          publication: await service.releasePublicationVideo(accessForProject, user.id, segments[1]),
+        });
+        return;
+      }
       if (segments[2] === "analytics" && method === "GET") {
         sendJson(response, 200, { ok: true, analytics: await service.analytics(user.id, segments[1]) });
         return;

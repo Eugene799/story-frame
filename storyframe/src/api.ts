@@ -731,6 +731,19 @@ export async function reconcilePublication(
   );
 }
 
+export async function releasePublicationVideo(
+  accessToken: string,
+  publicationId: string,
+): Promise<Publication> {
+  return (
+    await authorizedJson<{ ok: true; publication: Publication }>(
+      `/api/studio/publications/${encodeURIComponent(publicationId)}/release-video`,
+      accessToken,
+      { method: "POST" },
+    )
+  ).publication;
+}
+
 export async function listPublicationCandidates(
   accessToken: string,
   publicationId: string,

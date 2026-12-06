@@ -707,6 +707,107 @@ describe("YouTube publication confirmation", () => {
     expect(publications.find((item) => item.id === second.id)?.status).toBe("ambiguous");
   });
 
+  it("lets the owner release a mistakenly linked video for the right publication", async () => {
+    let renderRevision = 1;
+    const captured: StudioPublishInput[] = [];
+    await liveApp({
+      captured,
+      failures: [
+        new ApiError(502, "PUBLICATION_AMBIGUOUS", "YouTube did not confirm the upload."),
+        new ApiError(502, "PUBLICATION_AMBIGUOUS", "YouTube did not confirm the upload."),
+      ],
+      reconcile: async () => ({ status: "not-found" }),
+      recentUploads: async () => [
+        {
+          postId: "vid-reasign",
+          title: "The intended upload",
+          description: captured[0]!.description,
+          publishedAt: "2026-12-05T12:01:00.000Z",
+          url: "https://www.youtube.com/watch?v=vid-reasign",
+        },
+      ],
+      records: (projectId) => [
+        render(projectId, "render-ready", renderRevision, "ready", "2026-12-01T12:00:00.000Z"),
+      ],
+    });
+
+    const account = await connectAccount(app);
+    const wrongProject = await createProject(app);
+    renderRevision = wrongProject.version;
+    const wrong = await draftPublication(app, wrongProject.id, account.id);
+    expect((await confirm(app, wrong)).status).toBe(502);
+    expect((await reconcile(app, wrong, { videoId: "vid-reasign" })).status).toBe(200);
+
+    const rightProject = await createProject(app);
+    renderRevision = rightProject.version;
+    const right = await draftPublication(app, rightProject.id, account.id);
+    expect((await confirm(app, right)).status).toBe(502);
+    const blocked = await reconcile(app, right, { videoId: "vid-reasign" });
+    expect(blocked.status).toBe(409);
+    expect(((await blocked.json()) as { error: { code: string } }).error.code).toBe(
+      "PUBLICATION_VIDEO_ALREADY_LINKED",
+    );
+
+    // A workspace editor can see the row but cannot release the owner's link.
+    const invite = await apiRequest(app.url, "/api/studio/team/invitations", {
+      method: "POST",
+      body: JSON.stringify({ email: USER_B.email, role: "editor" }),
+    });
+    expect(invite.status).toBe(201);
+    const invitation = ((await invite.json()) as { member: TeamMember & { inviteToken: string } })
+      .member;
+    const accepted = await apiRequest(
+      app.url,
+      "/api/studio/team/accept",
+      { method: "POST", body: JSON.stringify({ token: invitation.inviteToken }) },
+      USER_B.token,
+    );
+    expect(accepted.status).toBe(200);
+    const denied = await apiRequest(
+      app.url,
+      `/api/studio/publications/${wrong.id}/release-video`,
+      { method: "POST" },
+      USER_B.token,
+    );
+    expect(denied.status).toBe(403);
+    expect(((await denied.json()) as { error: { code: string } }).error.code).toBe(
+      "PUBLICATION_OWNER_RELEASE_REQUIRED",
+    );
+
+    // The owner releases it; the wrong publication becomes ambiguous, not a draft.
+    const released = await apiRequest(
+      app.url,
+      `/api/studio/publications/${wrong.id}/release-video`,
+      { method: "POST" },
+    );
+    expect(released.status).toBe(200);
+    const releasedPublication = ((await released.json()) as { publication: Publication })
+      .publication;
+    expect(releasedPublication).toMatchObject({
+      status: "ambiguous",
+      providerPostId: null,
+      providerUrl: null,
+      confirmedAt: null,
+      reconcileAttempts: 0,
+      reconcileNextAttemptAt: null,
+      reconcileNotifiedAt: null,
+    });
+
+    // The right publication can now claim the same video.
+    const claimed = await reconcile(app, right, { videoId: "vid-reasign" });
+    expect(claimed.status).toBe(200);
+    expect(((await claimed.json()) as { publication: Publication }).publication).toMatchObject({
+      status: "published",
+      providerPostId: "vid-reasign",
+      providerUrl: "https://www.youtube.com/watch?v=vid-reasign",
+    });
+
+    const listed = await apiRequest(app.url, "/api/studio/publications");
+    const { publications } = (await listed.json()) as { publications: Publication[] };
+    expect(publications.find((item) => item.id === wrong.id)?.status).toBe("ambiguous");
+    expect(publications.find((item) => item.id === right.id)?.status).toBe("published");
+  });
+
   it("keeps one video linked when two attaches race", async () => {
     let renderRevision = 1;
     const captured: StudioPublishInput[] = [];

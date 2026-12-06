@@ -35,6 +35,7 @@ const apiMocks = vi.hoisted(() => ({
   listPublications: vi.fn(),
   listPublicationCandidates: vi.fn(),
   reconcilePublication: vi.fn(),
+  releasePublicationVideo: vi.fn(),
   getPublicationAnalytics: vi.fn(),
   getYouTubeConnectionStatus: vi.fn(),
   startYouTubeConnection: vi.fn(),
@@ -627,6 +628,40 @@ describe("StudioPanel fake expansion", () => {
     expect(await screen.findByRole("button", { name: "Load demo analytics" })).toBeTruthy();
     expect(screen.queryByRole("button", { name: "Reconcile with YouTube" })).toBeNull();
     expect(screen.queryByText(/Automatic checks:/)).toBeNull();
+  });
+
+  it("releases a mistakenly linked live video only after confirmation", async () => {
+    const linked: Publication = {
+      ...PUBLICATION,
+      status: "published",
+      demo: false,
+      providerPostId: "yt_wrong",
+      providerUrl: "https://www.youtube.com/watch?v=yt_wrong",
+      confirmedAt: NOW,
+    };
+    const released: Publication = {
+      ...linked,
+      status: "ambiguous",
+      providerPostId: null,
+      providerUrl: null,
+      confirmedAt: null,
+    };
+    apiMocks.listPublications.mockResolvedValue([linked]);
+    apiMocks.releasePublicationVideo.mockResolvedValue(released);
+
+    render(<StudioPanel getAccessToken={async () => "token"} />);
+    await screen.findByText("The three-minute coffee ritual");
+    fireEvent.click(screen.getByRole("tab", { name: "Publishing" }));
+
+    fireEvent.click(await screen.findByRole("button", { name: "Release linked video" }));
+    expect(apiMocks.releasePublicationVideo).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByRole("button", { name: "Confirm release" }));
+    await waitFor(() =>
+      expect(apiMocks.releasePublicationVideo).toHaveBeenCalledWith("token", linked.id),
+    );
+    expect(await screen.findByText(/Linked video released/)).toBeTruthy();
+    expect(await screen.findByRole("button", { name: "Reconcile with YouTube" })).toBeTruthy();
   });
 
   it("shows when automatic reconciliation stopped and notified the owner", async () => {

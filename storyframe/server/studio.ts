@@ -453,6 +453,12 @@ export interface StudioService {
     actorId: string,
     id: string,
   ): Promise<PublicationCandidate[]>;
+  /** Unlinks a mistakenly attached live video so the intended publication can claim it. */
+  releasePublicationVideo(
+    accessForProject: ProjectAccessResolver,
+    actorId: string,
+    id: string,
+  ): Promise<Publication>;
   /** Auto-reconciles due ambiguous publications and notices expiries. */
   sweepPublications(limit?: number): Promise<PublicationSweepResult>;
   analytics(ownerId: string, id: string): Promise<AnalyticsObservation[]>;
@@ -3182,6 +3188,81 @@ async function recentIdeaSignatures(
     );
   }
 
+  /**
+   * A wrongly attached video can only be corrected by its owner: unlinking
+   * returns the publication to ambiguous (never draft) so a retry cannot
+   * duplicate the upload, and frees the unique video key for the right
+   * publication. The YouTube video itself is untouched.
+   */
+  async function releasePublicationVideo(
+    accessForProject: ProjectAccessResolver,
+    actorId: string,
+    id: string,
+  ): Promise<Publication> {
+    const found = await findPublication(actorId, id);
+    if (!found) {
+      throw new ApiError(404, "PUBLICATION_NOT_FOUND", "No publication with that id belongs to this account.");
+    }
+    const { row, ownerId } = found;
+    const projectId = String(row.data.projectId);
+    const access = await accessForProject(projectId);
+    access.require("edit");
+    await input.projects.get(access.ownerId, projectId);
+    if (access.role !== "owner") {
+      throw new ApiError(
+        403,
+        "PUBLICATION_OWNER_RELEASE_REQUIRED",
+        "Only the project owner can release a linked video.",
+      );
+    }
+    if (row.data.status !== "published" || typeof row.data.providerPostId !== "string") {
+      throw new ApiError(
+        409,
+        "PUBLICATION_VIDEO_NOT_LINKED",
+        "Only a publication with a linked video can release it.",
+      );
+    }
+    if (row.data.demo !== false) {
+      throw new ApiError(
+        409,
+        "PUBLICATION_VIDEO_NOT_LIVE",
+        "Only a live YouTube publication can release its video.",
+      );
+    }
+    const attemptedAt =
+      typeof row.data.confirmedAt === "string"
+        ? row.data.confirmedAt
+        : new Date(now()).toISOString();
+    try {
+      const updated = await input.store.update(ownerId, "publication", row.id, {
+        ...row.data,
+        status: "ambiguous",
+        providerPostId: null,
+        providerUrl: null,
+        confirmedAt: null,
+        publishClaimId: null,
+        publishClaimExpiresAt: null,
+        publishAttemptedAt: attemptedAt,
+        reconcileClaimId: null,
+        reconcileClaimExpiresAt: null,
+        reconcileAttempts: 0,
+        reconcileNextAttemptAt: null,
+        reconcileNotifiedAt: null,
+        reconcileTerminalReason: null,
+      }, row.version);
+      return publicationFrom(updated);
+    } catch (error) {
+      if (error instanceof ApiError && error.code === "STUDIO_RECORD_STALE") {
+        throw new ApiError(
+          409,
+          "PUBLICATION_RELEASE_CONFLICT",
+          "The publication changed while releasing its video; try again.",
+        );
+      }
+      throw error;
+    }
+  }
+
   async function publicationCandidates(
     accessForProject: ProjectAccessResolver,
     actorId: string,
@@ -3616,6 +3697,7 @@ async function recentIdeaSignatures(
     confirmPublication,
     reconcilePublication,
     publicationCandidates,
+    releasePublicationVideo,
     sweepPublications,
     analytics,
 

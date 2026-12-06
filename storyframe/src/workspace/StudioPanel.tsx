@@ -60,6 +60,7 @@ import {
   putDiscoveryPreferences,
   reconcilePublication,
   refreshDiscovery,
+  releasePublicationVideo,
   replaceDiscoveryIdea,
   revokeApiKey,
   revokeTeamMember,
@@ -321,6 +322,8 @@ export function StudioPanel({
     items: PublicationCandidate[];
   } | null>(null);
   const [candidateBusyId, setCandidateBusyId] = useState<string | null>(null);
+  const [releaseBusyId, setReleaseBusyId] = useState<string | null>(null);
+  const [releaseConfirmId, setReleaseConfirmId] = useState<string | null>(null);
   const [videoPick, setVideoPick] = useState("");
   const [analytics, setAnalytics] = useState<{
     publication: Publication;
@@ -967,6 +970,28 @@ export function StudioPanel({
       }
     } finally {
       setReconciliationBusyId(null);
+    }
+  }
+
+  async function releaseLinkedVideo(item: Publication) {
+    if (releaseBusyId) return;
+    setReleaseBusyId(item.id);
+    setError(null);
+    setNotice(null);
+    try {
+      const released = await releasePublicationVideo(await getAccessToken(), item.id);
+      setPublication((current) => (current?.id === released.id ? released : current));
+      setPublications((current) =>
+        current.map((entry) => (entry.id === released.id ? released : entry)),
+      );
+      setReleaseConfirmId(null);
+      setNotice(
+        "Linked video released. The publication is ambiguous again, and the intended publication can now claim that video.",
+      );
+    } catch (cause) {
+      setError(toError(cause));
+    } finally {
+      setReleaseBusyId(null);
     }
   }
 
@@ -2078,6 +2103,43 @@ export function StudioPanel({
                     >
                       Load demo analytics
                     </button>
+                  )}
+                  {item.status === "published" && !item.demo && (
+                    <>
+                      {releaseConfirmId === item.id ? (
+                        <>
+                          <button
+                            type="button"
+                            className="button-secondary button-small"
+                            onClick={() => void releaseLinkedVideo(item)}
+                            disabled={busy || releaseBusyId !== null}
+                          >
+                            {releaseBusyId === item.id ? "Releasing..." : "Confirm release"}
+                          </button>
+                          <button
+                            type="button"
+                            className="button-secondary button-small"
+                            onClick={() => setReleaseConfirmId(null)}
+                            disabled={releaseBusyId !== null}
+                          >
+                            Cancel
+                          </button>
+                        </>
+                      ) : (
+                        <button
+                          type="button"
+                          className="button-secondary button-small"
+                          onClick={() => setReleaseConfirmId(item.id)}
+                          disabled={busy || releaseBusyId !== null}
+                        >
+                          Release linked video
+                        </button>
+                      )}
+                      <p className="hint">
+                        Owner only. Unlinks the video locally so the intended publication can claim it; the
+                        YouTube video itself is unchanged.
+                      </p>
+                    </>
                   )}
                 </article>
               ))}
