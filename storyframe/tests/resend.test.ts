@@ -91,7 +91,7 @@ describe("Resend invitation email", () => {
       });
     });
 
-    for (const reason of ["reauth", "connect", "multiple"] as const) {
+    for (const reason of ["reauth", "connect", "channel-changed", "multiple"] as const) {
       await sendPublicationUnresolvedEmail({
         settings: { apiKey: "re_test", from: "notices@example.com" },
         to: "owner@example.com",
@@ -105,6 +105,7 @@ describe("Resend invitation email", () => {
     expect(subjects).toEqual([
       "Action needed: reconnect YouTube to finish a StoryFrame publication",
       "Action needed: connect YouTube to finish a StoryFrame publication",
+      "Action needed: reconnect the YouTube channel used for a StoryFrame publication",
       "Action needed: choose the right video for a StoryFrame publication",
     ]);
     expect(
@@ -121,6 +122,13 @@ describe("Resend invitation email", () => {
         reason: "connect",
       }),
     ).toContain("Connect the channel");
+    expect(
+      publicationUnresolvedEmailHtml({
+        title: "Episode 4",
+        studioUrl: "https://storyframe.test/studio",
+        reason: "channel-changed",
+      }),
+    ).toContain("Reconnect the channel that received this upload");
     expect(
       publicationUnresolvedEmailHtml({
         title: "Episode 4",

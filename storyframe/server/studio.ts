@@ -339,9 +339,16 @@ export interface BackupMediaAdapter {
   ): Promise<string>;
 }
 
+export interface StudioPublicationChannel {
+  id: string;
+  title: string;
+}
+
 export interface StudioPublicationDeps {
   videoExports: Pick<VideoExportService, "list" | "playback">;
   accessToken(ownerId: string): Promise<string>;
+  /** The channel the current token belongs to; reconcile refuses another one. */
+  channel(ownerId: string): Promise<StudioPublicationChannel>;
 }
 
 export interface PublicationReconciliation {
@@ -2631,6 +2638,8 @@ async function recentIdeaSignatures(
       // Minted at confirm, once per upload attempt, so a retry after an
       // ambiguous failure cannot share its marker with the earlier upload.
       correlationToken: null,
+      channelId: null,
+      channelTitle: null,
       title: text(body.title, "title", 100),
       description: optionalText(body.description, "description", 5000),
       visibility: oneOf(body.visibility, "visibility", ["private", "unlisted", "public"] as const),
@@ -2717,6 +2726,7 @@ async function recentIdeaSignatures(
     const live = input.providers.publishMode === "youtube";
     let videoUrl: string | null = null;
     let accessToken: string | null = null;
+    let channel: StudioPublicationChannel | null = null;
     if (live) {
       if (!input.publication) {
         throw new ApiError(503, "PUBLISHING_NOT_CONFIGURED", "Live YouTube publishing is not configured.");
@@ -2727,6 +2737,9 @@ async function recentIdeaSignatures(
       if (!accessToken.trim()) {
         throw new ApiError(409, "YOUTUBE_NOT_CONNECTED", "Connect a YouTube channel before publishing.");
       }
+      // Record the channel this attempt uploads to. A later reconnect must not
+      // redirect reconciliation to a different channel's uploads.
+      channel = await input.publication.channel(access.ownerId);
       const { exports } = await input.publication.videoExports.list(access.ownerId, projectId);
       const projectVersion = Number(row.data.projectVersion);
       const ready = exports.filter((item) => item.status === "ready");
@@ -2756,6 +2769,8 @@ async function recentIdeaSignatures(
         publishClaimExpiresAt: new Date(now() + PUBLICATION_CLAIM_MS).toISOString(),
         publishAttemptedAt: new Date(now()).toISOString(),
         correlationToken: randomUUID(),
+        channelId: channel?.id ?? null,
+        channelTitle: channel?.title ?? null,
         // A fresh attempt starts its own automatic reconciliation budget.
         reconcileAttempts: 0,
         reconcileNextAttemptAt: null,
@@ -2972,6 +2987,32 @@ async function recentIdeaSignatures(
       }, claimed.version).catch(() => undefined);
     };
 
+    // Reconcile against the channel this attempt uploaded to, not whatever
+    // channel the owner has connected now: another channel's uploads would
+    // produce a false not-found or a false multiple match.
+    let accessToken: string;
+    let channel: StudioPublicationChannel;
+    try {
+      accessToken = await input.publication.accessToken(access.ownerId);
+      if (!accessToken.trim()) {
+        throw new ApiError(409, "YOUTUBE_NOT_CONNECTED", "Connect a YouTube channel before reconciling.");
+      }
+      channel = await input.publication.channel(access.ownerId);
+    } catch (error) {
+      await releaseClaim();
+      throw error;
+    }
+    const recordedChannelId =
+      typeof claimed.data.channelId === "string" ? claimed.data.channelId : null;
+    if (recordedChannelId && channel.id !== recordedChannelId) {
+      await releaseClaim();
+      throw new ApiError(
+        409,
+        "YOUTUBE_CHANNEL_CHANGED",
+        "The connected YouTube channel is not the one that received this upload; reconnect that channel before reconciling.",
+      );
+    }
+
     // A chosen video is positive evidence: it must be one of the channel's
     // recent uploads, and one video may be attached to only one publication.
     if (chosenVideoId) {
@@ -2986,10 +3027,6 @@ async function recentIdeaSignatures(
       }
       let uploads;
       try {
-        const accessToken = await input.publication.accessToken(access.ownerId);
-        if (!accessToken.trim()) {
-          throw new ApiError(409, "YOUTUBE_NOT_CONNECTED", "Connect a YouTube channel before reconciling.");
-        }
         uploads = await recent({ accessToken });
       } catch (error) {
         await releaseClaim();
@@ -3045,10 +3082,6 @@ async function recentIdeaSignatures(
 
     let outcome: YouTubeReconcileOutcome;
     try {
-      const accessToken = await input.publication.accessToken(access.ownerId);
-      if (!accessToken.trim()) {
-        throw new ApiError(409, "YOUTUBE_NOT_CONNECTED", "Connect a YouTube channel before reconciling.");
-      }
       outcome = await input.providers.reconcile({
         accessToken,
         title: String(row.data.title),
@@ -3177,6 +3210,16 @@ async function recentIdeaSignatures(
     const accessToken = await input.publication.accessToken(access.ownerId);
     if (!accessToken.trim()) {
       throw new ApiError(409, "YOUTUBE_NOT_CONNECTED", "Connect a YouTube channel before reconciling.");
+    }
+    const channel = await input.publication.channel(access.ownerId);
+    const recordedChannelId =
+      typeof row.data.channelId === "string" ? row.data.channelId : null;
+    if (recordedChannelId && channel.id !== recordedChannelId) {
+      throw new ApiError(
+        409,
+        "YOUTUBE_CHANNEL_CHANGED",
+        "The connected YouTube channel is not the one that received this upload; reconnect that channel before reconciling.",
+      );
     }
     const matchInput = {
       accessToken,

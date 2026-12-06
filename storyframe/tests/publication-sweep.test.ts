@@ -199,6 +199,7 @@ describe("ambiguous publication sweep", () => {
   it.each([
     ["YOUTUBE_REAUTH_REQUIRED", "reauth"],
     ["YOUTUBE_NOT_CONNECTED", "connect"],
+    ["YOUTUBE_CHANNEL_CHANGED", "channel-changed"],
     ["PUBLICATION_MULTIPLE_MATCHES", "multiple"],
   ] as const)(
     "reports %s to the owner with the right action and no attempt spent",
