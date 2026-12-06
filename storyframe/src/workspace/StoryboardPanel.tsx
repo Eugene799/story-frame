@@ -47,6 +47,10 @@ export function StoryboardPanel({ scenes, targetDurationSeconds, onChange }: Sto
           const fingerprint = sceneFingerprint(scene);
           const approvedCurrent = scene.approved && scene.approvedFingerprint === fingerprint;
           const stale = scene.approved && !approvedCurrent;
+          const placeholderRemaining = Math.max(
+            0,
+            (scene.placeholderAssetCount ?? 0) - scene.assetIds.length,
+          );
 
           return (
             <article className="storyboard-card" key={scene.id} aria-label={`Storyboard card ${index + 1}`}>
@@ -129,8 +133,14 @@ export function StoryboardPanel({ scenes, targetDurationSeconds, onChange }: Sto
 
               <p className="hint">
                 {scene.assetIds.length === 0
-                  ? "No media attached."
-                  : `${scene.assetIds.length} media asset${scene.assetIds.length === 1 ? "" : "s"} attached.`}
+                  ? placeholderRemaining > 0
+                    ? `No media attached. Template placeholder: ${placeholderRemaining} media slot${placeholderRemaining === 1 ? "" : "s"} to fill.`
+                    : "No media attached."
+                  : `${scene.assetIds.length} media asset${scene.assetIds.length === 1 ? "" : "s"} attached.${
+                      placeholderRemaining > 0
+                        ? ` ${placeholderRemaining} template media slot${placeholderRemaining === 1 ? " is" : "s are"} still empty.`
+                        : ""
+                    }`}
               </p>
 
               <div className="approval">

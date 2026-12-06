@@ -3637,20 +3637,33 @@ async function recentIdeaSignatures(
 
   /**
    * Clears every private reference while recording the explicit asset slots the
-   * new project must fill. Scene ids are minted here, so each slot points at the
-   * stored template's scene, never at the source project's scene.
+   * new project must fill. A scene keeps its own placeholder count when it has
+   * no attached media, and a template's stored slots are the fallback for rows
+   * captured before scene counts existed. Scene ids are minted here, so each
+   * slot points at the stored template's scene, never at the source project's.
    */
-  function sanitizeDocument(document: ProjectDocumentV2): SanitizedTemplate {
+  function sanitizeDocument(
+    document: ProjectDocumentV2,
+    priorSlots: StudioTemplateAssetSlot[] = [],
+  ): SanitizedTemplate {
     const copy = JSON.parse(JSON.stringify(document)) as ProjectDocumentV2;
+    const inherited = new Map<string, number>();
+    for (const slot of priorSlots) {
+      inherited.set(slot.sceneId, (inherited.get(slot.sceneId) ?? 0) + slot.count);
+    }
     const placeholderAssetSlots: StudioTemplateAssetSlot[] = [];
     for (const scene of copy.scenes) {
+      const sourceId = scene.id;
       const count = scene.assetIds.length;
+      const required = count > 0 ? count : (scene.placeholderAssetCount ?? inherited.get(sourceId) ?? 0);
       scene.assetIds = [];
       scene.approved = false;
       scene.approvedFingerprint = null;
+      if (required > 0) scene.placeholderAssetCount = required;
+      else delete scene.placeholderAssetCount;
       scene.id = `scene-${randomUUID()}`;
-      if (count > 0) {
-        placeholderAssetSlots.push({ sceneId: scene.id, sceneHeading: scene.heading, count });
+      if (required > 0) {
+        placeholderAssetSlots.push({ sceneId: scene.id, sceneHeading: scene.heading, count: required });
       }
     }
     delete copy.productAd;
@@ -3714,7 +3727,10 @@ async function recentIdeaSignatures(
   async function applyTemplate(ownerId: string, id: string): Promise<ProjectRecord> {
     const row = await input.store.get(ownerId, "template", id);
     if (!row) throw new ApiError(404, "TEMPLATE_NOT_FOUND", "No template with that id belongs to this account.");
-    const { document } = sanitizeDocument(row.data.document as unknown as ProjectDocumentV2);
+    const { document } = sanitizeDocument(
+      row.data.document as unknown as ProjectDocumentV2,
+      templateAssetSlots(row.data.placeholderAssetSlots),
+    );
     return input.projects.create(ownerId, {
       projectType: row.data.projectType as ProjectType,
       title: `${String(row.data.name)} copy`.slice(0, 120),

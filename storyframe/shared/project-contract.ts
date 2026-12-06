@@ -74,6 +74,12 @@ export interface ProjectScene {
   /** Fingerprint of the exact content that was approved. Null when not approved. */
   approvedFingerprint: string | null;
   locks: SceneLocks;
+  /**
+   * Media slots this scene still needs because it was applied from a sanitized
+   * template. Absent on ordinary scenes and on templates captured before slots
+   * existed; a normal project save preserves it.
+   */
+  placeholderAssetCount?: number;
 }
 
 /** Optional Phase 10 notes that must survive script and storyboard changes. */

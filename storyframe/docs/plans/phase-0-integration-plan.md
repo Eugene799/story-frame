@@ -202,8 +202,11 @@ rate, or deployment shape changed.
   monotonic `version`; `PUT /api/studio/templates/:id` re-captures it from an
   editable project and advances the revision. A capture records an explicit
   placeholder asset slot for every removed reference (scene id, heading, and
-  count), so the applied project knows which empty media slots to fill. Applying
-  any revision mints new project and scene ids and keeps no private asset id.
+  count). An applied project carries the count on each scene as
+  `placeholderAssetCount`, so Storyboard and Preview show the media slots a scene
+  still needs; the optional field survives project saves and is absent on legacy
+  templates. Applying any revision mints new project and scene ids and keeps no
+  private asset id.
 
 **Credential state in this checkout (2026-12-06, names only).** Present: Ollama,
 Supabase URL and service-role key, Deepgram, JSON2Video, the Cloudflare account
