@@ -399,6 +399,61 @@ describe("YouTube publication confirmation", () => {
     expect(calls.tokenOwnerIds).toHaveLength(1);
   });
 
+  it("runs one reconciliation at a time", async () => {
+    let clock = Date.parse("2026-12-05T12:00:00.000Z");
+    let renderRevision = 1;
+    const captured: StudioPublishInput[] = [];
+    let entered!: () => void;
+    const started = new Promise<void>((resolve) => {
+      entered = resolve;
+    });
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const calls = await liveApp({
+      captured,
+      now: () => clock,
+      failures: [new ApiError(502, "PUBLICATION_AMBIGUOUS", "YouTube did not confirm the upload.")],
+      reconcile: async () => {
+        entered();
+        await gate;
+        return { status: "not-found" };
+      },
+      records: (projectId) => [
+        render(projectId, "render-ready", renderRevision, "ready", "2026-12-01T12:00:00.000Z"),
+      ],
+    });
+
+    const project = await createProject(app);
+    renderRevision = project.version;
+    const account = await connectAccount(app);
+    const publication = await draftPublication(app, project.id, account.id);
+    expect((await confirm(app, publication)).status).toBe(502);
+    clock += 61_000;
+
+    const first = reconcile(app, publication);
+    await started;
+    const second = await reconcile(app, publication);
+    expect(second.status).toBe(409);
+    expect(((await second.json()) as { error: { code: string } }).error.code).toBe(
+      "PUBLICATION_RECONCILIATION_IN_PROGRESS",
+    );
+
+    release();
+    const firstResponse = await first;
+    expect(firstResponse.status).toBe(409);
+    expect(((await firstResponse.json()) as { error: { code: string } }).error.code).toBe(
+      "PUBLICATION_AMBIGUOUS",
+    );
+    expect(calls.reconciled).toHaveLength(1);
+
+    // The failed lookup released the claim, so a later attempt runs again.
+    const later = await reconcile(app, publication);
+    expect(later.status).toBe(409);
+    expect(calls.reconciled).toHaveLength(2);
+  });
+
   it("waits out the grace period, then resolves a matching upload", async () => {
     let clock = Date.parse("2026-12-05T12:00:00.000Z");
     let renderRevision = 1;

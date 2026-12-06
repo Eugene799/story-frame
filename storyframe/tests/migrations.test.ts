@@ -13,6 +13,8 @@ const BILLING_ORPHANED_MIGRATION =
 const BILLING_LIVEMODE_MIGRATION = "20261130130000_add_billing_livemode.sql";
 const YOUTUBE_QUOTA_MIGRATION = "20261201120000_add_youtube_quota_ledger.sql";
 const YOUTUBE_ACCOUNT_MIGRATION = "20261201130000_add_youtube_account_ledger.sql";
+const WORKSPACE_PUBLICATION_BACKFILL =
+  "20261206090000_backfill_workspace_publications.sql";
 
 const USER_A = "11111111-1111-4111-8111-111111111111";
 const USER_B = "22222222-2222-4222-8222-222222222222";
@@ -114,7 +116,7 @@ describe("migration discovery", () => {
 
 describe("studio migration upgrade path", () => {
   it(
-    "applies migrations 36 through 42 over rows seeded at migration 35",
+    "applies migrations 36 through 43 over rows seeded at migration 35",
     async () => {
       const migrations = listMigrations();
       const studioAt = migrations.indexOf(STUDIO_MIGRATION);
@@ -534,6 +536,12 @@ describe("studio migration upgrade path", () => {
         expect(await releaseRefresh(USER_B)).toBe(true);
         expect(await reserveRefresh(USER_B)).toBe(true);
 
+        // Migration 43 backfills legacy member-owned publications. The rows
+        // seeded here have no accepted membership, so nothing moves.
+        const backfillMigration = upgradeMigrations.shift()!;
+        await db.exec(readFileSync(join(MIGRATIONS_DIR, backfillMigration), "utf8"));
+        expect(backfillMigration).toBe(WORKSPACE_PUBLICATION_BACKFILL);
+
         expect(upgradeMigrations).toEqual([]);
         expect(await count(db, "studio_records", "true")).toBe(3);
 
@@ -645,6 +653,113 @@ describe("studio migration upgrade path", () => {
         ).toEqual([{ project_id: null }]);
         expect(await count(db, "billing_subscriptions", "provider_subscription_id = 'sub_upgrade'")).toBe(1);
         expect(await count(db, "profiles", "owner_id = $1", [USER_A])).toBe(1);
+      } finally {
+        await db.close();
+      }
+    },
+    120_000,
+  );
+});
+
+describe("workspace publication backfill", () => {
+  it(
+    "moves member-owned publications to their workspace owner",
+    async () => {
+      const BACKFILL = "20261206090000_backfill_workspace_publications.sql";
+      const migrations = listMigrations();
+      expect(migrations.at(-1)).toBe(BACKFILL);
+
+      const OWNER = USER_A;
+      const MEMBER = USER_B;
+      const REVOKED = "88888888-8888-4888-8888-888888888888";
+      const MEMBER_ROW = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+      const MEMBERSHIP_ROW = "12121212-1212-4212-8212-121212121212";
+      const REVOKED_ROW = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+      const REVOKED_MEMBERSHIP_ROW = "13131313-1313-4313-8313-131313131313";
+      const PUB_MEMBER = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
+      const PUB_OWNER = "dddddddd-dddd-4ddd-8ddd-dddddddddddd";
+      const PUB_REVOKED = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee";
+
+      const db = new PGlite();
+      try {
+        await db.exec(`
+          create role anon nologin;
+          create role authenticated nologin;
+          create role service_role nologin bypassrls;
+          create schema auth;
+          create table auth.users (id uuid primary key);
+          create function auth.uid() returns uuid language sql stable
+            as $$ select nullif(current_setting('request.jwt.claim.sub', true), '')::uuid $$;
+          grant usage on schema auth to anon, authenticated, service_role;
+          insert into auth.users (id) values
+            ('${OWNER}'), ('${MEMBER}'), ('${REVOKED}');
+        `);
+
+        for (const name of migrations.slice(0, -1)) {
+          await db.exec(readFileSync(join(MIGRATIONS_DIR, name), "utf8"));
+        }
+
+        await db.query(
+          `insert into public.studio_records (id, owner_id, kind, record_key, data)
+           values
+             ($1, $2, 'team_member', 'member-row', $3::jsonb),
+             ($4, $5, 'workspace_member', $1, $6::jsonb),
+             ($7, $2, 'team_member', 'revoked-row', $8::jsonb),
+             ($9, $10, 'workspace_member', $7, $11::jsonb),
+             ($12, $5, 'publication', 'pub-member', $13::jsonb),
+             ($14, $2, 'publication', 'pub-owner', $15::jsonb),
+             ($16, $10, 'publication', 'pub-revoked', $17::jsonb)`,
+          [
+            MEMBER_ROW,
+            OWNER,
+            JSON.stringify({ userId: MEMBER, email: "member@example.com", status: "active", role: "editor" }),
+            MEMBERSHIP_ROW,
+            MEMBER,
+            JSON.stringify({ workspaceOwnerId: OWNER, memberId: MEMBER_ROW, role: "editor" }),
+            REVOKED_ROW,
+            JSON.stringify({ userId: REVOKED, email: "revoked@example.com", status: "revoked", role: "editor" }),
+            REVOKED_MEMBERSHIP_ROW,
+            REVOKED,
+            JSON.stringify({ workspaceOwnerId: OWNER, memberId: REVOKED_ROW, role: "editor" }),
+            PUB_MEMBER,
+            JSON.stringify({ projectId: PROJECT_A, accountId: "acct-member", status: "ambiguous" }),
+            PUB_OWNER,
+            JSON.stringify({ projectId: PROJECT_A, accountId: "acct-owner", status: "draft" }),
+            PUB_REVOKED,
+            JSON.stringify({ projectId: PROJECT_A, accountId: "acct-revoked", status: "ambiguous" }),
+          ],
+        );
+
+        await db.exec(readFileSync(join(MIGRATIONS_DIR, BACKFILL), "utf8"));
+
+        const moved = await db.query<{ owner_id: string; created_by: string | null }>(
+          `select owner_id::text as owner_id, data->>'createdBy' as created_by
+             from public.studio_records where id = $1`,
+          [PUB_MEMBER],
+        );
+        expect(moved.rows[0]).toEqual({ owner_id: OWNER, created_by: MEMBER });
+
+        // The owner's own rows and revoked memberships are left alone.
+        const own = await db.query<{ owner_id: string; created_by: string | null }>(
+          `select owner_id::text as owner_id, data->>'createdBy' as created_by
+             from public.studio_records where id = $1`,
+          [PUB_OWNER],
+        );
+        expect(own.rows[0]).toEqual({ owner_id: OWNER, created_by: null });
+
+        const revoked = await db.query<{ owner_id: string; created_by: string | null }>(
+          `select owner_id::text as owner_id, data->>'createdBy' as created_by
+             from public.studio_records where id = $1`,
+          [PUB_REVOKED],
+        );
+        expect(revoked.rows[0]).toEqual({ owner_id: REVOKED, created_by: null });
+
+        // The move keeps every other publication field intact.
+        const data = await db.query<{ data: Record<string, unknown> }>(
+          "select data from public.studio_records where id = $1",
+          [PUB_MEMBER],
+        );
+        expect(data.rows[0].data).toMatchObject({ accountId: "acct-member", status: "ambiguous" });
       } finally {
         await db.close();
       }
