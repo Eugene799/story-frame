@@ -200,9 +200,10 @@ rate, or deployment shape changed.
   claims causation. A demo publication keeps its labeled demo metrics.
 - **P21B templates:** a template is an owner-scoped, sanitized snapshot with a
   monotonic `version`; `PUT /api/studio/templates/:id` re-captures it from an
-  editable project and advances the revision. Applying any revision mints new
-  project and scene ids, clears every private asset id, and leaves empty asset
-  slots for the new owner to fill.
+  editable project and advances the revision. A capture records an explicit
+  placeholder asset slot for every removed reference (scene id, heading, and
+  count), so the applied project knows which empty media slots to fill. Applying
+  any revision mints new project and scene ids and keeps no private asset id.
 
 **Credential state in this checkout (2026-12-06, names only).** Present: Ollama,
 Supabase URL and service-role key, Deepgram, JSON2Video, the Cloudflare account

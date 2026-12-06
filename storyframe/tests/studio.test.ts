@@ -701,9 +701,20 @@ describe("studio fake expansion", () => {
     });
     expect(created.status).toBe(201);
     const first = ((await created.json()) as {
-      template: { id: string; version: number; sceneCount: number };
+      template: {
+        id: string;
+        version: number;
+        sceneCount: number;
+        placeholderAssetSlots: { sceneId: string; sceneHeading: string; count: number }[];
+      };
     }).template;
     expect(first).toMatchObject({ version: 1, sceneCount: 1 });
+    const firstStored = app.supabase.studioRecords.find((row) => row.id === first.id)!;
+    const firstDocument = (firstStored.data as { document: ProjectDocumentV2 }).document;
+    expect(first.placeholderAssetSlots).toEqual([
+      { sceneId: firstDocument.scenes[0].id, sceneHeading: "Opening", count: 1 },
+    ]);
+    expect(first.placeholderAssetSlots[0].sceneId).not.toBe(project.document.scenes[0].id);
 
     // A row captured before versioning existed still reads as revision 1.
     const legacyId = randomUUID();
@@ -720,8 +731,12 @@ describe("studio fake expansion", () => {
     });
     const listed = ((await (
       await apiRequest(app.url, "/api/studio/templates")
-    ).json()) as { templates: { id: string; version: number }[] }).templates;
-    expect(listed.find((row) => row.id === legacyId)?.version).toBe(1);
+    ).json()) as {
+      templates: { id: string; version: number; placeholderAssetSlots: unknown[] }[];
+    }).templates;
+    const legacy = listed.find((row) => row.id === legacyId);
+    expect(legacy?.version).toBe(1);
+    expect(legacy?.placeholderAssetSlots).toEqual([]);
 
     // A second two-scene project becomes the refreshed snapshot source.
     const twoScenes = documentFor();
@@ -736,6 +751,9 @@ describe("studio fake expansion", () => {
     });
     expect(secondSource.status).toBe(201);
     const secondProject = ((await secondSource.json()) as { project: ProjectRecord }).project;
+    const secondRow = app.supabase.projects.find((row) => row.id === secondProject.id)!;
+    const secondAssets = [randomUUID(), randomUUID()];
+    (secondRow.document as ProjectDocumentV2).scenes[1].assetIds = secondAssets;
 
     const refreshed = await apiRequest(app.url, `/api/studio/templates/${first.id}`, {
       method: "PUT",
@@ -743,14 +761,25 @@ describe("studio fake expansion", () => {
     });
     expect(refreshed.status).toBe(200);
     const second = ((await refreshed.json()) as {
-      template: { id: string; version: number; sceneCount: number };
+      template: {
+        id: string;
+        version: number;
+        sceneCount: number;
+        placeholderAssetSlots: { sceneId: string; sceneHeading: string; count: number }[];
+      };
     }).template;
     expect(second).toMatchObject({ id: first.id, version: 2, sceneCount: 2 });
 
-    // The stored snapshot keeps no private asset id and records the revision.
+    // The stored snapshot keeps no private asset id, records the revision, and
+    // points each slot at its own scene rather than at the source project's.
     const stored = app.supabase.studioRecords.find((row) => row.id === first.id)!;
+    const storedDocument = (stored.data as { document: ProjectDocumentV2 }).document;
     expect(JSON.stringify(stored.data)).not.toContain(privateAssetId);
+    for (const assetId of secondAssets) expect(JSON.stringify(stored.data)).not.toContain(assetId);
     expect((stored.data as { version: number }).version).toBe(2);
+    expect(second.placeholderAssetSlots).toEqual([
+      { sceneId: storedDocument.scenes[1].id, sceneHeading: "Second beat", count: 2 },
+    ]);
 
     const applied = await apiRequest(app.url, `/api/studio/templates/${first.id}/apply`, { method: "POST" });
     expect(applied.status).toBe(201);
@@ -758,7 +787,10 @@ describe("studio fake expansion", () => {
     expect(appliedProject.id).not.toBe(project.id);
     expect(appliedProject.document.scenes).toHaveLength(2);
     expect(appliedProject.document.scenes.every((scene) => scene.assetIds.length === 0)).toBe(true);
-    const sourceIds = new Set(secondProject.document.scenes.map((scene) => scene.id));
+    const sourceIds = new Set([
+      ...secondProject.document.scenes.map((scene) => scene.id),
+      ...storedDocument.scenes.map((scene) => scene.id),
+    ]);
     expect(appliedProject.document.scenes.some((scene) => sourceIds.has(scene.id))).toBe(false);
   });
 
