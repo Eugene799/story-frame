@@ -186,6 +186,7 @@ function scriptEnv(mock: MockSupabase): NodeJS.ProcessEnv {
     // this lifecycle needs, so a timer must not send unrelated requests.
     MEDIA_SWEEP_INTERVAL_MS: "0",
     IMAGE_PENDING_SWEEP_INTERVAL_MS: "0",
+    PUBLICATION_SWEEP_INTERVAL_MS: "0",
     VIDEO_SWEEP_INTERVAL_MS: "0",
     LIPSYNC_SWEEP_INTERVAL_MS: "0",
   };

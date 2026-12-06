@@ -83,6 +83,8 @@ export interface AppConfig {
   lipsync: LipsyncLimits;
   /** Durable advancement leases and row deadlines shared by every background sweep. */
   jobs: { leaseTtlMs: number; rowAdvanceDeadlineMs: number };
+  /** Automatic reconciliation for publications with an unknown upload outcome. */
+  publication: { sweepIntervalMs: number };
   /** Phase 21 durable webhook delivery bounds. */
   webhook: {
     sweepIntervalMs: number;
@@ -311,6 +313,11 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
       // aborted and its claim released, so the next pass retries the row instead
       // of it being held until the process dies.
       rowAdvanceDeadlineMs: intEnv(env, "JOB_ROW_DEADLINE_MS", 300_000, 10_000, 3_600_000),
+    },
+    publication: {
+      // Zero disables the timer; the tests and single-instance development rely
+      // on the route-triggered path instead.
+      sweepIntervalMs: intEnv(env, "PUBLICATION_SWEEP_INTERVAL_MS", 5 * 60_000, 0, 60 * 60_000),
     },
     webhook: {
       sweepIntervalMs: intEnv(env, "WEBHOOK_SWEEP_INTERVAL_MS", 30_000, 0, 600_000),

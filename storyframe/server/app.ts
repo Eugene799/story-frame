@@ -109,7 +109,11 @@ import {
   type StudioProvidersSelection,
 } from "./studio-providers";
 import type { StudioProviders } from "./fake-studio";
-import { sendInvitationEmail, sendPaymentFailedEmail } from "./resend";
+import {
+  sendInvitationEmail,
+  sendPaymentFailedEmail,
+  sendPublicationUnresolvedEmail,
+} from "./resend";
 import { readVersion } from "./version";
 import { buildSecurityHeaders } from "./security-headers";
 import {
@@ -934,6 +938,9 @@ export function createStoryframeServer(options: ServerOptions = {}): Server {
   const portalReturnUrl = config.allowedOrigin
     ? new URL("/app?billing=past_due", config.allowedOrigin).toString()
     : undefined;
+  const publicationNoticeUrl = config.allowedOrigin
+    ? new URL("/studio", config.allowedOrigin).toString()
+    : undefined;
   // Explicit selection fails closed: unset disables billing, and an unknown
   // value or a selected provider missing its credentials fails startup.
   const billingProvider = resolveBillingProvider(billingEnv, {
@@ -1716,6 +1723,20 @@ export function createStoryframeServer(options: ServerOptions = {}): Server {
                   accessToken: (ownerId) => youtubeOAuth.accessToken(ownerId),
                 }
               : undefined),
+          notifyPublicationUnresolved:
+            resendSettings && publicationNoticeUrl && accountService
+              ? async ({ ownerId, publication }) => {
+                  const to = await accountService.ownerEmail(ownerId);
+                  if (!to) throw new Error("The publication owner has no email address.");
+                  await sendPublicationUnresolvedEmail({
+                    settings: resendSettings,
+                    to,
+                    title: publication.title,
+                    studioUrl: publicationNoticeUrl,
+                    fetchImpl,
+                  });
+                }
+              : undefined,
           now,
         })
       : null;
@@ -2020,6 +2041,22 @@ export function createStoryframeServer(options: ServerOptions = {}): Server {
       })
     : null;
   if (imageJobs) server.on("close", () => imageJobs.stop());
+
+  // An ambiguous upload is retried with backoff even when nobody opens the
+  // publication again; the owner is notified once the attempts run out.
+  const publicationJobs = studio
+    ? startJobScheduler({
+        label: "publication",
+        code: "PUBLICATION_SWEEP",
+        intervalMs: config.publication.sweepIntervalMs,
+        run: async () => {
+          await studio.sweepPublications();
+        },
+        lease: jobLeaseFor("publication-sweep"),
+        logger: log,
+      })
+    : null;
+  if (publicationJobs) server.on("close", () => publicationJobs.stop());
 
   async function handleRequest(request: IncomingMessage, response: ServerResponse): Promise<void> {
     const method = request.method ?? "GET";

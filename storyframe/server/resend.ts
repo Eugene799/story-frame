@@ -131,6 +131,36 @@ export async function sendInvitationEmail(input: {
   });
 }
 
+export function publicationUnresolvedEmailHtml(input: {
+  title: string;
+  studioUrl: string;
+}): string {
+  return [
+    `<p>StoryFrame could not confirm whether \u201c${escapeHtml(input.title)}\u201d reached YouTube.</p>`,
+    `<p>Automatic reconciliation has stopped after several attempts, and the publication stays ambiguous so a retry cannot create a duplicate.</p>`,
+    `<p><a href="${escapeHtml(input.studioUrl)}">Review the publication</a></p>`,
+  ].join("");
+}
+
+/** The unresolved-publication notice; only wired when Resend is configured. */
+export async function sendPublicationUnresolvedEmail(input: {
+  settings: ResendSettings;
+  to: string;
+  title: string;
+  studioUrl: string;
+  fetchImpl?: typeof fetch;
+  timeoutMs?: number;
+}): Promise<{ id: string | null }> {
+  return sendResendEmail({
+    settings: input.settings,
+    to: input.to,
+    subject: "Action needed: a StoryFrame publication is unresolved",
+    html: publicationUnresolvedEmailHtml(input),
+    fetchImpl: input.fetchImpl,
+    timeoutMs: input.timeoutMs,
+  });
+}
+
 /** The dunning notice; the caller only wires this when Resend is configured. */
 export async function sendPaymentFailedEmail(input: {
   settings: ResendSettings;

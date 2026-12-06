@@ -3,9 +3,11 @@ import {
   invitationEmailHtml,
   loadResendSettings,
   paymentFailedEmailHtml,
+  publicationUnresolvedEmailHtml,
   ResendError,
   sendInvitationEmail,
   sendPaymentFailedEmail,
+  sendPublicationUnresolvedEmail,
 } from "../server/resend";
 import { USER_A } from "./fake-supabase";
 import { apiRequest, startTestServer } from "./server-helpers";
@@ -42,6 +44,39 @@ describe("Resend invitation email", () => {
     expect(html).toContain("StoryFrame Pro &lt;script&gt; subscription");
     expect(html).toContain("billing=past_due&amp;from=email");
     expect(html).not.toContain("<script>");
+  });
+
+  it("escapes the publication title and links the unresolved notice to the studio", async () => {
+    const fetchImpl = vi.fn(async (_url: string, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body));
+      expect(body).toMatchObject({
+        from: "StoryFrame <notices@example.com>",
+        to: ["owner@example.com"],
+        subject: "Action needed: a StoryFrame publication is unresolved",
+      });
+      expect(body.html).toContain("StoryFrame &lt;script&gt;");
+      expect(body.html).toContain("https://storyframe.test/studio");
+      expect(body.html).not.toContain("<script>");
+      return new Response(JSON.stringify({ id: "email-unresolved" }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    });
+    const html = publicationUnresolvedEmailHtml({
+      title: "StoryFrame <script> launch",
+      studioUrl: "https://storyframe.test/studio?publication=one&from=email",
+    });
+    expect(html).toContain("StoryFrame &lt;script&gt; launch");
+    expect(html).toContain("publication=one&amp;from=email");
+
+    const result = await sendPublicationUnresolvedEmail({
+      settings: { apiKey: "re_test", from: "StoryFrame <notices@example.com>" },
+      to: "owner@example.com",
+      title: "StoryFrame <script> launch",
+      studioUrl: "https://storyframe.test/studio",
+      fetchImpl: fetchImpl as typeof fetch,
+    });
+    expect(result.id).toBe("email-unresolved");
   });
 
   it("sends the dunning message with a link back to billing", async () => {
