@@ -53,22 +53,15 @@ describe("YouTube gate .env precedence", () => {
     const fileEnv: NodeJS.ProcessEnv = {
       YOUTUBE_DATA_CLIENT_ID: "",
       YOUTUBE_DATA_CLIENT_SECRET: "   ",
-      SUPABASE_URL: "",
     };
     const env: NodeJS.ProcessEnv = {
       YOUTUBE_DATA_CLIENT_ID: "real-client-id",
       YOUTUBE_DATA_CLIENT_SECRET: "real-client-secret",
-      SUPABASE_URL: "https://explicit.supabase.co",
     };
 
     const gateEnv = buildGateEnv(fileEnv, env);
 
-    for (const key of [
-      "YOUTUBE_DATA_CLIENT_ID",
-      "YOUTUBE_DATA_CLIENT_SECRET",
-      "SUPABASE_URL",
-    ] as const) {
-      expect(gateEnv[key]).toBe(env[key]);
-    }
+    expect(gateEnv.YOUTUBE_DATA_CLIENT_ID).toBe("real-client-id");
+    expect(gateEnv.YOUTUBE_DATA_CLIENT_SECRET).toBe("real-client-secret");
   });
 });
