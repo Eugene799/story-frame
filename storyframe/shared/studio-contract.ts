@@ -311,6 +311,13 @@ export interface Publication {
   demo: boolean;
 }
 
+export interface PublicationCandidate {
+  videoId: string;
+  title: string;
+  publishedAt: string;
+  url: string;
+}
+
 export interface AnalyticsObservation {
   metric: "views" | "likes" | "comments";
   value: number;

@@ -33,6 +33,7 @@ const apiMocks = vi.hoisted(() => ({
   createApiKey: vi.fn(),
   revokeApiKey: vi.fn(),
   listPublications: vi.fn(),
+  listPublicationCandidates: vi.fn(),
   reconcilePublication: vi.fn(),
   getPublicationAnalytics: vi.fn(),
   getYouTubeConnectionStatus: vi.fn(),
@@ -585,6 +586,56 @@ describe("StudioPanel fake expansion", () => {
 
     await waitFor(() =>
       expect(apiMocks.reconcilePublication).toHaveBeenCalledWith("token", ambiguous.id, false),
+    );
+    expect(await screen.findByText(/Resolved: YouTube confirmed the upload/)).toBeTruthy();
+  });
+
+  it("attaches a matching candidate from the video picker", async () => {
+    const ambiguous: Publication = {
+      ...PUBLICATION,
+      status: "ambiguous",
+      providerPostId: null,
+      providerUrl: null,
+      confirmedAt: null,
+    };
+    apiMocks.listPublications.mockResolvedValue([ambiguous]);
+    apiMocks.listPublicationCandidates.mockResolvedValue([
+      {
+        videoId: "yt_match",
+        title: "Edited in YouTube Studio",
+        publishedAt: NOW,
+        url: "https://www.youtube.com/watch?v=yt_match",
+      },
+    ]);
+    apiMocks.reconcilePublication.mockResolvedValue({
+      publication: {
+        ...ambiguous,
+        status: "published",
+        providerPostId: "yt_match",
+        providerUrl: "https://www.youtube.com/watch?v=yt_match",
+        confirmedAt: NOW,
+        demo: false,
+      },
+      reconciled: "published",
+    });
+
+    render(<StudioPanel getAccessToken={async () => "token"} />);
+    await screen.findByText("The three-minute coffee ritual");
+    fireEvent.click(screen.getByRole("tab", { name: "Publishing" }));
+
+    fireEvent.click(await screen.findByRole("button", { name: "Choose the video" }));
+    await waitFor(() =>
+      expect(apiMocks.listPublicationCandidates).toHaveBeenCalledWith("token", ambiguous.id),
+    );
+    fireEvent.click(await screen.findByRole("button", { name: "Use this video" }));
+
+    await waitFor(() =>
+      expect(apiMocks.reconcilePublication).toHaveBeenCalledWith(
+        "token",
+        ambiguous.id,
+        false,
+        "yt_match",
+      ),
     );
     expect(await screen.findByText(/Resolved: YouTube confirmed the upload/)).toBeTruthy();
   });

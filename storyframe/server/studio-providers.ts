@@ -192,6 +192,7 @@ function selectPublish(
   selection: StudioPublishSelection;
   publisher: StudioProviders["publish"] | null;
   reconciler: StudioProviders["reconcile"] | null;
+  recentUploads?: StudioProviders["recentUploads"] | null;
 } {
   const demo = (reason: StudioPublishDemoReason) => ({
     selection: { mode: "demo", reason } as const,
@@ -240,21 +241,31 @@ function selectPublish(
       throw new ApiError(502, "PUBLICATION_FAILED", "YouTube did not accept the upload.");
     }
   };
+  const mapReconcileError = (error: unknown): never => {
+    if (!(error instanceof YouTubeReconcileError)) throw error;
+    if (error.code === "auth") {
+      throw new ApiError(409, "YOUTUBE_REAUTH_REQUIRED", "YouTube rejected the channel authorization; connect the channel again.");
+    }
+    if (error.code === "quota") {
+      throw new ApiError(429, "YOUTUBE_QUOTA_EXCEEDED", "The YouTube lookup quota is exhausted for today.");
+    }
+    throw new ApiError(502, "PUBLICATION_RECONCILIATION_FAILED", "YouTube could not be checked for the upload.");
+  };
   const reconcile: NonNullable<StudioProviders["reconcile"]> = async (input) => {
     try {
       return await reconciler.reconcile(input);
     } catch (error) {
-      if (!(error instanceof YouTubeReconcileError)) throw error;
-      if (error.code === "auth") {
-        throw new ApiError(409, "YOUTUBE_REAUTH_REQUIRED", "YouTube rejected the channel authorization; connect the channel again.");
-      }
-      if (error.code === "quota") {
-        throw new ApiError(429, "YOUTUBE_QUOTA_EXCEEDED", "The YouTube lookup quota is exhausted for today.");
-      }
-      throw new ApiError(502, "PUBLICATION_RECONCILIATION_FAILED", "YouTube could not be checked for the upload.");
+      return mapReconcileError(error);
     }
   };
-  return { selection: { mode: "youtube" }, publisher, reconciler: reconcile };
+  const recentUploads: NonNullable<StudioProviders["recentUploads"]> = async (input) => {
+    try {
+      return await reconciler.recentUploads(input);
+    } catch (error) {
+      return mapReconcileError(error);
+    }
+  };
+  return { selection: { mode: "youtube" }, publisher, reconciler: reconcile, recentUploads };
 }
 
 export function selectStudioProviders(
@@ -279,6 +290,7 @@ export function selectStudioProviders(
       publishMode: "youtube",
       publish: publish.publisher,
       reconcile: publish.reconciler,
+      ...(publish.recentUploads ? { recentUploads: publish.recentUploads } : {}),
     };
   }
 

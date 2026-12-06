@@ -10,6 +10,7 @@ import type {
 import type {
   YouTubeReconcileInput,
   YouTubeReconcileOutcome,
+  YouTubeUpload,
 } from "./youtube-reconcile";
 
 export interface IdeaDraft {
@@ -56,6 +57,8 @@ export interface StudioProviders {
   readonly publishMode: StudioPublishMode;
   /** Looks up an ambiguous live upload; absent on the fake publisher. */
   reconcile?(input: YouTubeReconcileInput): Promise<YouTubeReconcileOutcome>;
+  /** Recent channel uploads for candidate selection and manual attachment. */
+  recentUploads?(input: { accessToken: string }): Promise<YouTubeUpload[]>;
   evidence(ownerId: string, preferences: DiscoveryPreferences, now: number): Promise<DiscoveryEvidence[]>;
   refreshEvidence(
     ownerId: string,

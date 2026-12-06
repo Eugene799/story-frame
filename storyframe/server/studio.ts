@@ -30,6 +30,7 @@ import type {
   ProjectComment,
   PublicJob,
   Publication,
+  PublicationCandidate,
   PublishingAccount,
   StudioTemplate,
   TeamMember,
@@ -69,6 +70,7 @@ import type { ProjectAccessContext, ProjectAccessResolver } from "./project-acce
 import type { IdeaDraft, StudioEvidenceMode, StudioProviders } from "./fake-studio";
 import { withCorrelationToken } from "./publication-token";
 import { sweepAmbiguousPublications } from "./publication-sweep";
+import { matchesReconcileInput, youTubeVideoId } from "./youtube-reconcile";
 import type { PublicationSweepResult } from "./publication-sweep";
 import type { YouTubeReconcileOutcome } from "./youtube-reconcile";
 
@@ -438,6 +440,12 @@ export interface StudioService {
     id: string,
     input?: unknown,
   ): Promise<PublicationReconciliation>;
+  /** Matching channel uploads the owner can attach to an ambiguous publication. */
+  publicationCandidates(
+    accessForProject: ProjectAccessResolver,
+    actorId: string,
+    id: string,
+  ): Promise<PublicationCandidate[]>;
   /** Auto-reconciles due ambiguous publications and notices expiries. */
   sweepPublications(limit?: number): Promise<PublicationSweepResult>;
   analytics(ownerId: string, id: string): Promise<AnalyticsObservation[]>;
@@ -2834,6 +2842,32 @@ async function recentIdeaSignatures(
       );
     }
     const confirmedNotUploaded = body.confirmedNotUploaded === true;
+    let chosenVideoId: string | null = null;
+    if (body.videoId !== undefined || body.videoUrl !== undefined) {
+      if (confirmedNotUploaded) {
+        throw new ApiError(
+          400,
+          "INVALID_PUBLICATION_RECONCILIATION",
+          "Choose a video or confirm that none exists, not both.",
+        );
+      }
+      const raw = body.videoId ?? body.videoUrl;
+      if (typeof raw !== "string" || !raw.trim()) {
+        throw new ApiError(
+          400,
+          "INVALID_PUBLICATION_RECONCILIATION",
+          "videoId must be a YouTube video ID or watch URL.",
+        );
+      }
+      chosenVideoId = youTubeVideoId(raw);
+      if (!chosenVideoId) {
+        throw new ApiError(
+          400,
+          "INVALID_PUBLICATION_RECONCILIATION",
+          "videoId must be a YouTube video ID or watch URL.",
+        );
+      }
+    }
     const found = await findPublication(actorId, id);
     if (!found) throw new ApiError(404, "PUBLICATION_NOT_FOUND", "No publication with that id belongs to this account.");
     const { row, ownerId } = found;
@@ -2875,7 +2909,8 @@ async function recentIdeaSignatures(
       throw new ApiError(409, "PUBLICATION_RECONCILIATION_UNAVAILABLE", "The upload attempt has no usable timestamp.");
     }
     const waitMs = attemptedMs + PUBLICATION_RECONCILE_GRACE_MS - now();
-    if (waitMs > 0) {
+    // A chosen video is already listed, so there is nothing to wait for.
+    if (!chosenVideoId && waitMs > 0) {
       const retryAfterSeconds = Math.max(1, Math.ceil(waitMs / 1000));
       throw new ApiError(
         409,
@@ -2929,6 +2964,81 @@ async function recentIdeaSignatures(
         reconcileClaimExpiresAt: null,
       }, claimed.version).catch(() => undefined);
     };
+
+    // A chosen video is positive evidence: it must be one of the channel's
+    // recent uploads, and one video may be attached to only one publication.
+    if (chosenVideoId) {
+      const recent = input.providers.recentUploads;
+      if (!recent) {
+        await releaseClaim();
+        throw new ApiError(
+          503,
+          "PUBLICATION_RECONCILIATION_UNAVAILABLE",
+          "Choosing a video needs the live YouTube uploads lookup.",
+        );
+      }
+      let uploads;
+      try {
+        const accessToken = await input.publication.accessToken(access.ownerId);
+        if (!accessToken.trim()) {
+          throw new ApiError(409, "YOUTUBE_NOT_CONNECTED", "Connect a YouTube channel before reconciling.");
+        }
+        uploads = await recent({ accessToken });
+      } catch (error) {
+        await releaseClaim();
+        throw error;
+      }
+      const chosen = uploads.find((upload) => upload.postId === chosenVideoId);
+      if (!chosen) {
+        await releaseClaim();
+        throw new ApiError(
+          409,
+          "PUBLICATION_VIDEO_NOT_FOUND",
+          "That video is not among the channel's recent uploads.",
+        );
+      }
+      const linked = (await input.store.list(ownerId, "publication")).find(
+        (other) =>
+          other.id !== row.id &&
+          other.data.status === "published" &&
+          other.data.providerPostId === chosen.postId,
+      );
+      if (linked) {
+        await releaseClaim();
+        throw new ApiError(
+          409,
+          "PUBLICATION_VIDEO_ALREADY_LINKED",
+          "That video is already attached to another publication.",
+        );
+      }
+      try {
+        const updated = await input.store.update(ownerId, "publication", row.id, {
+          ...claimed.data,
+          status: "published",
+          providerPostId: chosen.postId,
+          providerUrl: chosen.url,
+          confirmedAt: stamp(),
+          demo: false,
+          publishClaimId: null,
+          publishClaimExpiresAt: null,
+          publishAttemptedAt: null,
+          reconcileClaimId: null,
+          reconcileClaimExpiresAt: null,
+          reconcileAttempts: 0,
+          reconcileNextAttemptAt: null,
+          reconcileNotifiedAt: null,
+        }, claimed.version);
+        return { publication: publicationFrom(updated), reconciled: "published" };
+      } catch (error) {
+        if (error instanceof ApiError && error.code === "STUDIO_RECORD_STALE") {
+          const current = await input.store.get(ownerId, "publication", row.id);
+          if (current?.data.status === "published") {
+            return { publication: publicationFrom(current), reconciled: "published" };
+          }
+        }
+        throw error;
+      }
+    }
 
     let outcome: YouTubeReconcileOutcome;
     try {
@@ -3022,6 +3132,64 @@ async function recentIdeaSignatures(
       "PUBLICATION_MULTIPLE_MATCHES",
       "More than one recent upload matches this draft; choose the right video before retrying.",
     );
+  }
+
+  async function publicationCandidates(
+    accessForProject: ProjectAccessResolver,
+    actorId: string,
+    id: string,
+  ): Promise<PublicationCandidate[]> {
+    const found = await findPublication(actorId, id);
+    if (!found) {
+      throw new ApiError(404, "PUBLICATION_NOT_FOUND", "No publication with that id belongs to this account.");
+    }
+    const { row } = found;
+    if (row.data.status !== "ambiguous") {
+      throw new ApiError(409, "PUBLICATION_NOT_AMBIGUOUS", "Only a publication with an unknown outcome can be reconciled.");
+    }
+    const projectId = String(row.data.projectId);
+    const access = await accessForProject(projectId);
+    access.require("edit");
+    await input.projects.get(access.ownerId, projectId);
+    const recent = input.providers.recentUploads;
+    if (
+      input.providers.publishMode !== "youtube" ||
+      !input.providers.reconcile ||
+      !recent ||
+      !input.publication
+    ) {
+      throw new ApiError(
+        503,
+        "PUBLICATION_RECONCILIATION_UNAVAILABLE",
+        "Candidate videos are available only for live YouTube publications.",
+      );
+    }
+    const attemptedAt =
+      typeof row.data.publishAttemptedAt === "string" ? row.data.publishAttemptedAt : row.updatedAt;
+    if (!Number.isFinite(Date.parse(attemptedAt))) {
+      throw new ApiError(409, "PUBLICATION_RECONCILIATION_UNAVAILABLE", "The upload attempt has no usable timestamp.");
+    }
+    const accessToken = await input.publication.accessToken(access.ownerId);
+    if (!accessToken.trim()) {
+      throw new ApiError(409, "YOUTUBE_NOT_CONNECTED", "Connect a YouTube channel before reconciling.");
+    }
+    const matchInput = {
+      accessToken,
+      title: String(row.data.title),
+      description: String(row.data.description ?? ""),
+      attemptedAt,
+      correlationToken:
+        typeof row.data.correlationToken === "string" ? row.data.correlationToken : null,
+    };
+    const uploads = await recent({ accessToken });
+    return uploads
+      .filter((upload) => matchesReconcileInput(matchInput, upload))
+      .map((upload) => ({
+        videoId: upload.postId,
+        title: upload.title,
+        publishedAt: upload.publishedAt,
+        url: upload.url,
+      }));
   }
 
   /**
@@ -3389,6 +3557,7 @@ async function recentIdeaSignatures(
     draftPublication,
     confirmPublication,
     reconcilePublication,
+    publicationCandidates,
     sweepPublications,
     analytics,
 

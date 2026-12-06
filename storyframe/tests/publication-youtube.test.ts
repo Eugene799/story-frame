@@ -2,7 +2,12 @@ import { randomUUID } from "node:crypto";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { emptyDocument } from "../shared/project-defaults";
 import type { ProjectDocumentV2, ProjectRecord } from "../shared/project-contract";
-import type { Publication, PublishingAccount, TeamMember } from "../shared/studio-contract";
+import type {
+  Publication,
+  PublicationCandidate,
+  PublishingAccount,
+  TeamMember,
+} from "../shared/studio-contract";
 import type { VideoExportRecord, VideoExportStatus, VideoUsageSummary } from "../shared/video-contract";
 import { ApiError } from "../server/api-error";
 import {
@@ -11,7 +16,11 @@ import {
   type StudioPublishInput,
 } from "../server/fake-studio";
 import type { StudioPublicationDeps } from "../server/studio";
-import type { YouTubeReconcileInput, YouTubeReconcileOutcome } from "../server/youtube-reconcile";
+import type {
+  YouTubeReconcileInput,
+  YouTubeReconcileOutcome,
+  YouTubeUpload,
+} from "../server/youtube-reconcile";
 import { USER_A, USER_B } from "./fake-supabase";
 import { apiRequest, startTestServer, type TestApp } from "./server-helpers";
 
@@ -139,6 +148,7 @@ describe("YouTube publication confirmation", () => {
     beforePublish?: () => Promise<void>;
     failures?: ApiError[];
     reconcile?: (input: YouTubeReconcileInput) => Promise<YouTubeReconcileOutcome>;
+    recentUploads?: (input: { accessToken: string }) => Promise<YouTubeUpload[]>;
     now?: () => number;
   }): Promise<{
     tokenOwnerIds: string[];
@@ -170,6 +180,13 @@ describe("YouTube publication confirmation", () => {
             async reconcile(input: YouTubeReconcileInput) {
               reconciled.push(input);
               return options.reconcile!(input);
+            },
+          }
+        : {}),
+      ...(options.recentUploads
+        ? {
+            async recentUploads(input: { accessToken: string }) {
+              return options.recentUploads!(input);
             },
           }
         : {}),
@@ -485,6 +502,158 @@ describe("YouTube publication confirmation", () => {
     expect(calls.reconciled[0]!.correlationToken).toBe(token);
     // The stored description stays clean; only the upload carries the marker.
     expect(calls.reconciled[0]!.description).toBe("Uploaded through the adapter.");
+  });
+
+  it("lists matching uploads and attaches the chosen video", async () => {
+    let renderRevision = 1;
+    const captured: StudioPublishInput[] = [];
+    await liveApp({
+      captured,
+      failures: [new ApiError(502, "PUBLICATION_AMBIGUOUS", "YouTube did not confirm the upload.")],
+      reconcile: async () => ({ status: "not-found" }),
+      recentUploads: async () => [
+        {
+          postId: "video-match",
+          title: "Title edited in YouTube Studio",
+          description: captured[0]!.description,
+          publishedAt: "2026-12-05T12:01:00.000Z",
+          url: "https://www.youtube.com/watch?v=video-match",
+        },
+        {
+          postId: "video-other",
+          title: "An unrelated upload",
+          description: "Unrelated",
+          publishedAt: "2026-12-05T12:00:00.000Z",
+          url: "https://www.youtube.com/watch?v=video-other",
+        },
+      ],
+      records: (projectId) => [
+        render(projectId, "render-ready", renderRevision, "ready", "2026-12-01T12:00:00.000Z"),
+      ],
+    });
+
+    const project = await createProject(app);
+    renderRevision = project.version;
+    const account = await connectAccount(app);
+    const publication = await draftPublication(app, project.id, account.id);
+    expect((await confirm(app, publication)).status).toBe(502);
+
+    const listed = await apiRequest(
+      app.url,
+      `/api/studio/publications/${publication.id}/candidates`,
+    );
+    expect(listed.status).toBe(200);
+    const { candidates } = (await listed.json()) as { candidates: PublicationCandidate[] };
+    expect(candidates).toEqual([
+      {
+        videoId: "video-match",
+        title: "Title edited in YouTube Studio",
+        publishedAt: "2026-12-05T12:01:00.000Z",
+        url: "https://www.youtube.com/watch?v=video-match",
+      },
+    ]);
+
+    const attached = await reconcile(app, publication, { videoId: "video-match" });
+    expect(attached.status).toBe(200);
+    const resolved = (await attached.json()) as { publication: Publication };
+    expect(resolved.publication).toMatchObject({
+      status: "published",
+      providerPostId: "video-match",
+      providerUrl: "https://www.youtube.com/watch?v=video-match",
+      demo: false,
+    });
+  });
+
+  it("accepts a watch URL and refuses a video outside the channel", async () => {
+    let renderRevision = 1;
+    const captured: StudioPublishInput[] = [];
+    await liveApp({
+      captured,
+      failures: [new ApiError(502, "PUBLICATION_AMBIGUOUS", "YouTube did not confirm the upload.")],
+      reconcile: async () => ({ status: "not-found" }),
+      recentUploads: async () => [
+        {
+          postId: "video-match",
+          title: "A live upload",
+          description: captured[0]!.description,
+          publishedAt: "2026-12-05T12:01:00.000Z",
+          url: "https://www.youtube.com/watch?v=video-match",
+        },
+      ],
+      records: (projectId) => [
+        render(projectId, "render-ready", renderRevision, "ready", "2026-12-01T12:00:00.000Z"),
+      ],
+    });
+
+    const project = await createProject(app);
+    renderRevision = project.version;
+    const account = await connectAccount(app);
+    const publication = await draftPublication(app, project.id, account.id);
+    expect((await confirm(app, publication)).status).toBe(502);
+
+    const missing = await reconcile(app, publication, {
+      videoUrl: "https://youtu.be/vid-missing",
+    });
+    expect(missing.status).toBe(409);
+    expect(((await missing.json()) as { error: { code: string } }).error.code).toBe(
+      "PUBLICATION_VIDEO_NOT_FOUND",
+    );
+
+    const attached = await reconcile(app, publication, {
+      videoUrl: "https://www.youtube.com/watch?v=video-match&t=30",
+    });
+    expect(attached.status).toBe(200);
+    const resolved = (await attached.json()) as { publication: Publication };
+    expect(resolved.publication).toMatchObject({
+      status: "published",
+      providerPostId: "video-match",
+    });
+  });
+
+  it("refuses to attach the same video to a second publication", async () => {
+    let renderRevision = 1;
+    const captured: StudioPublishInput[] = [];
+    await liveApp({
+      captured,
+      failures: [
+        new ApiError(502, "PUBLICATION_AMBIGUOUS", "YouTube did not confirm the upload."),
+        new ApiError(502, "PUBLICATION_AMBIGUOUS", "YouTube did not confirm the upload."),
+      ],
+      reconcile: async () => ({ status: "not-found" }),
+      recentUploads: async () => [
+        {
+          postId: "vid-shared1",
+          title: "A live upload",
+          description: captured[0]!.description,
+          publishedAt: "2026-12-05T12:01:00.000Z",
+          url: "https://www.youtube.com/watch?v=vid-shared1",
+        },
+      ],
+      records: (projectId) => [
+        render(projectId, "render-ready", renderRevision, "ready", "2026-12-01T12:00:00.000Z"),
+      ],
+    });
+
+    const account = await connectAccount(app);
+    const firstProject = await createProject(app);
+    renderRevision = firstProject.version;
+    const first = await draftPublication(app, firstProject.id, account.id);
+    expect((await confirm(app, first)).status).toBe(502);
+    expect((await reconcile(app, first, { videoId: "vid-shared1" })).status).toBe(200);
+
+    const secondProject = await createProject(app);
+    renderRevision = secondProject.version;
+    const second = await draftPublication(app, secondProject.id, account.id);
+    expect((await confirm(app, second)).status).toBe(502);
+
+    const conflict = await reconcile(app, second, { videoId: "vid-shared1" });
+    expect(conflict.status).toBe(409);
+    expect(((await conflict.json()) as { error: { code: string } }).error.code).toBe(
+      "PUBLICATION_VIDEO_ALREADY_LINKED",
+    );
+    const listed = await apiRequest(app.url, "/api/studio/publications");
+    const { publications } = (await listed.json()) as { publications: Publication[] };
+    expect(publications.find((item) => item.id === second.id)?.status).toBe("ambiguous");
   });
 
   it("waits out the grace period, then resolves a matching upload", async () => {
