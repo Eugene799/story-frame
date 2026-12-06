@@ -2326,6 +2326,14 @@ export function StudioPanel({
                   {template.projectType} · {template.sceneCount} scene{template.sceneCount === 1 ? "" : "s"} · v
                   {template.version}
                 </p>
+                {template.placeholderAssetSlots.length > 0 && (
+                  <p className="hint">
+                    Placeholder asset slots:{" "}
+                    {template.placeholderAssetSlots.reduce((sum, slot) => sum + slot.count, 0)} across{" "}
+                    {template.placeholderAssetSlots.length} scene
+                    {template.placeholderAssetSlots.length === 1 ? "" : "s"} — fill them after creating the project.
+                  </p>
+                )}
                 <div className="button-row">
                   <button type="button" className="button-secondary button-small" onClick={() => void applyTemplate(template)} disabled={busy}>
                     Create project from template

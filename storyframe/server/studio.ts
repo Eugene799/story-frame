@@ -33,6 +33,7 @@ import type {
   PublicationCandidate,
   PublishingAccount,
   StudioTemplate,
+  StudioTemplateAssetSlot,
   TeamMember,
   TeamRole,
 } from "../shared/studio-contract";
@@ -3601,6 +3602,22 @@ async function recentIdeaSignatures(
     return typeof version === "number" && Number.isInteger(version) && version > 0 ? version : 1;
   }
 
+  /**
+   * A row captured before slots existed has no record of what was removed, so it
+   * reads as an empty list rather than failing or inventing a count.
+   */
+  function templateAssetSlots(value: unknown): StudioTemplateAssetSlot[] {
+    if (!Array.isArray(value)) return [];
+    return value.flatMap((entry) => {
+      if (!isRecord(entry)) return [];
+      const { sceneId, sceneHeading, count } = entry;
+      if (typeof sceneId !== "string" || sceneId.length === 0) return [];
+      if (typeof sceneHeading !== "string") return [];
+      if (typeof count !== "number" || !Number.isInteger(count) || count < 1) return [];
+      return [{ sceneId, sceneHeading, count }];
+    });
+  }
+
   function templateFrom(row: StudioRow): StudioTemplate {
     return {
       id: row.id,
@@ -3608,20 +3625,36 @@ async function recentIdeaSignatures(
       projectType: row.data.projectType as ProjectType,
       sceneCount: Number(row.data.sceneCount ?? 0),
       version: templateVersion(row.data),
+      placeholderAssetSlots: templateAssetSlots(row.data.placeholderAssetSlots),
       createdAt: row.createdAt,
     };
   }
 
-  function sanitizeDocument(document: ProjectDocumentV2): ProjectDocumentV2 {
+  interface SanitizedTemplate {
+    document: ProjectDocumentV2;
+    placeholderAssetSlots: StudioTemplateAssetSlot[];
+  }
+
+  /**
+   * Clears every private reference while recording the explicit asset slots the
+   * new project must fill. Scene ids are minted here, so each slot points at the
+   * stored template's scene, never at the source project's scene.
+   */
+  function sanitizeDocument(document: ProjectDocumentV2): SanitizedTemplate {
     const copy = JSON.parse(JSON.stringify(document)) as ProjectDocumentV2;
+    const placeholderAssetSlots: StudioTemplateAssetSlot[] = [];
     for (const scene of copy.scenes) {
+      const count = scene.assetIds.length;
       scene.assetIds = [];
       scene.approved = false;
       scene.approvedFingerprint = null;
       scene.id = `scene-${randomUUID()}`;
+      if (count > 0) {
+        placeholderAssetSlots.push({ sceneId: scene.id, sceneHeading: scene.heading, count });
+      }
     }
     delete copy.productAd;
-    return copy;
+    return { document: copy, placeholderAssetSlots };
   }
 
   async function createTemplate(accessForProject: ProjectAccessResolver, body: unknown): Promise<StudioTemplate> {
@@ -3631,13 +3664,14 @@ async function recentIdeaSignatures(
     access.require("edit");
     const project = await input.projects.get(access.ownerId, projectId);
     const id = randomUUID();
-    const document = sanitizeDocument(project.document);
+    const { document, placeholderAssetSlots } = sanitizeDocument(project.document);
     const row = await input.store.create(access.actorId, "template", id, {
       name: text(body.name, "name", 100),
       projectType: project.projectType,
       document,
       sceneCount: document.scenes.length,
       version: 1,
+      placeholderAssetSlots,
     });
     return templateFrom(row);
   }
@@ -3659,7 +3693,7 @@ async function recentIdeaSignatures(
     const existing = await input.store.get(access.actorId, "template", templateId);
     if (!existing) throw new ApiError(404, "TEMPLATE_NOT_FOUND", "No template with that id belongs to this account.");
     const project = await input.projects.get(access.ownerId, projectId);
-    const document = sanitizeDocument(project.document);
+    const { document, placeholderAssetSlots } = sanitizeDocument(project.document);
     const row = await input.store.update(
       access.actorId,
       "template",
@@ -3670,6 +3704,7 @@ async function recentIdeaSignatures(
         document,
         sceneCount: document.scenes.length,
         version: templateVersion(existing.data) + 1,
+        placeholderAssetSlots,
       },
       existing.version,
     );
@@ -3679,7 +3714,7 @@ async function recentIdeaSignatures(
   async function applyTemplate(ownerId: string, id: string): Promise<ProjectRecord> {
     const row = await input.store.get(ownerId, "template", id);
     if (!row) throw new ApiError(404, "TEMPLATE_NOT_FOUND", "No template with that id belongs to this account.");
-    const document = sanitizeDocument(row.data.document as unknown as ProjectDocumentV2);
+    const { document } = sanitizeDocument(row.data.document as unknown as ProjectDocumentV2);
     return input.projects.create(ownerId, {
       projectType: row.data.projectType as ProjectType,
       title: `${String(row.data.name)} copy`.slice(0, 120),

@@ -382,6 +382,19 @@ export interface PublicJob {
   createdAt: string;
 }
 
+/**
+ * One scene's removed asset references. The template keeps the slot count so a
+ * new project knows how many empty media slots to fill without retaining any
+ * private asset id.
+ */
+export interface StudioTemplateAssetSlot {
+  /** Id of the scene inside the stored template snapshot. */
+  sceneId: string;
+  sceneHeading: string;
+  /** Number of asset references stripped from that scene when it was captured. */
+  count: number;
+}
+
 export interface StudioTemplate {
   id: string;
   name: string;
@@ -389,5 +402,7 @@ export interface StudioTemplate {
   sceneCount: number;
   /** Revision of the sanitized snapshot; starts at 1 and advances on refresh. */
   version: number;
+  /** Explicit empty asset slots the applied project must fill. */
+  placeholderAssetSlots: StudioTemplateAssetSlot[];
   createdAt: string;
 }
