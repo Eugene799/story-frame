@@ -90,6 +90,11 @@ const TERMINAL_RECONCILIATION_ACTIONS: Record<
 };
 
 function reconciliationStateText(item: Publication): string {
+  if (item.reconcilePausedAt) {
+    return `Automatic checks are paused because you released the linked video ${new Date(
+      item.reconcilePausedAt,
+    ).toLocaleString()}. Reconcile with the matching upload or attach a video below when you are ready. It stays ambiguous so a retry cannot duplicate the upload.`;
+  }
   const terminalAction = item.reconcileTerminalReason
     ? TERMINAL_RECONCILIATION_ACTIONS[item.reconcileTerminalReason]
     : null;

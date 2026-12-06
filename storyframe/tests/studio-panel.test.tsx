@@ -119,6 +119,7 @@ const PUBLICATION: Publication = {
   reconcileNextAttemptAt: null,
   reconcileNotifiedAt: null,
   reconcileTerminalReason: null,
+  reconcilePausedAt: null,
 };
 
 const YOUTUBE_DISCONNECTED: YouTubeConnectionStatus = {
@@ -646,6 +647,7 @@ describe("StudioPanel fake expansion", () => {
       providerPostId: null,
       providerUrl: null,
       confirmedAt: null,
+      reconcilePausedAt: NOW,
     };
     apiMocks.listPublications.mockResolvedValue([linked]);
     apiMocks.releasePublicationVideo.mockResolvedValue(released);
@@ -662,6 +664,9 @@ describe("StudioPanel fake expansion", () => {
       expect(apiMocks.releasePublicationVideo).toHaveBeenCalledWith("token", linked.id),
     );
     expect(await screen.findByText(/Linked video released/)).toBeTruthy();
+    expect(
+      await screen.findByText(/Automatic checks are paused because you released the linked video/),
+    ).toBeTruthy();
     expect(await screen.findByRole("button", { name: "Reconcile with YouTube" })).toBeTruthy();
   });
 

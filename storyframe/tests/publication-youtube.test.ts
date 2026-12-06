@@ -791,6 +791,9 @@ describe("YouTube publication confirmation", () => {
       reconcileAttempts: 0,
       reconcileNextAttemptAt: null,
       reconcileNotifiedAt: null,
+      // The upload is still in the channel, so automatic checks stay off until
+      // the owner acts; otherwise the sweep would re-link the same video.
+      reconcilePausedAt: expect.any(String),
     });
 
     // The right publication can now claim the same video.
@@ -804,7 +807,11 @@ describe("YouTube publication confirmation", () => {
 
     const listed = await apiRequest(app.url, "/api/studio/publications");
     const { publications } = (await listed.json()) as { publications: Publication[] };
-    expect(publications.find((item) => item.id === wrong.id)?.status).toBe("ambiguous");
+    expect(publications.find((item) => item.id === wrong.id)).toMatchObject({
+      status: "ambiguous",
+      providerPostId: null,
+      reconcilePausedAt: expect.any(String),
+    });
     expect(publications.find((item) => item.id === right.id)?.status).toBe("published");
   });
 
