@@ -9,7 +9,10 @@
  * on the same backoff, because an unresolved publication should not silently
  * disappear. A failure no retry can heal (a revoked token, no connected
  * channel, several matching uploads) is reported immediately with the action
- * the owner must take, and it never spends the retry budget.
+ * the owner must take, and it never spends the retry budget. An exhausted
+ * provider quota is not a failure at all: the lookup works again after the
+ * daily reset, so the row is parked until then without spending an attempt or
+ * telling the owner that reconciliation stopped.
  */
 
 import { ApiError } from "./api-error";
@@ -58,6 +61,8 @@ export const PUBLICATION_SWEEP_MAX_PAGES = 5;
 export const PUBLICATION_SWEEP_MAX_ATTEMPTS = 5;
 export const PUBLICATION_SWEEP_BASE_DELAY_MS = 2 * 60_000;
 export const PUBLICATION_SWEEP_MAX_DELAY_MS = 30 * 60_000;
+const QUOTA_RESET_TIME_ZONE = "America/Los_Angeles";
+const PACIFIC_DAY_MS = 24 * 60 * 60_000;
 
 function attemptsFrom(value: unknown): number {
   return typeof value === "number" && Number.isInteger(value) && value > 0 ? value : 0;
@@ -92,6 +97,31 @@ function storedTerminalReason(
 /** Delay before the next pass: 2, 4, 8, 16 minutes, then the cap. */
 function delayFor(attempts: number, baseDelayMs: number, maxDelayMs: number): number {
   return Math.min(maxDelayMs, baseDelayMs * 2 ** Math.max(0, attempts - 1));
+}
+
+/**
+ * The instant YouTube restores the daily Data API quota: the next midnight in
+ * Pacific Time. The wall-clock remainder is used rather than a fixed UTC hour,
+ * because the provider resets on its own day, not UTC. A fall-back DST day can
+ * make this an hour early; the next pass then simply sees quota still spent
+ * and parks again without spending an attempt.
+ */
+export function nextYouTubeQuotaResetMs(now: number): number {
+  if (!Number.isFinite(now)) {
+    throw new RangeError("A finite timestamp is required to resolve the quota reset.");
+  }
+  const parts = new Intl.DateTimeFormat("en-US", {
+    timeZone: QUOTA_RESET_TIME_ZONE,
+    hourCycle: "h23",
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+  }).formatToParts(new Date(now));
+  const part = (type: Intl.DateTimeFormatPartTypes): number =>
+    Number(parts.find((entry) => entry.type === type)?.value ?? "0");
+  const elapsedMs =
+    ((part("hour") * 60 + part("minute")) * 60 + part("second")) * 1000 + (now % 1000);
+  return now + PACIFIC_DAY_MS - elapsedMs;
 }
 
 /**
@@ -236,6 +266,16 @@ export async function sweepAmbiguousPublications(
     } catch (error) {
       // A concurrent pass owns the row; skipping it consumes no attempt.
       if (error instanceof ApiError && error.code === "PUBLICATION_RECONCILIATION_IN_PROGRESS") continue;
+      if (error instanceof ApiError && error.code === "YOUTUBE_QUOTA_EXCEEDED") {
+        // The lookup is only blocked until the daily quota resets. Spending an
+        // attempt here would exhaust the budget in half an hour and send the
+        // generic unresolved notice long before the channel can answer again.
+        const marked = await mark(row, {
+          reconcileNextAttemptAt: new Date(nextYouTubeQuotaResetMs(now())).toISOString(),
+        });
+        if (marked) result.retried += 1;
+        continue;
+      }
       const terminal = terminalReasonFor(error);
       if (terminal) {
         // Retrying cannot heal this; the owner must reconnect, connect, or
