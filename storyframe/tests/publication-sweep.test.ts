@@ -1,6 +1,9 @@
 import { describe, expect, it, vi } from "vitest";
 import { ApiError } from "../server/api-error";
-import { sweepAmbiguousPublications } from "../server/publication-sweep";
+import {
+  nextYouTubeQuotaResetMs,
+  sweepAmbiguousPublications,
+} from "../server/publication-sweep";
 import type { StudioRow, StudioStore } from "../server/studio-store";
 
 const NOW = Date.parse("2026-12-06T12:00:00.000Z");
@@ -125,6 +128,60 @@ describe("ambiguous publication sweep", () => {
     expect(rows[0]!.data.reconcileNextAttemptAt).toBe(
       new Date(NOW + 2 * MINUTE + 1 + 4 * MINUTE).toISOString(),
     );
+  });
+
+  it("parks a quota-refused lookup until the Pacific reset without spending an attempt", async () => {
+    const { store, rows } = fakeStore([
+      publicationRow("row-due", { reconcileAttempts: 2 }),
+    ]);
+    const reconcile = vi.fn<
+      (row: StudioRow) => Promise<{ reconciled: "published" | "not-uploaded" }>
+    >(async () => {
+      throw new ApiError(
+        429,
+        "YOUTUBE_QUOTA_EXCEEDED",
+        "The YouTube lookup quota is exhausted for today.",
+      );
+    });
+    const notify = vi.fn(
+      async (_input: { ownerId: string; row: StudioRow; reason: string }) => undefined,
+    );
+    const options = { store, reconcile, notify, now: () => NOW };
+
+    const result = await sweepAmbiguousPublications(options);
+
+    // The row is due again after the reset, not through the retry budget, and
+    // the owner is not told that reconciliation failed.
+    expect(result).toEqual({ checked: 1, resolved: 0, retried: 1, notified: 0 });
+    expect(notify).not.toHaveBeenCalled();
+    expect(rows[0]!.data.reconcileAttempts).toBe(2);
+    expect(rows[0]!.data.reconcileTerminalReason).toBeUndefined();
+    expect(rows[0]!.data.reconcileNotifiedAt).toBeUndefined();
+    // Noon UTC on 2026-12-06 is 04:00 PST: the reset is midnight Pacific.
+    expect(rows[0]!.data.reconcileNextAttemptAt).toBe("2026-12-07T08:00:00.000Z");
+
+    // The short backoff has passed, but the quota has not reset yet.
+    const early = await sweepAmbiguousPublications({ ...options, now: () => NOW + 60 * MINUTE });
+    expect(early.checked).toBe(0);
+    expect(reconcile).toHaveBeenCalledTimes(1);
+
+    // After the reset the channel is checked again and can settle the row.
+    reconcile.mockImplementation(async () => ({ reconciled: "published" as const }));
+    const after = await sweepAmbiguousPublications({
+      ...options,
+      now: () => Date.parse("2026-12-07T08:00:01.000Z"),
+    });
+    expect(after).toEqual({ checked: 1, resolved: 1, retried: 0, notified: 0 });
+  });
+
+  it("resets the quota at midnight Pacific, not midnight UTC", () => {
+    const reset = (at: string) => new Date(nextYouTubeQuotaResetMs(Date.parse(at))).toISOString();
+    expect(reset("2026-12-06T12:00:00.000Z")).toBe("2026-12-07T08:00:00.000Z");
+    // Pacific Daylight Time resets at 07:00 UTC.
+    expect(reset("2026-07-01T12:00:00.000Z")).toBe("2026-07-02T07:00:00.000Z");
+    // The wait is the remainder of the Pacific day, not always a full day.
+    expect(reset("2026-12-07T07:59:00.000Z")).toBe("2026-12-07T08:00:00.000Z");
+    expect(() => nextYouTubeQuotaResetMs(Number.NaN)).toThrow(/finite timestamp/);
   });
 
   it("notifies the owner once the attempts run out and keeps the publication ambiguous", async () => {
