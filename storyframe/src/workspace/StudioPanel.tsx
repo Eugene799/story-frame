@@ -71,6 +71,27 @@ interface StudioPanelProps {
   getAccessToken: () => Promise<string>;
   onBusyChange?: (busy: boolean) => void;
   onProjectCreated?: (project: ProjectRecord) => void;
+  /** How often an ambiguous publication re-reads while the server sweeps. */
+  publicationPollMs?: number;
+}
+
+/** The server sweep is the clock; this only keeps the tab in step with it. */
+const DEFAULT_PUBLICATION_POLL_MS = 10_000;
+
+function reconciliationStateText(item: Publication): string {
+  if (item.reconcileNotifiedAt) {
+    const attempts =
+      item.reconcileAttempts > 0
+        ? ` after ${item.reconcileAttempts} check${item.reconcileAttempts === 1 ? "" : "s"}`
+        : "";
+    return `Automatic reconciliation stopped${attempts}; the owner was notified ${new Date(
+      item.reconcileNotifiedAt,
+    ).toLocaleString()}.`;
+  }
+  const next = item.reconcileNextAttemptAt
+    ? `Next check ${new Date(item.reconcileNextAttemptAt).toLocaleString()}.`
+    : "No next check is scheduled.";
+  return `Automatic checks: ${item.reconcileAttempts}. ${next}`;
 }
 
 type Tab = "discover" | "brands" | "project" | "publishing" | "team" | "developer" | "templates";
@@ -234,7 +255,12 @@ function invitationFromLocation(): string | null {
   return new URLSearchParams(window.location.search).get("invite");
 }
 
-export function StudioPanel({ getAccessToken, onBusyChange, onProjectCreated }: StudioPanelProps) {
+export function StudioPanel({
+  getAccessToken,
+  onBusyChange,
+  onProjectCreated,
+  publicationPollMs = DEFAULT_PUBLICATION_POLL_MS,
+}: StudioPanelProps) {
   const youTubeReturn = useMemo(youTubeReturnFromLocation, []);
   const inviteLinkToken = useMemo(invitationFromLocation, []);
   const [tab, setTab] = useState<Tab>(
@@ -660,6 +686,32 @@ export function StudioPanel({ getAccessToken, onBusyChange, onProjectCreated }: 
     });
   }
 
+  const hasAmbiguousPublications = publications.some((item) => item.status === "ambiguous");
+
+  // A background sweep can resolve an ambiguous upload while the tab is open.
+  // Re-read quietly so the card heals without a page reload, and stop as soon
+  // as nothing is ambiguous (or the tab is closed).
+  async function refreshPublicationsQuietly() {
+    try {
+      const next = await listPublications(await getAccessToken());
+      setPublications(next);
+      setPublication((current) =>
+        current ? (next.find((item) => item.id === current.id) ?? current) : current,
+      );
+    } catch {
+      // A transient read failure keeps the last known state; the next tick retries.
+    }
+  }
+
+  useEffect(() => {
+    if (tab !== "publishing" || !hasAmbiguousPublications) return;
+    const timer = window.setInterval(() => {
+      void refreshPublicationsQuietly();
+    }, publicationPollMs);
+    return () => window.clearInterval(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [tab, hasAmbiguousPublications, publicationPollMs]);
+
   async function loadYouTubeStatus() {
     setYouTubeBusy(true);
     setYouTubeError(null);
@@ -947,6 +999,7 @@ export function StudioPanel({ getAccessToken, onBusyChange, onProjectCreated }: 
       <div>
         {item.status === "ambiguous" && (
           <>
+            <p className="hint">{reconciliationStateText(item)}</p>
             <button
               type="button"
               className="button-secondary button-small"
