@@ -630,6 +630,135 @@ describe("YouTube publication confirmation", () => {
     expect(captured).toHaveLength(1);
   });
 
+  it("stores an editor's publication under the workspace owner so the owner can reopen it", async () => {
+    let clock = Date.parse("2026-12-05T12:00:00.000Z");
+    let renderRevision = 1;
+    const captured: StudioPublishInput[] = [];
+    const calls = await liveApp({
+      captured,
+      now: () => clock,
+      failures: [new ApiError(502, "PUBLICATION_AMBIGUOUS", "YouTube did not confirm the upload.")],
+      reconcile: async () => ({ status: "not-found" }),
+      records: (projectId) => [
+        render(projectId, "render-ready", renderRevision, "ready", "2026-12-01T12:00:00.000Z"),
+      ],
+    });
+
+    const project = await createProject(app);
+    renderRevision = project.version;
+
+    const invite = await apiRequest(app.url, "/api/studio/team/invitations", {
+      method: "POST",
+      body: JSON.stringify({ email: USER_B.email, role: "editor" }),
+    });
+    expect(invite.status).toBe(201);
+    const invitation = ((await invite.json()) as { member: TeamMember & { inviteToken: string } })
+      .member;
+    const accepted = await apiRequest(
+      app.url,
+      "/api/studio/team/accept",
+      { method: "POST", body: JSON.stringify({ token: invitation.inviteToken }) },
+      USER_B.token,
+    );
+    expect(accepted.status).toBe(200);
+
+    const accounts = await apiRequest(
+      app.url,
+      "/api/studio/publishing/accounts",
+      { method: "POST", body: JSON.stringify({ displayName: "Editor channel" }) },
+      USER_B.token,
+    );
+    expect(accounts.status).toBe(201);
+    const account = ((await accounts.json()) as { account: PublishingAccount }).account;
+    const drafted = await apiRequest(
+      app.url,
+      "/api/studio/publications",
+      {
+        method: "POST",
+        body: JSON.stringify({
+          projectId: project.id,
+          accountId: account.id,
+          title: "A shared publication",
+          description: "Drafted by a workspace editor.",
+          visibility: "private",
+          scheduledAt: "2027-01-01T12:00:00.000Z",
+          timezone: "UTC",
+        }),
+      },
+      USER_B.token,
+    );
+    expect(drafted.status).toBe(201);
+    const publication = ((await drafted.json()) as { publication: Publication }).publication;
+    const confirmed = await apiRequest(
+      app.url,
+      `/api/studio/publications/${publication.id}/confirm`,
+      {
+        method: "POST",
+        body: JSON.stringify({
+          confirmed: true,
+          expectedFingerprint: publication.renderFingerprint,
+        }),
+      },
+      USER_B.token,
+    );
+    expect(confirmed.status).toBe(502);
+    expect(((await confirmed.json()) as { error: { code: string } }).error.code).toBe(
+      "PUBLICATION_AMBIGUOUS",
+    );
+
+    // The workspace owns the row, so both sides read the same publication.
+    const stored = app.supabase.studioRecords.find(
+      (record) => record.kind === "publication" && record.id === publication.id,
+    );
+    expect(stored?.owner_id).toBe(USER_A.id);
+
+    for (const token of [USER_A.token, USER_B.token]) {
+      const listed = await apiRequest(app.url, "/api/studio/publications", {}, token);
+      const rows = ((await listed.json()) as { publications: Publication[] }).publications;
+      expect(rows.find((row) => row.id === publication.id)?.status).toBe("ambiguous");
+    }
+
+    // The owner can confirm no upload exists, which reopens the draft.
+    clock += 61_000;
+    const reopened = await apiRequest(
+      app.url,
+      `/api/studio/publications/${publication.id}/reconcile`,
+      { method: "POST", body: JSON.stringify({ confirmedNotUploaded: true }) },
+      USER_A.token,
+    );
+    expect(reopened.status).toBe(200);
+    const reopenedBody = (await reopened.json()) as {
+      publication: Publication;
+      reconciled: "published" | "not-uploaded";
+    };
+    expect(reopenedBody.reconciled).toBe("not-uploaded");
+    expect(reopenedBody.publication.status).toBe("draft");
+
+    // The owner can publish the reopened draft with the editor's account.
+    const retried = await apiRequest(
+      app.url,
+      `/api/studio/publications/${publication.id}/confirm`,
+      {
+        method: "POST",
+        body: JSON.stringify({
+          confirmed: true,
+          expectedFingerprint: publication.renderFingerprint,
+        }),
+      },
+      USER_A.token,
+    );
+    expect(retried.status).toBe(200);
+    expect(((await retried.json()) as { publication: Publication }).publication.status).toBe(
+      "published",
+    );
+    expect(captured).toHaveLength(2);
+    expect(calls.reconciled).toHaveLength(1);
+
+    const editorView = await apiRequest(app.url, "/api/studio/publications", {}, USER_B.token);
+    const editorRows = ((await editorView.json()) as { publications: Publication[] }).publications;
+    expect(editorRows.find((row) => row.id === publication.id)?.status).toBe("published");
+  });
+
   it("leaves the publication ambiguous when several uploads match", async () => {
     let clock = Date.parse("2026-12-05T12:00:00.000Z");
     let renderRevision = 1;
