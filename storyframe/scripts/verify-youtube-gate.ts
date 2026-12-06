@@ -10,6 +10,7 @@ import {
   formatDiscoveryGateReport,
   runDiscoveryGate,
 } from "../server/discovery-gate";
+import { buildGateEnv } from "./gate-env";
 
 /**
  * Usage:
@@ -37,28 +38,7 @@ try {
   if (code !== "ENOENT") console.warn(`[youtube-gate] Could not load ${envPath} (${code ?? "unknown error"}).`);
 }
 
-/**
- * The OAuth client inputs this local preflight exists to verify. A rotated
- * value in .env may beat a stale one inherited from the shell, so these are
- * the only keys .env overrides. Everything else keeps normal precedence (the
- * environment wins, .env fills unset values), so an explicit `APP_ORIGIN` and
- * the live discovery inputs (`SUPABASE_URL`, `SUPABASE_SERVICE_ROLE_KEY`,
- * `YOUTUBE_DISCOVERY_MODE`, `YOUTUBE_DATA_API_KEY`) always win over the file.
- */
-const LOCAL_OAUTH_KEYS = [
-  "YOUTUBE_DATA_CLIENT_ID",
-  "YOUTUBE_DATA_CLIENT_SECRET",
-  "YOUTUBE_OAUTH_FLOW",
-  "YOUTUBE_OAUTH_REDIRECT_URI",
-  "YOUTUBE_TOKEN_ENCRYPTION_KEY",
-] as const;
-
-const gateEnv: NodeJS.ProcessEnv = { ...fileEnv, ...process.env };
-for (const key of LOCAL_OAUTH_KEYS) {
-  const value = fileEnv[key];
-  // An empty placeholder from a copied .env must not erase a real value.
-  if (value?.trim()) gateEnv[key] = value;
-}
+const gateEnv = buildGateEnv(fileEnv, process.env);
 
 const args = process.argv.slice(2);
 let technicalOnly = false;
