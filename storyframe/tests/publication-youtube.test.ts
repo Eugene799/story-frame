@@ -1309,4 +1309,39 @@ describe("YouTube publication confirmation", () => {
     expect(calls.reconciled).toEqual([]);
     expect(captured).toHaveLength(1);
   });
+
+  it("returns a stopped reconciliation's reason without a notice email", async () => {
+    const project = await createProject(app);
+    const account = await connectAccount(app);
+    const publication = await draftPublication(app, project.id, account.id);
+
+    // The sweep stores this reason and parks the row when no notifier is
+    // configured; the Studio read must return it so the owner still sees the
+    // required action.
+    const stored = app.supabase.studioRecords.find(
+      (record) => record.kind === "publication" && record.id === publication.id,
+    );
+    expect(stored).toBeTruthy();
+    Object.assign(stored!.data as Record<string, unknown>, {
+      status: "ambiguous",
+      demo: false,
+      providerPostId: null,
+      providerUrl: null,
+      confirmedAt: null,
+      reconcileAttempts: 0,
+      reconcileNextAttemptAt: null,
+      reconcileNotifiedAt: null,
+      reconcileTerminalReason: "reauth",
+    });
+
+    const listed = await apiRequest(app.url, "/api/studio/publications");
+    expect(listed.status).toBe(200);
+    const { publications } = (await listed.json()) as { publications: Publication[] };
+    const row = publications.find((item) => item.id === publication.id);
+    expect(row).toMatchObject({
+      status: "ambiguous",
+      reconcileTerminalReason: "reauth",
+      reconcileNotifiedAt: null,
+    });
+  });
 });

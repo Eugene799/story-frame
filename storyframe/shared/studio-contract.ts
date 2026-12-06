@@ -292,6 +292,13 @@ export interface YouTubeConnectionStatus {
   revocationPending: boolean;
 }
 
+/** Why automatic reconciliation stopped; each names the owner's next action. */
+export type PublicationTerminalReason =
+  | "reauth"
+  | "connect"
+  | "channel-changed"
+  | "multiple";
+
 export interface Publication {
   id: string;
   projectId: string;
@@ -313,6 +320,8 @@ export interface Publication {
   reconcileAttempts: number;
   reconcileNextAttemptAt: string | null;
   reconcileNotifiedAt: string | null;
+  /** Set when automatic reconciliation stopped for a reason retrying cannot fix. */
+  reconcileTerminalReason: PublicationTerminalReason | null;
 }
 
 export interface PublicationCandidate {

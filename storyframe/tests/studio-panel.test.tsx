@@ -118,6 +118,7 @@ const PUBLICATION: Publication = {
   reconcileAttempts: 0,
   reconcileNextAttemptAt: null,
   reconcileNotifiedAt: null,
+  reconcileTerminalReason: null,
 };
 
 const YOUTUBE_DISCONNECTED: YouTubeConnectionStatus = {
@@ -685,6 +686,37 @@ describe("StudioPanel fake expansion", () => {
       await screen.findByText(/Automatic reconciliation stopped after 3 checks; the owner was notified/),
     ).toBeTruthy();
   });
+
+  it.each([
+    ["reauth", /Reconnect YouTube, then reconcile/],
+    ["connect", /Connect a YouTube channel, then reconcile/],
+    ["channel-changed", /Reconnect the YouTube channel that received this upload, then reconcile/],
+    ["multiple", /Choose the matching video below, then attach it/],
+  ] as const)(
+    "shows the required %s action when reconciliation stopped without email",
+    async (reason, action) => {
+      const stopped: Publication = {
+        ...PUBLICATION,
+        status: "ambiguous",
+        providerPostId: null,
+        providerUrl: null,
+        confirmedAt: null,
+        reconcileAttempts: 0,
+        reconcileNextAttemptAt: null,
+        reconcileNotifiedAt: null,
+        reconcileTerminalReason: reason,
+      };
+      apiMocks.listPublications.mockResolvedValue([stopped]);
+
+      render(<StudioPanel getAccessToken={async () => "token"} publicationPollMs={60_000} />);
+      await screen.findByText("The three-minute coffee ritual");
+      fireEvent.click(screen.getByRole("tab", { name: "Publishing" }));
+
+      expect(await screen.findByText(/Automatic reconciliation stopped/)).toBeTruthy();
+      expect(screen.getByText(action)).toBeTruthy();
+      expect(screen.queryByText(/owner was also notified/)).toBeNull();
+    },
+  );
 
   it("attaches a matching candidate from the video picker", async () => {
     const ambiguous: Publication = {

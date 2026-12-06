@@ -79,7 +79,30 @@ interface StudioPanelProps {
 /** The server sweep is the clock; this only keeps the tab in step with it. */
 const DEFAULT_PUBLICATION_POLL_MS = 10_000;
 
+const TERMINAL_RECONCILIATION_ACTIONS: Record<
+  NonNullable<Publication["reconcileTerminalReason"]>,
+  string
+> = {
+  reauth: "Reconnect YouTube, then reconcile",
+  connect: "Connect a YouTube channel, then reconcile",
+  "channel-changed": "Reconnect the YouTube channel that received this upload, then reconcile",
+  multiple: "Choose the matching video below, then attach it",
+};
+
 function reconciliationStateText(item: Publication): string {
+  const terminalAction = item.reconcileTerminalReason
+    ? TERMINAL_RECONCILIATION_ACTIONS[item.reconcileTerminalReason]
+    : null;
+  if (terminalAction) {
+    const attempts =
+      item.reconcileAttempts > 0
+        ? ` after ${item.reconcileAttempts} check${item.reconcileAttempts === 1 ? "" : "s"}`
+        : "";
+    const notified = item.reconcileNotifiedAt
+      ? ` The owner was also notified by email ${new Date(item.reconcileNotifiedAt).toLocaleString()}.`
+      : "";
+    return `Automatic reconciliation stopped${attempts}. ${terminalAction}. It stays ambiguous so a retry cannot duplicate the upload.${notified}`;
+  }
   if (item.reconcileNotifiedAt) {
     const attempts =
       item.reconcileAttempts > 0

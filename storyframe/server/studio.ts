@@ -2604,6 +2604,13 @@ async function recentIdeaSignatures(
         typeof data.reconcileNextAttemptAt === "string" ? data.reconcileNextAttemptAt : null,
       reconcileNotifiedAt:
         typeof data.reconcileNotifiedAt === "string" ? data.reconcileNotifiedAt : null,
+      reconcileTerminalReason:
+        data.reconcileTerminalReason === "reauth" ||
+        data.reconcileTerminalReason === "connect" ||
+        data.reconcileTerminalReason === "channel-changed" ||
+        data.reconcileTerminalReason === "multiple"
+          ? data.reconcileTerminalReason
+          : null,
     };
   }
 
