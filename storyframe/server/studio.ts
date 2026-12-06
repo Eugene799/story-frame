@@ -466,6 +466,8 @@ export function createStudioService(input: {
       update: { title: string; document: ProjectDocumentV2; version: number },
     ): Promise<ProjectRecord>;
     remove(ownerId: string, projectId: string): Promise<void>;
+    /** Workspace owners whose shared publications this actor may see. */
+    workspacesFor?(userId: string): Promise<string[]>;
   };
   /** Raw owner-scoped projects for public API keys, which never resolve memberships. */
   ownerProjects: {
@@ -2561,6 +2563,30 @@ async function recentIdeaSignatures(
     };
   }
 
+  /**
+   * Publications belong to the workspace, so their rows live under the project
+   * owner even when a member drafted them. Reads resolve the actor's own rows
+   * first, then every workspace they accepted, so both sides see one record.
+   */
+  async function publicationScopes(actorId: string): Promise<string[]> {
+    const workspaces = input.projects.workspacesFor
+      ? await input.projects.workspacesFor(actorId)
+      : [];
+    return [actorId, ...workspaces.filter((ownerId) => ownerId !== actorId)];
+  }
+
+  /** A publication the actor may see, plus the owner scope its row lives in. */
+  async function findPublication(
+    actorId: string,
+    id: string,
+  ): Promise<{ row: StudioRow; ownerId: string } | null> {
+    for (const ownerId of await publicationScopes(actorId)) {
+      const row = await input.store.get(ownerId, "publication", id);
+      if (row) return { row, ownerId };
+    }
+    return null;
+  }
+
   async function draftPublication(accessForProject: ProjectAccessResolver, body: unknown): Promise<Publication> {
     if (!isRecord(body)) throw new ApiError(400, "INVALID_PUBLICATION", "A publication draft must be a JSON object.");
     const projectId = text(body.projectId, "projectId", 80);
@@ -2575,9 +2601,12 @@ async function recentIdeaSignatures(
       throw new ApiError(400, "INVALID_PUBLICATION", "scheduledAt must be an ISO timestamp.");
     }
     const id = randomUUID();
-    const row = await input.store.create(access.actorId, "publication", id, {
+    // The workspace owns the publication; createdBy keeps the drafting member
+    // for the connected-account lookup and audit after either side reopens it.
+    const row = await input.store.create(access.ownerId, "publication", id, {
       projectId,
       accountId,
+      createdBy: access.actorId,
       title: text(body.title, "title", 100),
       description: optionalText(body.description, "description", 5000),
       visibility: oneOf(body.visibility, "visibility", ["private", "unlisted", "public"] as const),
@@ -2606,8 +2635,9 @@ async function recentIdeaSignatures(
       throw new ApiError(400, "PUBLICATION_CONFIRMATION_REQUIRED", "Explicit user confirmation is required before publishing.");
     }
     const expected = text(body.expectedFingerprint, "expectedFingerprint", 64);
-    const row = await input.store.get(actorId, "publication", id);
-    if (!row) throw new ApiError(404, "PUBLICATION_NOT_FOUND", "No publication draft with that id belongs to this account.");
+    const found = await findPublication(actorId, id);
+    if (!found) throw new ApiError(404, "PUBLICATION_NOT_FOUND", "No publication draft with that id belongs to this account.");
+    const { row, ownerId } = found;
     if (row.data.status === "published") return publicationFrom(row);
     if (row.data.status === "ambiguous") {
       throw new ApiError(409, "PUBLICATION_AMBIGUOUS", "This publication's outcome is unknown; reconcile it before retrying.");
@@ -2627,7 +2657,7 @@ async function recentIdeaSignatures(
           ? row.data.publishAttemptedAt
           : new Date((Number.isFinite(claimExpiresAt) ? claimExpiresAt : now()) - PUBLICATION_CLAIM_MS).toISOString();
       try {
-        await input.store.update(actorId, "publication", row.id, {
+        await input.store.update(ownerId, "publication", row.id, {
           ...row.data,
           status: "ambiguous",
           publishClaimId: null,
@@ -2635,7 +2665,7 @@ async function recentIdeaSignatures(
           publishAttemptedAt: attemptedAt,
         }, row.version);
       } catch {
-        const current = await input.store.get(actorId, "publication", row.id);
+        const current = await input.store.get(ownerId, "publication", row.id);
         if (current?.data.status === "published") return publicationFrom(current);
       }
       throw new ApiError(409, "PUBLICATION_AMBIGUOUS", "The earlier confirmation did not finish; reconcile it before retrying.");
@@ -2648,7 +2678,11 @@ async function recentIdeaSignatures(
     if (current !== expected || current !== row.data.renderFingerprint) {
       throw new ApiError(409, "PUBLICATION_STALE", "The project changed after this draft; review it again before publishing.");
     }
-    const account = await input.store.get(actorId, "publish_account", String(row.data.accountId));
+    // The account was connected by whoever drafted the publication, which may
+    // be a workspace member rather than the project owner.
+    const accountOwnerId =
+      typeof row.data.createdBy === "string" ? row.data.createdBy : actorId;
+    const account = await input.store.get(accountOwnerId, "publish_account", String(row.data.accountId));
     if (!account) throw new ApiError(404, "PUBLISHING_ACCOUNT_NOT_FOUND", "The connected account no longer exists.");
     const live = input.providers.publishMode === "youtube";
     let videoUrl: string | null = null;
@@ -2686,7 +2720,7 @@ async function recentIdeaSignatures(
     const claimId = randomUUID();
     let claimed: StudioRow;
     try {
-      claimed = await input.store.update(actorId, "publication", row.id, {
+      claimed = await input.store.update(ownerId, "publication", row.id, {
         ...row.data,
         publishClaimId: claimId,
         publishClaimExpiresAt: new Date(now() + PUBLICATION_CLAIM_MS).toISOString(),
@@ -2694,7 +2728,7 @@ async function recentIdeaSignatures(
       }, row.version);
     } catch (error) {
       if (error instanceof ApiError && error.code === "STUDIO_RECORD_STALE") {
-        const current = await input.store.get(actorId, "publication", row.id);
+        const current = await input.store.get(ownerId, "publication", row.id);
         if (current?.data.status === "published") return publicationFrom(current);
         if (current?.data.status === "ambiguous") {
           throw new ApiError(409, "PUBLICATION_AMBIGUOUS", "This publication's outcome is unknown; reconcile it before retrying.");
@@ -2717,7 +2751,7 @@ async function recentIdeaSignatures(
         accessToken,
       });
       providerSettled = true;
-      const updated = await input.store.update(actorId, "publication", row.id, {
+      const updated = await input.store.update(ownerId, "publication", row.id, {
         ...claimed.data,
         status: "published",
         providerPostId: published.postId,
@@ -2733,7 +2767,7 @@ async function recentIdeaSignatures(
       // A refusal before any provider upload is safe to retry. Release the
       // claim so a retry after fixing the cause remains possible.
       if (!providerSettled && error instanceof ApiError && error.code !== "PUBLICATION_AMBIGUOUS") {
-        await input.store.update(actorId, "publication", row.id, {
+        await input.store.update(ownerId, "publication", row.id, {
           ...claimed.data,
           publishClaimId: null,
           publishClaimExpiresAt: null,
@@ -2743,7 +2777,7 @@ async function recentIdeaSignatures(
       }
       // The provider may have uploaded. Mark the publication ambiguous so a
       // retry cannot create a second video; reconciliation comes later.
-      await input.store.update(actorId, "publication", row.id, {
+      await input.store.update(ownerId, "publication", row.id, {
         ...claimed.data,
         status: "ambiguous",
         publishClaimId: null,
@@ -2771,8 +2805,9 @@ async function recentIdeaSignatures(
       );
     }
     const confirmedNotUploaded = body.confirmedNotUploaded === true;
-    const row = await input.store.get(actorId, "publication", id);
-    if (!row) throw new ApiError(404, "PUBLICATION_NOT_FOUND", "No publication with that id belongs to this account.");
+    const found = await findPublication(actorId, id);
+    if (!found) throw new ApiError(404, "PUBLICATION_NOT_FOUND", "No publication with that id belongs to this account.");
+    const { row, ownerId } = found;
     if (row.data.status === "published") {
       return { publication: publicationFrom(row), reconciled: "published" };
     }
@@ -2832,7 +2867,7 @@ async function recentIdeaSignatures(
     });
 
     if (outcome.status === "published") {
-      const updated = await input.store.update(actorId, "publication", row.id, {
+      const updated = await input.store.update(ownerId, "publication", row.id, {
         ...row.data,
         status: "published",
         providerPostId: outcome.postId,
@@ -2857,7 +2892,7 @@ async function recentIdeaSignatures(
           "No matching upload was found; the publication stays ambiguous so a retry cannot create a duplicate. The owner can reconcile again with confirmedNotUploaded: true if the upload is certain not to exist.",
         );
       }
-      const updated = await input.store.update(actorId, "publication", row.id, {
+      const updated = await input.store.update(ownerId, "publication", row.id, {
         ...row.data,
         status: "draft",
         publishClaimId: null,
@@ -2873,9 +2908,10 @@ async function recentIdeaSignatures(
     );
   }
 
-  async function analytics(ownerId: string, id: string): Promise<AnalyticsObservation[]> {
-    const row = await input.store.get(ownerId, "publication", id);
-    if (!row) throw new ApiError(404, "PUBLICATION_NOT_FOUND", "No publication with that id belongs to this account.");
+  async function analytics(actorId: string, id: string): Promise<AnalyticsObservation[]> {
+    const found = await findPublication(actorId, id);
+    if (!found) throw new ApiError(404, "PUBLICATION_NOT_FOUND", "No publication with that id belongs to this account.");
+    const row = found.row;
     if (row.data.status !== "published" || typeof row.data.providerPostId !== "string") {
       throw new ApiError(409, "ANALYTICS_NOT_AVAILABLE", "Analytics are available only for a confirmed publication.");
     }
@@ -3189,7 +3225,17 @@ async function recentIdeaSignatures(
 
     publishingAccounts: async (ownerId) => (await list(ownerId, "publish_account")).map(accountFrom),
     connectAccount,
-    publications: async (ownerId) => (await list(ownerId, "publication")).map(publicationFrom),
+    publications: async (actorId) => {
+      const scopes = await publicationScopes(actorId);
+      const rows = (
+        await Promise.all(scopes.map((ownerId) => list(ownerId, "publication")))
+      ).flat();
+      // An id belongs to one scope; the map only guards a repeated scope.
+      const byId = new Map(rows.map((row) => [row.id, row]));
+      return [...byId.values()]
+        .sort((left, right) => Date.parse(right.updatedAt) - Date.parse(left.updatedAt))
+        .map(publicationFrom);
+    },
     draftPublication,
     confirmPublication,
     reconcilePublication,
