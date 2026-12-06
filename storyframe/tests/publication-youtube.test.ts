@@ -698,6 +698,60 @@ describe("YouTube publication confirmation", () => {
     expect(publications.find((item) => item.id === second.id)?.status).toBe("ambiguous");
   });
 
+  it("keeps one video linked when two attaches race", async () => {
+    let renderRevision = 1;
+    const captured: StudioPublishInput[] = [];
+    await liveApp({
+      captured,
+      failures: [
+        new ApiError(502, "PUBLICATION_AMBIGUOUS", "YouTube did not confirm the upload."),
+        new ApiError(502, "PUBLICATION_AMBIGUOUS", "YouTube did not confirm the upload."),
+      ],
+      reconcile: async () => ({ status: "not-found" }),
+      recentUploads: async () => [
+        {
+          postId: "vid-race001",
+          title: "A raced upload",
+          description: captured[0]!.description,
+          publishedAt: "2026-12-05T12:01:00.000Z",
+          url: "https://www.youtube.com/watch?v=vid-race001",
+        },
+      ],
+      records: (projectId) => [
+        render(projectId, "render-ready", renderRevision, "ready", "2026-12-01T12:00:00.000Z"),
+      ],
+    });
+
+    const account = await connectAccount(app);
+    const firstProject = await createProject(app);
+    renderRevision = firstProject.version;
+    const first = await draftPublication(app, firstProject.id, account.id);
+    expect((await confirm(app, first)).status).toBe(502);
+
+    const secondProject = await createProject(app);
+    renderRevision = secondProject.version;
+    const second = await draftPublication(app, secondProject.id, account.id);
+    expect((await confirm(app, second)).status).toBe(502);
+
+    const responses = await Promise.all([
+      reconcile(app, first, { videoId: "vid-race001" }),
+      reconcile(app, second, { videoId: "vid-race001" }),
+    ]);
+    expect(responses.map((response) => response.status).sort()).toEqual([200, 409]);
+    const conflict = responses.find((response) => response.status === 409)!;
+    expect(((await conflict.json()) as { error: { code: string } }).error.code).toBe(
+      "PUBLICATION_VIDEO_ALREADY_LINKED",
+    );
+
+    const listed = await apiRequest(app.url, "/api/studio/publications");
+    const { publications } = (await listed.json()) as { publications: Publication[] };
+    expect(
+      publications.filter(
+        (item) => item.status === "published" && item.providerPostId === "vid-race001",
+      ),
+    ).toHaveLength(1);
+  });
+
   it("waits out the grace period, then resolves a matching upload", async () => {
     let clock = Date.parse("2026-12-05T12:00:00.000Z");
     let renderRevision = 1;

@@ -3001,20 +3001,6 @@ async function recentIdeaSignatures(
           "That video is not among the channel's recent uploads.",
         );
       }
-      const linked = (await input.store.list(ownerId, "publication")).find(
-        (other) =>
-          other.id !== row.id &&
-          other.data.status === "published" &&
-          other.data.providerPostId === chosen.postId,
-      );
-      if (linked) {
-        await releaseClaim();
-        throw new ApiError(
-          409,
-          "PUBLICATION_VIDEO_ALREADY_LINKED",
-          "That video is already attached to another publication.",
-        );
-      }
       try {
         const updated = await input.store.update(ownerId, "publication", row.id, {
           ...claimed.data,
@@ -3039,6 +3025,15 @@ async function recentIdeaSignatures(
           if (current?.data.status === "published") {
             return { publication: publicationFrom(current), reconciled: "published" };
           }
+        }
+        if (error instanceof ApiError && error.code === "STUDIO_STORE_CONFLICT") {
+          // The unique index rejected a video another publication already owns.
+          await releaseClaim();
+          throw new ApiError(
+            409,
+            "PUBLICATION_VIDEO_ALREADY_LINKED",
+            "That video is already attached to another publication.",
+          );
         }
         throw error;
       }

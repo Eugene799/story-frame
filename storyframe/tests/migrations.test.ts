@@ -15,6 +15,7 @@ const YOUTUBE_QUOTA_MIGRATION = "20261201120000_add_youtube_quota_ledger.sql";
 const YOUTUBE_ACCOUNT_MIGRATION = "20261201130000_add_youtube_account_ledger.sql";
 const WORKSPACE_PUBLICATION_BACKFILL =
   "20261206090000_backfill_workspace_publications.sql";
+const PUBLICATION_VIDEO_UNIQUE = "20261206100000_unique_publication_video.sql";
 
 const USER_A = "11111111-1111-4111-8111-111111111111";
 const USER_B = "22222222-2222-4222-8222-222222222222";
@@ -116,7 +117,7 @@ describe("migration discovery", () => {
 
 describe("studio migration upgrade path", () => {
   it(
-    "applies migrations 36 through 43 over rows seeded at migration 35",
+    "applies migrations 36 through 44 over rows seeded at migration 35",
     async () => {
       const migrations = listMigrations();
       const studioAt = migrations.indexOf(STUDIO_MIGRATION);
@@ -542,6 +543,10 @@ describe("studio migration upgrade path", () => {
         await db.exec(readFileSync(join(MIGRATIONS_DIR, backfillMigration), "utf8"));
         expect(backfillMigration).toBe(WORKSPACE_PUBLICATION_BACKFILL);
 
+        const videoUniqueMigration = upgradeMigrations.shift()!;
+        await db.exec(readFileSync(join(MIGRATIONS_DIR, videoUniqueMigration), "utf8"));
+        expect(videoUniqueMigration).toBe(PUBLICATION_VIDEO_UNIQUE);
+
         expect(upgradeMigrations).toEqual([]);
         expect(await count(db, "studio_records", "true")).toBe(3);
 
@@ -667,7 +672,7 @@ describe("workspace publication backfill", () => {
     async () => {
       const BACKFILL = "20261206090000_backfill_workspace_publications.sql";
       const migrations = listMigrations();
-      expect(migrations.at(-1)).toBe(BACKFILL);
+      expect(migrations.at(-1)).toBe(PUBLICATION_VIDEO_UNIQUE);
 
       const OWNER = USER_A;
       const MEMBER = USER_B;
@@ -695,7 +700,7 @@ describe("workspace publication backfill", () => {
             ('${OWNER}'), ('${MEMBER}'), ('${REVOKED}');
         `);
 
-        for (const name of migrations.slice(0, -1)) {
+        for (const name of migrations.slice(0, migrations.indexOf(BACKFILL))) {
           await db.exec(readFileSync(join(MIGRATIONS_DIR, name), "utf8"));
         }
 
@@ -760,6 +765,82 @@ describe("workspace publication backfill", () => {
           [PUB_MEMBER],
         );
         expect(data.rows[0].data).toMatchObject({ accountId: "acct-member", status: "ambiguous" });
+      } finally {
+        await db.close();
+      }
+    },
+    120_000,
+  );
+});
+
+describe("publication video uniqueness", () => {
+  it(
+    "rejects a second published publication for the same video and owner",
+    async () => {
+      const db = new PGlite();
+      try {
+        await db.exec(`
+          create role anon nologin;
+          create role authenticated nologin;
+          create role service_role nologin bypassrls;
+          create schema auth;
+          create table auth.users (id uuid primary key);
+          create function auth.uid() returns uuid language sql stable
+            as $$ select nullif(current_setting('request.jwt.claim.sub', true), '')::uuid $$;
+          grant usage on schema auth to anon, authenticated, service_role;
+          insert into auth.users (id) values ('${USER_A}'), ('${USER_B}');
+        `);
+
+        for (const name of listMigrations()) {
+          await db.exec(readFileSync(join(MIGRATIONS_DIR, name), "utf8"));
+        }
+
+        const published = JSON.stringify({ status: "published", providerPostId: "video-shared" });
+        await as(
+          db,
+          "service_role",
+          null,
+          `insert into public.studio_records (owner_id, kind, record_key, data)
+           values ($1, 'publication', 'first', $3::jsonb),
+                  ($1, 'publication', 'draft', $4::jsonb),
+                  ($2, 'publication', 'other-owner', $3::jsonb)`,
+          [
+            USER_A,
+            USER_B,
+            published,
+            JSON.stringify({ status: "draft", providerPostId: "video-shared" }),
+          ],
+        );
+
+        expect(
+          await errorCode(() =>
+            as(
+              db,
+              "service_role",
+              null,
+              `insert into public.studio_records (owner_id, kind, record_key, data)
+               values ($1, 'publication', 'second', $2::jsonb)`,
+              [USER_A, published],
+            ),
+          ),
+        ).toBe("23505");
+
+        // A different video, a published row without a video, and the same
+        // video under another owner are all outside the partial index.
+        await as(
+          db,
+          "service_role",
+          null,
+          `insert into public.studio_records (owner_id, kind, record_key, data)
+           values ($1, 'publication', 'other-video', $2::jsonb),
+                  ($1, 'publication', 'no-video', $3::jsonb)`,
+          [
+            USER_A,
+            JSON.stringify({ status: "published", providerPostId: "video-other" }),
+            JSON.stringify({ status: "published" }),
+          ],
+        );
+        expect(await count(db, "studio_records", "kind = 'publication'")).toBe(5);
       } finally {
         await db.close();
       }

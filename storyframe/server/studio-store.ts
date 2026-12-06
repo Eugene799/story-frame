@@ -152,9 +152,19 @@ export function createSupabaseStudioStore(input: {
       throw new ApiError(503, "STUDIO_STORE_UNAVAILABLE", "The studio store is unreachable.");
     }
     if (!response.ok) {
+      // A unique-constraint violation is a real conflict, not an outage. The
+      // caller decides whether it is recoverable (for example, an already
+      // linked video); every other status is treated as unavailable.
+      if (response.status === 409) {
+        throw new ApiError(
+          409,
+          "STUDIO_STORE_CONFLICT",
+          `The studio store rejected ${action} because it conflicts with another record.`,
+        );
+      }
       throw new ApiError(
         503,
-        response.status === 409 ? "STUDIO_STORE_CONFLICT" : "STUDIO_STORE_UNAVAILABLE",
+        "STUDIO_STORE_UNAVAILABLE",
         `The studio store rejected ${action} (HTTP ${response.status}).`,
       );
     }
