@@ -23,8 +23,8 @@ applies on a Blueprint sync.
 | Auto-deploy | on, trigger **On Commit** (`commit`) |
 | Runtime plan | `free` |
 | Build plan | `starter` |
-| Deployed commit | `f74b681d875a3f79a3352814fbd203fcc84a7eab` |
-| Last deploy | `dep-dcaajkoae00c73dre4k0`, created `2026-12-06T00:18:27Z`, live `00:19:34Z` |
+| Deployed commit | `41740631b7b97823b04dbc1badc74aa469214b99` |
+| Last deploy | `dep-dcaao9k0916s73dfgrog`, created `2026-12-06T00:28:22Z`, live `00:29:26Z` |
 | Post-deploy verification | 2026-12-04: `/api/version` returned commit `b33235086a2e4ac01c11342bd5b7ca62b4f554ca`, built `2026-12-04T10:36:23.038Z`; `preflight:deploy` 34/34, exit 0 |
 
 The `Deployed commit` and `Last deploy` rows are the **recorded baseline**, not a
