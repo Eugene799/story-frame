@@ -1,4 +1,5 @@
-import { loadEnvFile } from "node:process";
+import { readFileSync } from "node:fs";
+import { parseEnv } from "node:util";
 import { fileURLToPath } from "node:url";
 import {
   DEFAULT_YOUTUBE_GATE_FACTS_PATH,
@@ -27,11 +28,36 @@ import {
  */
 
 const envPath = fileURLToPath(new URL("../.env", import.meta.url));
+
+let fileEnv: NodeJS.ProcessEnv = {};
 try {
-  loadEnvFile(envPath);
+  fileEnv = parseEnv(readFileSync(envPath, "utf8"));
 } catch (error) {
   const code = (error as NodeJS.ErrnoException).code;
   if (code !== "ENOENT") console.warn(`[youtube-gate] Could not load ${envPath} (${code ?? "unknown error"}).`);
+}
+
+/**
+ * The OAuth client inputs this local preflight exists to verify. A rotated
+ * value in .env may beat a stale one inherited from the shell, so these are
+ * the only keys .env overrides. Everything else keeps normal precedence (the
+ * environment wins, .env fills unset values), so an explicit `APP_ORIGIN` and
+ * the live discovery inputs (`SUPABASE_URL`, `SUPABASE_SERVICE_ROLE_KEY`,
+ * `YOUTUBE_DISCOVERY_MODE`, `YOUTUBE_DATA_API_KEY`) always win over the file.
+ */
+const LOCAL_OAUTH_KEYS = [
+  "YOUTUBE_DATA_CLIENT_ID",
+  "YOUTUBE_DATA_CLIENT_SECRET",
+  "YOUTUBE_OAUTH_FLOW",
+  "YOUTUBE_OAUTH_REDIRECT_URI",
+  "YOUTUBE_TOKEN_ENCRYPTION_KEY",
+] as const;
+
+const gateEnv: NodeJS.ProcessEnv = { ...fileEnv, ...process.env };
+for (const key of LOCAL_OAUTH_KEYS) {
+  const value = fileEnv[key];
+  // An empty placeholder from a copied .env must not erase a real value.
+  if (value?.trim()) gateEnv[key] = value;
 }
 
 const args = process.argv.slice(2);
@@ -79,13 +105,13 @@ for (let index = 0; index < args.length; index += 1) {
 }
 
 if (discoveryOnly) {
-  const discovery = await runDiscoveryGate({ env: process.env });
+  const discovery = await runDiscoveryGate({ env: gateEnv });
   console.log(json ? JSON.stringify(discovery, null, 2) : formatDiscoveryGateReport(discovery));
   process.exitCode = discovery.ok ? 0 : 1;
   process.exit();
 }
 
-const result = runYouTubeGate({ factsPath, technicalOnly });
+const result = runYouTubeGate({ env: gateEnv, factsPath, technicalOnly });
 if (json) {
   console.log(JSON.stringify(result, null, 2));
 } else {
