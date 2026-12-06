@@ -83,6 +83,7 @@ export async function startTestServer(
       R2_SECRET_ACCESS_KEY: "test-secret-access-key",
       MEDIA_SWEEP_INTERVAL_MS: "0",
       IMAGE_PENDING_SWEEP_INTERVAL_MS: "0",
+      PUBLICATION_SWEEP_INTERVAL_MS: "0",
       BILLING_PROVIDER: "fake",
       BILLING_WEBHOOK_SECRET: "TEST_ONLY_FAKE_BILLING_WEBHOOK_SECRET",
       // Route tests stay provider-free unless a test opts into the real slice.

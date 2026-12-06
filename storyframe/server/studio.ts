@@ -64,9 +64,12 @@ import {
 } from "./longform";
 import type { StudioKind, StudioRow, StudioStore } from "./studio-store";
 import type { VideoExportService } from "./video-exports";
+import { projectAccessContext } from "./project-access";
 import type { ProjectAccessContext, ProjectAccessResolver } from "./project-access";
 import type { IdeaDraft, StudioEvidenceMode, StudioProviders } from "./fake-studio";
 import { withCorrelationToken } from "./publication-token";
+import { sweepAmbiguousPublications } from "./publication-sweep";
+import type { PublicationSweepResult } from "./publication-sweep";
 import type { YouTubeReconcileOutcome } from "./youtube-reconcile";
 
 const SUPPORTED_LANGUAGES = ["es", "fr", "de", "ja"] as const;
@@ -435,6 +438,8 @@ export interface StudioService {
     id: string,
     input?: unknown,
   ): Promise<PublicationReconciliation>;
+  /** Auto-reconciles due ambiguous publications and notices expiries. */
+  sweepPublications(limit?: number): Promise<PublicationSweepResult>;
   analytics(ownerId: string, id: string): Promise<AnalyticsObservation[]>;
   apiKeys(ownerId: string): Promise<ApiKeyView[]>;
   createApiKey(ownerId: string, input: unknown): Promise<ApiKeyCreated>;
@@ -488,6 +493,11 @@ export function createStudioService(input: {
   backupMaxBytes?: number;
   /** Render lookup and channel token used only when the publisher is live. */
   publication?: StudioPublicationDeps;
+  /** One notice per publication that automatic reconciliation could not settle. */
+  notifyPublicationUnresolved?: (input: {
+    ownerId: string;
+    publication: Publication;
+  }) => Promise<void>;
   now?: () => number;
 }): StudioService {
   const now = input.now ?? (() => Date.now());
@@ -2626,6 +2636,9 @@ async function recentIdeaSignatures(
       publishClaimExpiresAt: null,
       reconcileClaimId: null,
       reconcileClaimExpiresAt: null,
+      reconcileAttempts: 0,
+      reconcileNextAttemptAt: null,
+      reconcileNotifiedAt: null,
     });
     return publicationFrom(row);
   }
@@ -2730,6 +2743,10 @@ async function recentIdeaSignatures(
         publishClaimId: claimId,
         publishClaimExpiresAt: new Date(now() + PUBLICATION_CLAIM_MS).toISOString(),
         publishAttemptedAt: new Date(now()).toISOString(),
+        // A fresh attempt starts its own automatic reconciliation budget.
+        reconcileAttempts: 0,
+        reconcileNextAttemptAt: null,
+        reconcileNotifiedAt: null,
       }, row.version);
     } catch (error) {
       if (error instanceof ApiError && error.code === "STUDIO_RECORD_STALE") {
@@ -2947,6 +2964,9 @@ async function recentIdeaSignatures(
           publishAttemptedAt: null,
           reconcileClaimId: null,
           reconcileClaimExpiresAt: null,
+          reconcileAttempts: 0,
+          reconcileNextAttemptAt: null,
+          reconcileNotifiedAt: null,
         }, claimed.version);
         return { publication: publicationFrom(updated), reconciled: "published" };
       } catch (error) {
@@ -2981,6 +3001,9 @@ async function recentIdeaSignatures(
           publishAttemptedAt: null,
           reconcileClaimId: null,
           reconcileClaimExpiresAt: null,
+          reconcileAttempts: 0,
+          reconcileNextAttemptAt: null,
+          reconcileNotifiedAt: null,
         }, claimed.version);
         return { publication: publicationFrom(updated), reconciled: "not-uploaded" };
       } catch (error) {
@@ -2999,6 +3022,40 @@ async function recentIdeaSignatures(
       "PUBLICATION_MULTIPLE_MATCHES",
       "More than one recent upload matches this draft; choose the right video before retrying.",
     );
+  }
+
+  /**
+   * One background pass over ambiguous publications. The owner actor owns the
+   * row scope, so a workspace member's draft is reconciled under the owner's
+   * channel and claim exactly like the owner's own click would.
+   */
+  async function sweepPublications(limit?: number): Promise<PublicationSweepResult> {
+    const empty: PublicationSweepResult = { checked: 0, resolved: 0, retried: 0, notified: 0 };
+    if (input.providers.publishMode !== "youtube" || !input.providers.reconcile || !input.publication) {
+      return empty;
+    }
+    const notify = input.notifyPublicationUnresolved;
+    return sweepAmbiguousPublications({
+      store: input.store,
+      limit,
+      graceMs: PUBLICATION_RECONCILE_GRACE_MS,
+      now,
+      reconcile: async (row) => {
+        const projectId = String(row.data.projectId);
+        const ownerId = row.ownerId;
+        const accessForProject: ProjectAccessResolver = async () => {
+          await input.projects.get(ownerId, projectId);
+          return projectAccessContext({ actorId: ownerId, ownerId, role: "owner" });
+        };
+        const reconciled = await reconcilePublication(accessForProject, ownerId, row.id);
+        return { reconciled: reconciled.reconciled };
+      },
+      notify: notify
+        ? async ({ ownerId, row }) => {
+            await notify({ ownerId, publication: publicationFrom(row) });
+          }
+        : undefined,
+    });
   }
 
   async function analytics(actorId: string, id: string): Promise<AnalyticsObservation[]> {
@@ -3332,6 +3389,7 @@ async function recentIdeaSignatures(
     draftPublication,
     confirmPublication,
     reconcilePublication,
+    sweepPublications,
     analytics,
 
     apiKeys: async (ownerId) => (await list(ownerId, "api_key")).map(keyView),

@@ -1,0 +1,188 @@
+/**
+ * Automatic reconciliation for publications whose upload outcome is unknown.
+ *
+ * The sweep owns only the retry bookkeeping: the service hands it the same
+ * claimed reconcile an owner action runs, so a pass can never race a manual
+ * one. A row is retried with exponential backoff after the grace period, and
+ * once the attempts run out the owner is told instead of the row being
+ * reconciled forever. A notice failure only delays the notice: it is retried
+ * on the same backoff, because an unresolved publication should not silently
+ * disappear.
+ */
+
+import { ApiError } from "./api-error";
+import type { StudioRow, StudioStore } from "./studio-store";
+
+export interface PublicationSweepResult {
+  /** Rows whose grace period ended and that were due for a pass. */
+  checked: number;
+  /** Rows a pass found uploaded. */
+  resolved: number;
+  /** Rows still unresolved and scheduled for another pass. */
+  retried: number;
+  /** Owners told that a publication stayed unresolved. */
+  notified: number;
+}
+
+export interface PublicationSweepOptions {
+  store: StudioStore;
+  /** The service's claimed reconcile; it throws when the row stays unresolved. */
+  reconcile: (row: StudioRow) => Promise<{ reconciled: "published" | "not-uploaded" }>;
+  /** Sends the one "still unresolved" notice. Absent leaves the row ambiguous. */
+  notify?: (input: { ownerId: string; row: StudioRow }) => Promise<void>;
+  now?: () => number;
+  limit?: number;
+  graceMs?: number;
+  maxAttempts?: number;
+  baseDelayMs?: number;
+  maxDelayMs?: number;
+}
+
+export const PUBLICATION_SWEEP_LIMIT = 25;
+export const PUBLICATION_SWEEP_PAGE_SIZE = 100;
+export const PUBLICATION_SWEEP_MAX_PAGES = 5;
+export const PUBLICATION_SWEEP_MAX_ATTEMPTS = 5;
+export const PUBLICATION_SWEEP_BASE_DELAY_MS = 2 * 60_000;
+export const PUBLICATION_SWEEP_MAX_DELAY_MS = 30 * 60_000;
+
+function attemptsFrom(value: unknown): number {
+  return typeof value === "number" && Number.isInteger(value) && value > 0 ? value : 0;
+}
+
+/** Delay before the next pass: 2, 4, 8, 16 minutes, then the cap. */
+function delayFor(attempts: number, baseDelayMs: number, maxDelayMs: number): number {
+  return Math.min(maxDelayMs, baseDelayMs * 2 ** Math.max(0, attempts - 1));
+}
+
+/**
+ * One bounded pass across owners. Rows without a valid attempt timestamp are
+ * left alone: their grace period cannot be computed, and a manual reconcile
+ * remains the only safe action.
+ */
+export async function sweepAmbiguousPublications(
+  options: PublicationSweepOptions,
+): Promise<PublicationSweepResult> {
+  const now = options.now ?? (() => Date.now());
+  const limit = Math.max(1, Math.min(200, options.limit ?? PUBLICATION_SWEEP_LIMIT));
+  const graceMs = options.graceMs ?? 60_000;
+  const maxAttempts = Math.max(1, options.maxAttempts ?? PUBLICATION_SWEEP_MAX_ATTEMPTS);
+  const baseDelayMs = Math.max(1, options.baseDelayMs ?? PUBLICATION_SWEEP_BASE_DELAY_MS);
+  const maxDelayMs = Math.max(baseDelayMs, options.maxDelayMs ?? PUBLICATION_SWEEP_MAX_DELAY_MS);
+
+  const dueRows: StudioRow[] = [];
+  let afterId: string | undefined;
+  for (let page = 0; page < PUBLICATION_SWEEP_MAX_PAGES && dueRows.length < limit; page += 1) {
+    const rows = await options.store.listAll("publication", {
+      limit: PUBLICATION_SWEEP_PAGE_SIZE,
+      afterId,
+    });
+    if (rows.length === 0) break;
+    afterId = rows[rows.length - 1]!.id;
+    for (const row of rows) {
+      if (row.data.status !== "ambiguous") continue;
+      if (typeof row.data.reconcileNotifiedAt === "string") continue;
+      const attemptedMs = Date.parse(String(row.data.publishAttemptedAt ?? ""));
+      if (!Number.isFinite(attemptedMs) || attemptedMs + graceMs > now()) continue;
+      const nextAttemptMs = Date.parse(String(row.data.reconcileNextAttemptAt ?? ""));
+      if (Number.isFinite(nextAttemptMs) && nextAttemptMs > now()) continue;
+      dueRows.push(row);
+      if (dueRows.length >= limit) break;
+    }
+    if (rows.length < PUBLICATION_SWEEP_PAGE_SIZE) break;
+  }
+
+  const result: PublicationSweepResult = { checked: 0, resolved: 0, retried: 0, notified: 0 };
+  /** Writes bookkeeping over the latest row, never over a stale snapshot. */
+  const mark = async (
+    row: StudioRow,
+    patch: Record<string, unknown>,
+  ): Promise<boolean> => {
+    const current = await options.store.get(row.ownerId, "publication", row.id);
+    if (!current || current.data.status !== "ambiguous") return false;
+    try {
+      await options.store.update(
+        row.ownerId,
+        "publication",
+        row.id,
+        { ...current.data, ...patch },
+        current.version,
+      );
+      return true;
+    } catch {
+      // A concurrent confirm or reconcile won the version; the next pass
+      // re-reads the row and decides again.
+      return false;
+    }
+  };
+
+  for (const row of dueRows) {
+    const attempts = attemptsFrom(row.data.reconcileAttempts);
+    const nextAttemptMs = Date.parse(String(row.data.reconcileNextAttemptAt ?? ""));
+    if (Number.isFinite(nextAttemptMs) && nextAttemptMs > now()) continue;
+
+    result.checked += 1;
+
+    if (attempts >= maxAttempts) {
+      if (!options.notify) continue;
+      try {
+        await options.notify({ ownerId: row.ownerId, row });
+        const marked = await mark(row, {
+          reconcileAttempts: attempts,
+          reconcileNextAttemptAt: null,
+          reconcileNotifiedAt: new Date(now()).toISOString(),
+        });
+        if (marked) result.notified += 1;
+      } catch {
+        await mark(row, {
+          reconcileAttempts: attempts,
+          reconcileNextAttemptAt: new Date(now() + delayFor(attempts, baseDelayMs, maxDelayMs)).toISOString(),
+        });
+      }
+      continue;
+    }
+
+    let resolved = false;
+    try {
+      const outcome = await options.reconcile(row);
+      resolved = outcome.reconciled === "published";
+    } catch (error) {
+      // A concurrent pass owns the row; skipping it consumes no attempt.
+      if (error instanceof ApiError && error.code === "PUBLICATION_RECONCILIATION_IN_PROGRESS") continue;
+      // Any other failure keeps the row ambiguous and is retried on backoff.
+    }
+    if (resolved) {
+      result.resolved += 1;
+      continue;
+    }
+    const fresh = await options.store.get(row.ownerId, "publication", row.id);
+    if (!fresh || fresh.data.status !== "ambiguous") continue;
+
+    const nextAttempts = attempts + 1;
+    let noticeFailed = false;
+    if (nextAttempts >= maxAttempts && options.notify) {
+      try {
+        await options.notify({ ownerId: row.ownerId, row: fresh });
+        const marked = await mark(fresh, {
+          reconcileAttempts: nextAttempts,
+          reconcileNextAttemptAt: null,
+          reconcileNotifiedAt: new Date(now()).toISOString(),
+        });
+        if (marked) result.notified += 1;
+        continue;
+      } catch {
+        // Retry the notice on the same backoff instead of dropping it.
+        noticeFailed = true;
+      }
+    }
+    const marked = await mark(fresh, {
+      reconcileAttempts: nextAttempts,
+      reconcileNextAttemptAt:
+        nextAttempts < maxAttempts || noticeFailed
+          ? new Date(now() + delayFor(nextAttempts, baseDelayMs, maxDelayMs)).toISOString()
+          : null,
+    });
+    if (marked) result.retried += 1;
+  }
+
+  return result;
+}
