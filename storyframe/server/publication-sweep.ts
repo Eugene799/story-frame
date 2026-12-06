@@ -27,7 +27,12 @@ export interface PublicationSweepResult {
 }
 
 /** Why the owner is being told; each names the action that can settle the row. */
-export type PublicationNoticeReason = "unresolved" | "reauth" | "connect" | "multiple";
+export type PublicationNoticeReason =
+  | "unresolved"
+  | "reauth"
+  | "connect"
+  | "channel-changed"
+  | "multiple";
 
 export interface PublicationSweepOptions {
   store: StudioStore;
@@ -68,6 +73,7 @@ function terminalReasonFor(
   if (!(error instanceof ApiError)) return null;
   if (error.code === "YOUTUBE_REAUTH_REQUIRED") return "reauth";
   if (error.code === "YOUTUBE_NOT_CONNECTED") return "connect";
+  if (error.code === "YOUTUBE_CHANNEL_CHANGED") return "channel-changed";
   if (error.code === "PUBLICATION_MULTIPLE_MATCHES") return "multiple";
   return null;
 }
@@ -75,7 +81,12 @@ function terminalReasonFor(
 function storedTerminalReason(
   value: unknown,
 ): Exclude<PublicationNoticeReason, "unresolved"> | null {
-  return value === "reauth" || value === "connect" || value === "multiple" ? value : null;
+  return value === "reauth" ||
+    value === "connect" ||
+    value === "channel-changed" ||
+    value === "multiple"
+    ? value
+    : null;
 }
 
 /** Delay before the next pass: 2, 4, 8, 16 minutes, then the cap. */

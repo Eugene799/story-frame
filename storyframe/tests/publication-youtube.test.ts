@@ -144,6 +144,7 @@ describe("YouTube publication confirmation", () => {
   async function liveApp(options: {
     records: (projectId: string) => VideoExportRecord[];
     accessToken?: (ownerId: string) => Promise<string>;
+    channel?: (ownerId: string) => Promise<{ id: string; title: string }>;
     captured: StudioPublishInput[];
     beforePublish?: () => Promise<void>;
     failures?: ApiError[];
@@ -152,11 +153,13 @@ describe("YouTube publication confirmation", () => {
     now?: () => number;
   }): Promise<{
     tokenOwnerIds: string[];
+    channelOwnerIds: string[];
     listed: string[];
     played: string[];
     reconciled: YouTubeReconcileInput[];
   }> {
     const tokenOwnerIds: string[] = [];
+    const channelOwnerIds: string[] = [];
     const listed: string[] = [];
     const played: string[] = [];
     const reconciled: YouTubeReconcileInput[] = [];
@@ -211,6 +214,12 @@ describe("YouTube publication confirmation", () => {
         tokenOwnerIds.push(ownerId);
         return options.accessToken ? options.accessToken(ownerId) : "channel-token";
       },
+      async channel(ownerId) {
+        channelOwnerIds.push(ownerId);
+        return options.channel
+          ? options.channel(ownerId)
+          : { id: "channel-1", title: "Authorized channel" };
+      },
     };
 
     await app.close();
@@ -219,7 +228,7 @@ describe("YouTube publication confirmation", () => {
       publicationDeps: publication,
       ...(options.now ? { now: options.now } : {}),
     });
-    return { tokenOwnerIds, listed, played, reconciled };
+    return { tokenOwnerIds, channelOwnerIds, listed, played, reconciled };
   }
 
   it("uploads the newest finished render with the authorized channel token", async () => {
@@ -1144,5 +1153,54 @@ describe("YouTube publication confirmation", () => {
     expect(rows.find((row) => row.id === publication.id)?.status).toBe("ambiguous");
     expect(captured).toHaveLength(1);
     expect(calls.reconciled).toHaveLength(1);
+  });
+
+  it("refuses to reconcile after the owner reconnects a different channel", async () => {
+    let clock = Date.parse("2026-12-05T12:00:00.000Z");
+    let renderRevision = 1;
+    let channelId = "channel-a";
+    const captured: StudioPublishInput[] = [];
+    const calls = await liveApp({
+      captured,
+      now: () => clock,
+      channel: async () => ({ id: channelId, title: channelId }),
+      recentUploads: async () => [],
+      reconcile: async () => ({ status: "not-found" }),
+      failures: [
+        new ApiError(502, "PUBLICATION_AMBIGUOUS", "YouTube did not confirm the upload."),
+      ],
+      records: (projectId) => [
+        render(projectId, "render-ready", renderRevision, "ready", "2026-12-01T12:00:00.000Z"),
+      ],
+    });
+
+    const project = await createProject(app);
+    renderRevision = project.version;
+    const account = await connectAccount(app);
+    const publication = await draftPublication(app, project.id, account.id);
+    expect((await confirm(app, publication)).status).toBe(502);
+
+    // The owner reconnected a different channel before the outcome was known.
+    channelId = "channel-b";
+    clock += 61_000;
+
+    const refused = await reconcile(app, publication);
+    expect(refused.status).toBe(409);
+    expect(((await refused.json()) as { error: { code: string } }).error.code).toBe(
+      "YOUTUBE_CHANNEL_CHANGED",
+    );
+
+    const listed = await apiRequest(
+      app.url,
+      `/api/studio/publications/${publication.id}/candidates`,
+    );
+    expect(listed.status).toBe(409);
+    expect(((await listed.json()) as { error: { code: string } }).error.code).toBe(
+      "YOUTUBE_CHANNEL_CHANGED",
+    );
+
+    // Neither lookup queried the new channel, so it cannot report a false miss.
+    expect(calls.reconciled).toEqual([]);
+    expect(captured).toHaveLength(1);
   });
 });

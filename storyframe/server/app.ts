@@ -1721,6 +1721,17 @@ export function createStoryframeServer(options: ServerOptions = {}): Server {
               ? {
                   videoExports,
                   accessToken: (ownerId) => youtubeOAuth.accessToken(ownerId),
+                  channel: async (ownerId) => {
+                    const status = await youtubeOAuth.status(ownerId);
+                    if (!status.channel) {
+                      throw new ApiError(
+                        409,
+                        "YOUTUBE_NOT_CONNECTED",
+                        "Connect a YouTube channel before publishing.",
+                      );
+                    }
+                    return status.channel;
+                  },
                 }
               : undefined),
           notifyPublicationUnresolved:

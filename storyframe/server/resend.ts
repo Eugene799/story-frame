@@ -136,6 +136,8 @@ const PUBLICATION_NOTICE_SUBJECTS: Record<PublicationNoticeReason, string> = {
   unresolved: "Action needed: a StoryFrame publication is unresolved",
   reauth: "Action needed: reconnect YouTube to finish a StoryFrame publication",
   connect: "Action needed: connect YouTube to finish a StoryFrame publication",
+  "channel-changed":
+    "Action needed: reconnect the YouTube channel used for a StoryFrame publication",
   multiple: "Action needed: choose the right video for a StoryFrame publication",
 };
 
@@ -154,6 +156,12 @@ function publicationNoticeText(
     return {
       summary: `No YouTube channel is connected, so StoryFrame stopped checking whether \u201c${title}\u201d reached YouTube.`,
       action: "Connect the channel from the Studio, then reconcile the publication. It stays ambiguous so a retry cannot create a duplicate.",
+    };
+  }
+  if (reason === "channel-changed") {
+    return {
+      summary: `The connected YouTube channel is not the one that received \u201c${title}\u201d, so StoryFrame stopped checking.`,
+      action: "Reconnect the channel that received this upload, then reconcile the publication. It stays ambiguous so a retry cannot create a duplicate.",
     };
   }
   if (reason === "multiple") {
