@@ -310,7 +310,7 @@ export interface Publication {
   timezone: string;
   projectVersion: number;
   renderFingerprint: string;
-  status: "draft" | "published" | "ambiguous";
+  status: "draft" | "published" | "ambiguous" | "canceled";
   providerPostId: string | null;
   providerUrl: string | null;
   confirmedAt: string | null;
@@ -328,6 +328,14 @@ export interface Publication {
    * the same released upload back to this publication.
    */
   reconcilePausedAt: string | null;
+}
+
+/** The draft metadata the project owner can correct before confirmation. */
+export interface PublicationDraftUpdate {
+  title: string;
+  visibility: Publication["visibility"];
+  scheduledAt: string;
+  timezone: string;
 }
 
 export interface PublicationCandidate {

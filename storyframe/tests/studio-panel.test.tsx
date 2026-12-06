@@ -34,6 +34,8 @@ const apiMocks = vi.hoisted(() => ({
   createApiKey: vi.fn(),
   revokeApiKey: vi.fn(),
   listPublications: vi.fn(),
+  updatePublicationDraft: vi.fn(),
+  cancelPublicationDraft: vi.fn(),
   listPublicationCandidates: vi.fn(),
   reconcilePublication: vi.fn(),
   releasePublicationVideo: vi.fn(),
@@ -121,6 +123,14 @@ const PUBLICATION: Publication = {
   reconcileNotifiedAt: null,
   reconcileTerminalReason: null,
   reconcilePausedAt: null,
+};
+
+const DRAFT: Publication = {
+  ...PUBLICATION,
+  status: "draft",
+  providerPostId: null,
+  providerUrl: null,
+  confirmedAt: null,
 };
 
 const YOUTUBE_DISCONNECTED: YouTubeConnectionStatus = {
@@ -347,6 +357,8 @@ describe("StudioPanel fake expansion", () => {
     apiMocks.listApiKeys.mockResolvedValue([KEY]);
     apiMocks.createApiKey.mockResolvedValue(CREATED_KEY);
     apiMocks.listPublications.mockResolvedValue([PUBLICATION]);
+    apiMocks.updatePublicationDraft.mockResolvedValue(DRAFT);
+    apiMocks.cancelPublicationDraft.mockResolvedValue({ ...DRAFT, status: "canceled" });
     apiMocks.getPublicationAnalytics.mockResolvedValue(ANALYTICS);
     apiMocks.getYouTubeConnectionStatus.mockResolvedValue(YOUTUBE_DISCONNECTED);
     apiMocks.startYouTubeConnection.mockResolvedValue({
@@ -561,6 +573,57 @@ describe("StudioPanel fake expansion", () => {
     fireEvent.click(screen.getByRole("button", { name: "Disconnect YouTube" }));
     await waitFor(() => expect(apiMocks.disconnectYouTubeConnection).toHaveBeenCalledWith("token"));
     expect(await screen.findByText(/YouTube channel disconnected/)).toBeTruthy();
+  });
+
+  it("lets the owner edit and cancel a draft before confirmation", async () => {
+    apiMocks.listPublications.mockResolvedValue([DRAFT]);
+    apiMocks.updatePublicationDraft.mockImplementation(
+      async (_token: string, _id: string, input: Partial<Publication>) => ({ ...DRAFT, ...input }),
+    );
+    apiMocks.cancelPublicationDraft.mockImplementation(async () => ({
+      ...DRAFT,
+      title: "Corrected draft title",
+      status: "canceled",
+    }));
+
+    render(<StudioPanel getAccessToken={async () => "token"} />);
+    await screen.findByText("The three-minute coffee ritual");
+    fireEvent.click(screen.getByRole("tab", { name: "Publishing" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Review draft" }));
+
+    fireEvent.click(screen.getByRole("button", { name: "Edit draft" }));
+    fireEvent.change(screen.getByLabelText("Draft title"), {
+      target: { value: "Corrected draft title" },
+    });
+    fireEvent.change(screen.getByLabelText("Draft visibility"), {
+      target: { value: "unlisted" },
+    });
+    fireEvent.change(screen.getByLabelText("Draft scheduled at"), {
+      target: { value: "2027-02-01T09:30:00.000Z" },
+    });
+    fireEvent.change(screen.getByLabelText("Draft timezone"), {
+      target: { value: "America/New_York" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Save draft" }));
+
+    await waitFor(() =>
+      expect(apiMocks.updatePublicationDraft).toHaveBeenCalledWith("token", DRAFT.id, {
+        title: "Corrected draft title",
+        visibility: "unlisted",
+        scheduledAt: "2027-02-01T09:30:00.000Z",
+        timezone: "America/New_York",
+      }),
+    );
+    expect(await screen.findByText(/Updated draft "Corrected draft title"/)).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: "Cancel draft" }));
+    fireEvent.click(screen.getByRole("button", { name: "Confirm cancel" }));
+    await waitFor(() =>
+      expect(apiMocks.cancelPublicationDraft).toHaveBeenCalledWith("token", DRAFT.id),
+    );
+    expect(await screen.findByText(/Canceled draft "Corrected draft title"/)).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Confirm exact fake publication" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Review draft" })).toBeNull();
   });
 
   it("reconciles an ambiguous publication and shows that it resolved", async () => {

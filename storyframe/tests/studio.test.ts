@@ -1854,6 +1854,35 @@ describe("studio fake expansion", () => {
     expect(draft.status).toBe(201);
     const publication = ((await draft.json()) as { publication: Publication }).publication;
 
+    const editorEdit = await apiRequest(
+      app.url,
+      `/api/studio/publications/${publication.id}`,
+      {
+        method: "PUT",
+        body: JSON.stringify({
+          title: "Editor correction",
+          visibility: "private",
+          scheduledAt: "2027-01-01T12:00:00.000Z",
+          timezone: "UTC",
+        }),
+      },
+      USER_B.token,
+    );
+    expect(editorEdit.status).toBe(403);
+    expect(((await editorEdit.json()) as { error: { code: string } }).error.code).toBe(
+      "PUBLICATION_OWNER_EDIT_REQUIRED",
+    );
+    const editorCancel = await apiRequest(
+      app.url,
+      `/api/studio/publications/${publication.id}`,
+      { method: "DELETE" },
+      USER_B.token,
+    );
+    expect(editorCancel.status).toBe(403);
+    expect(((await editorCancel.json()) as { error: { code: string } }).error.code).toBe(
+      "PUBLICATION_OWNER_CANCEL_REQUIRED",
+    );
+
     const membership = app.supabase.studioRecords.find(
       (record) => record.kind === "workspace_member" && record.owner_id === USER_B.id,
     );
@@ -2098,6 +2127,110 @@ describe("studio fake expansion", () => {
     const observations = ((await analytics.json()) as { analytics: { demo: boolean; definition: string }[] }).analytics;
     expect(observations).toHaveLength(3);
     expect(observations.every((item) => item.demo && item.definition.includes("not public performance evidence"))).toBe(true);
+
+    const editPublished = await apiRequest(app.url, `/api/studio/publications/${publication.id}`, {
+      method: "PUT",
+      body: JSON.stringify({
+        title: "Too late",
+        visibility: "public",
+        scheduledAt: "2027-03-01T12:00:00.000Z",
+        timezone: "UTC",
+      }),
+    });
+    expect(editPublished.status).toBe(409);
+    expect(((await editPublished.json()) as { error: { code: string } }).error.code).toBe(
+      "PUBLICATION_NOT_DRAFT",
+    );
+    const cancelPublished = await apiRequest(app.url, `/api/studio/publications/${publication.id}`, {
+      method: "DELETE",
+    });
+    expect(cancelPublished.status).toBe(409);
+    expect(((await cancelPublished.json()) as { error: { code: string } }).error.code).toBe(
+      "PUBLICATION_NOT_DRAFT",
+    );
+  });
+
+  it("lets the owner correct and cancel a publication draft before confirmation", async () => {
+    const project = await createProject(app);
+    const accountResponse = await apiRequest(app.url, "/api/studio/publishing/accounts", {
+      method: "POST",
+      body: JSON.stringify({ displayName: "Fake channel" }),
+    });
+    expect(accountResponse.status).toBe(201);
+    const account = ((await accountResponse.json()) as { account: PublishingAccount }).account;
+
+    const draftResponse = await apiRequest(app.url, "/api/studio/publications", {
+      method: "POST",
+      body: JSON.stringify({
+        projectId: project.id,
+        accountId: account.id,
+        title: "A title to correct",
+        description: "Demo only",
+        visibility: "private",
+        scheduledAt: "2027-01-01T12:00:00.000Z",
+        timezone: "UTC",
+      }),
+    });
+    expect(draftResponse.status).toBe(201);
+    const draft = ((await draftResponse.json()) as { publication: Publication }).publication;
+
+    const invalid = await apiRequest(app.url, `/api/studio/publications/${draft.id}`, {
+      method: "PUT",
+      body: JSON.stringify({
+        title: "Corrected title",
+        visibility: "friends",
+        scheduledAt: "2027-02-01T09:30:00.000Z",
+        timezone: "America/New_York",
+      }),
+    });
+    expect(invalid.status).toBe(400);
+
+    const updatedResponse = await apiRequest(app.url, `/api/studio/publications/${draft.id}`, {
+      method: "PUT",
+      body: JSON.stringify({
+        title: "Corrected title",
+        visibility: "unlisted",
+        scheduledAt: "2027-02-01T09:30:00.000Z",
+        timezone: "America/New_York",
+      }),
+    });
+    expect(updatedResponse.status).toBe(200);
+    const corrected = ((await updatedResponse.json()) as { publication: Publication }).publication;
+    expect(corrected).toMatchObject({
+      id: draft.id,
+      title: "Corrected title",
+      visibility: "unlisted",
+      scheduledAt: "2027-02-01T09:30:00.000Z",
+      timezone: "America/New_York",
+      status: "draft",
+      projectVersion: draft.projectVersion,
+      renderFingerprint: draft.renderFingerprint,
+    });
+    const listed = await apiRequest(app.url, "/api/studio/publications");
+    const listedRows = ((await listed.json()) as { publications: Publication[] }).publications;
+    expect(listedRows.find((row) => row.id === draft.id)?.title).toBe("Corrected title");
+
+    const canceledResponse = await apiRequest(app.url, `/api/studio/publications/${draft.id}`, {
+      method: "DELETE",
+    });
+    expect(canceledResponse.status).toBe(200);
+    const canceled = ((await canceledResponse.json()) as { publication: Publication }).publication;
+    expect(canceled.status).toBe("canceled");
+    const after = await apiRequest(app.url, "/api/studio/publications");
+    const afterRows = ((await after.json()) as { publications: Publication[] }).publications;
+    expect(afterRows.some((row) => row.id === draft.id)).toBe(false);
+
+    const confirm = await apiRequest(app.url, `/api/studio/publications/${draft.id}/confirm`, {
+      method: "POST",
+      body: JSON.stringify({
+        confirmed: true,
+        expectedFingerprint: draft.renderFingerprint,
+      }),
+    });
+    expect(confirm.status).toBe(409);
+    expect(((await confirm.json()) as { error: { code: string } }).error.code).toBe(
+      "PUBLICATION_CANCELED",
+    );
   });
 
   it("issues one-time API keys, enforces scopes, and sanitizes templates", async () => {
