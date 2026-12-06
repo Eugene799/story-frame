@@ -775,6 +775,20 @@ export async function createStudioTemplate(
   ).template;
 }
 
+export async function refreshStudioTemplate(
+  accessToken: string,
+  templateId: string,
+  projectId: string,
+): Promise<StudioTemplate> {
+  return (
+    await authorizedJson<{ ok: true; template: StudioTemplate }>(
+      `/api/studio/templates/${encodeURIComponent(templateId)}`,
+      accessToken,
+      { method: "PUT", body: { projectId } },
+    )
+  ).template;
+}
+
 export async function applyStudioTemplate(accessToken: string, templateId: string): Promise<ProjectRecord> {
   return (
     await authorizedJson<{ ok: true; project: ProjectRecord }>(

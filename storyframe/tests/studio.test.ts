@@ -690,6 +690,97 @@ describe("studio fake expansion", () => {
     });
   });
 
+  it("advances a template revision when it is refreshed from an edited project", async () => {
+    const project = await createProject(app);
+    const source = app.supabase.projects.find((row) => row.id === project.id)!;
+    const privateAssetId = randomUUID();
+    (source.document as ProjectDocumentV2).scenes[0].assetIds = [privateAssetId];
+    const created = await apiRequest(app.url, "/api/studio/templates", {
+      method: "POST",
+      body: JSON.stringify({ projectId: project.id, name: "Versioned opening" }),
+    });
+    expect(created.status).toBe(201);
+    const first = ((await created.json()) as {
+      template: { id: string; version: number; sceneCount: number };
+    }).template;
+    expect(first).toMatchObject({ version: 1, sceneCount: 1 });
+
+    // A row captured before versioning existed still reads as revision 1.
+    const legacyId = randomUUID();
+    const stamp = new Date().toISOString();
+    app.supabase.studioRecords.push({
+      id: legacyId,
+      owner_id: USER_A.id,
+      kind: "template",
+      record_key: legacyId,
+      data: { name: "Legacy template", projectType: "story", document: documentFor(), sceneCount: 1 },
+      version: 1,
+      created_at: stamp,
+      updated_at: stamp,
+    });
+    const listed = ((await (
+      await apiRequest(app.url, "/api/studio/templates")
+    ).json()) as { templates: { id: string; version: number }[] }).templates;
+    expect(listed.find((row) => row.id === legacyId)?.version).toBe(1);
+
+    // A second two-scene project becomes the refreshed snapshot source.
+    const twoScenes = documentFor();
+    twoScenes.scenes.push({
+      ...documentFor().scenes[0],
+      id: `scene-${randomUUID()}`,
+      heading: "Second beat",
+    });
+    const secondSource = await apiRequest(app.url, "/api/projects", {
+      method: "POST",
+      body: JSON.stringify({ projectType: "story", title: "Second source", document: twoScenes }),
+    });
+    expect(secondSource.status).toBe(201);
+    const secondProject = ((await secondSource.json()) as { project: ProjectRecord }).project;
+
+    const refreshed = await apiRequest(app.url, `/api/studio/templates/${first.id}`, {
+      method: "PUT",
+      body: JSON.stringify({ projectId: secondProject.id }),
+    });
+    expect(refreshed.status).toBe(200);
+    const second = ((await refreshed.json()) as {
+      template: { id: string; version: number; sceneCount: number };
+    }).template;
+    expect(second).toMatchObject({ id: first.id, version: 2, sceneCount: 2 });
+
+    // The stored snapshot keeps no private asset id and records the revision.
+    const stored = app.supabase.studioRecords.find((row) => row.id === first.id)!;
+    expect(JSON.stringify(stored.data)).not.toContain(privateAssetId);
+    expect((stored.data as { version: number }).version).toBe(2);
+
+    const applied = await apiRequest(app.url, `/api/studio/templates/${first.id}/apply`, { method: "POST" });
+    expect(applied.status).toBe(201);
+    const appliedProject = ((await applied.json()) as { project: ProjectRecord }).project;
+    expect(appliedProject.id).not.toBe(project.id);
+    expect(appliedProject.document.scenes).toHaveLength(2);
+    expect(appliedProject.document.scenes.every((scene) => scene.assetIds.length === 0)).toBe(true);
+    const sourceIds = new Set(secondProject.document.scenes.map((scene) => scene.id));
+    expect(appliedProject.document.scenes.some((scene) => sourceIds.has(scene.id))).toBe(false);
+  });
+
+  it("refuses to refresh a template owned by another account", async () => {
+    const project = await createProject(app);
+    const created = await apiRequest(app.url, "/api/studio/templates", {
+      method: "POST",
+      body: JSON.stringify({ projectId: project.id, name: "Owner template" }),
+    });
+    expect(created.status).toBe(201);
+    const template = ((await created.json()) as { template: { id: string } }).template;
+    const otherProject = await createProject(app, USER_B.token);
+    const attempt = await apiRequest(
+      app.url,
+      `/api/studio/templates/${template.id}`,
+      { method: "PUT", body: JSON.stringify({ projectId: otherProject.id }) },
+      USER_B.token,
+    );
+    expect(attempt.status).toBe(404);
+    expect(((await attempt.json()) as { error: { code: string } }).error.code).toBe("TEMPLATE_NOT_FOUND");
+  });
+
   it("supports feedback, replacement, saving, and project creation from an idea", async () => {
     // The deterministic fake offers two distinct sets, so the replacement (its
     // third idea call) gets a scripted fresh card that the dedupe accepts.
@@ -1623,6 +1714,17 @@ describe("studio fake expansion", () => {
     expect(((await template.json()) as { error: { code: string } }).error.code).toBe(
       "WORKSPACE_ROLE_FORBIDDEN",
     );
+
+    const refresh = await apiRequest(
+      app.url,
+      `/api/studio/templates/${randomUUID()}`,
+      { method: "PUT", body: JSON.stringify({ projectId: project.id }) },
+      USER_B.token,
+    );
+    expect(refresh.status).toBe(403);
+    expect(((await refresh.json()) as { error: { code: string } }).error.code).toBe(
+      "WORKSPACE_ROLE_FORBIDDEN",
+    );
   });
 
   it("rechecks the role before confirming a shared-project publication", async () => {
@@ -1979,8 +2081,11 @@ describe("studio fake expansion", () => {
       body: JSON.stringify({ projectId: project.id, name: "Reusable opening" }),
     });
     expect(template.status).toBe(201);
-    const templateView = ((await template.json()) as { template: { id: string; sceneCount: number } }).template;
+    const templateView = ((await template.json()) as {
+      template: { id: string; sceneCount: number; version: number };
+    }).template;
     expect(templateView.sceneCount).toBe(1);
+    expect(templateView.version).toBe(1);
 
     const applied = await apiRequest(app.url, `/api/studio/templates/${templateView.id}/apply`, { method: "POST" });
     expect(applied.status).toBe(201);

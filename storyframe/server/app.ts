@@ -3886,6 +3886,13 @@ export function createStoryframeServer(options: ServerOptions = {}): Server {
           return;
         }
       }
+      if (segments.length === 2 && method === "PUT") {
+        sendJson(response, 200, {
+          ok: true,
+          template: await service.refreshTemplate(accessForProject, segments[1], await json()),
+        });
+        return;
+      }
       if (segments[2] === "apply" && method === "POST") {
         sendJson(response, 201, { ok: true, project: await service.applyTemplate(user.id, segments[1]) });
         return;

@@ -386,5 +386,7 @@ export interface StudioTemplate {
   name: string;
   projectType: "story" | "product-ad" | "repurpose";
   sceneCount: number;
+  /** Revision of the sanitized snapshot; starts at 1 and advances on refresh. */
+  version: number;
   createdAt: string;
 }

@@ -22,6 +22,7 @@ const apiMocks = vi.hoisted(() => ({
   listBrandRecipes: vi.fn(),
   listPublishingAccounts: vi.fn(),
   listStudioTemplates: vi.fn(),
+  refreshStudioTemplate: vi.fn(),
   getSavedIdeas: vi.fn(),
   createProjectFromDiscoveryIdea: vi.fn(),
   refreshDiscovery: vi.fn(),
