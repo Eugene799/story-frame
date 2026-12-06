@@ -60,6 +60,7 @@ import {
   putDiscoveryPreferences,
   reconcilePublication,
   refreshDiscovery,
+  refreshStudioTemplate,
   releasePublicationVideo,
   replaceDiscoveryIdea,
   revokeApiKey,
@@ -1152,6 +1153,16 @@ export function StudioPanel({
       const template = await createStudioTemplate(token, selectedProjectId, templateName);
       setTemplates((current) => [template, ...current]);
       setNotice("Template saved with private asset ids removed.");
+    });
+  }
+
+  async function refreshTemplate(template: StudioTemplate) {
+    if (!selectedProjectId) return;
+    await withBusy(async () => {
+      const token = await getAccessToken();
+      const updated = await refreshStudioTemplate(token, template.id, selectedProjectId);
+      setTemplates((current) => current.map((item) => (item.id === updated.id ? updated : item)));
+      setNotice(`Refreshed "${updated.name}" to version ${updated.version}.`);
     });
   }
 
@@ -2306,11 +2317,22 @@ export function StudioPanel({
               <article key={template.id} className="source-card">
                 <strong>{template.name}</strong>
                 <p className="hint">
-                  {template.projectType} · {template.sceneCount} scene{template.sceneCount === 1 ? "" : "s"}
+                  {template.projectType} · {template.sceneCount} scene{template.sceneCount === 1 ? "" : "s"} · v
+                  {template.version}
                 </p>
-                <button type="button" className="button-secondary button-small" onClick={() => void applyTemplate(template)} disabled={busy}>
-                  Create project from template
-                </button>
+                <div className="button-row">
+                  <button type="button" className="button-secondary button-small" onClick={() => void applyTemplate(template)} disabled={busy}>
+                    Create project from template
+                  </button>
+                  <button
+                    type="button"
+                    className="button-secondary button-small"
+                    onClick={() => void refreshTemplate(template)}
+                    disabled={busy || !selectedProjectId}
+                  >
+                    Refresh from project
+                  </button>
+                </div>
               </article>
             ))}
             {templates.length === 0 && <p className="empty-state">No templates yet.</p>}

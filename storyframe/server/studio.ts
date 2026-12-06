@@ -480,6 +480,11 @@ export interface StudioService {
   getPublicJob(ownerId: string, id: string): Promise<PublicJob>;
   templates(ownerId: string): Promise<StudioTemplate[]>;
   createTemplate(accessForProject: ProjectAccessResolver, input: unknown): Promise<StudioTemplate>;
+  refreshTemplate(
+    accessForProject: ProjectAccessResolver,
+    id: string,
+    input: unknown,
+  ): Promise<StudioTemplate>;
   applyTemplate(ownerId: string, id: string): Promise<ProjectRecord>;
 }
 
@@ -3571,6 +3576,26 @@ async function recentIdeaSignatures(
     return publicJobFrom(row);
   }
 
+  /**
+   * A template captured before versioning existed has no stored revision; it is
+   * still the first snapshot, so reads default to 1 instead of failing.
+   */
+  function templateVersion(data: Record<string, unknown>): number {
+    const version = data.version;
+    return typeof version === "number" && Number.isInteger(version) && version > 0 ? version : 1;
+  }
+
+  function templateFrom(row: StudioRow): StudioTemplate {
+    return {
+      id: row.id,
+      name: String(row.data.name),
+      projectType: row.data.projectType as ProjectType,
+      sceneCount: Number(row.data.sceneCount ?? 0),
+      version: templateVersion(row.data),
+      createdAt: row.createdAt,
+    };
+  }
+
   function sanitizeDocument(document: ProjectDocumentV2): ProjectDocumentV2 {
     const copy = JSON.parse(JSON.stringify(document)) as ProjectDocumentV2;
     for (const scene of copy.scenes) {
@@ -3596,14 +3621,43 @@ async function recentIdeaSignatures(
       projectType: project.projectType,
       document,
       sceneCount: document.scenes.length,
+      version: 1,
     });
-    return {
-      id: row.id,
-      name: String(row.data.name),
-      projectType: project.projectType,
-      sceneCount: document.scenes.length,
-      createdAt: row.createdAt,
-    };
+    return templateFrom(row);
+  }
+
+  /**
+   * Re-captures a template from an editable project and advances its revision.
+   * The template row belongs to the acting account, so a collaborator can never
+   * refresh a template they cannot list.
+   */
+  async function refreshTemplate(
+    accessForProject: ProjectAccessResolver,
+    templateId: string,
+    body: unknown,
+  ): Promise<StudioTemplate> {
+    if (!isRecord(body)) throw new ApiError(400, "INVALID_TEMPLATE", "A template request must be a JSON object.");
+    const projectId = text(body.projectId, "projectId", 80);
+    const access = await accessForProject(projectId);
+    access.require("edit");
+    const existing = await input.store.get(access.actorId, "template", templateId);
+    if (!existing) throw new ApiError(404, "TEMPLATE_NOT_FOUND", "No template with that id belongs to this account.");
+    const project = await input.projects.get(access.ownerId, projectId);
+    const document = sanitizeDocument(project.document);
+    const row = await input.store.update(
+      access.actorId,
+      "template",
+      templateId,
+      {
+        ...existing.data,
+        projectType: project.projectType,
+        document,
+        sceneCount: document.scenes.length,
+        version: templateVersion(existing.data) + 1,
+      },
+      existing.version,
+    );
+    return templateFrom(row);
   }
 
   async function applyTemplate(ownerId: string, id: string): Promise<ProjectRecord> {
@@ -3730,15 +3784,9 @@ async function recentIdeaSignatures(
     createPublicJob,
     getPublicJob,
 
-    templates: async (ownerId) =>
-      (await list(ownerId, "template")).map((row) => ({
-        id: row.id,
-        name: String(row.data.name),
-        projectType: row.data.projectType as ProjectType,
-        sceneCount: Number(row.data.sceneCount ?? 0),
-        createdAt: row.createdAt,
-      })),
+    templates: async (ownerId) => (await list(ownerId, "template")).map(templateFrom),
     createTemplate,
+    refreshTemplate,
     applyTemplate,
   };
 }
