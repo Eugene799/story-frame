@@ -66,6 +66,7 @@ import type { StudioKind, StudioRow, StudioStore } from "./studio-store";
 import type { VideoExportService } from "./video-exports";
 import type { ProjectAccessContext, ProjectAccessResolver } from "./project-access";
 import type { IdeaDraft, StudioEvidenceMode, StudioProviders } from "./fake-studio";
+import type { YouTubeReconcileOutcome } from "./youtube-reconcile";
 
 const SUPPORTED_LANGUAGES = ["es", "fr", "de", "ja"] as const;
 const TEAM_ROLES: TeamRole[] = ["admin", "editor", "reviewer"];
@@ -2621,6 +2622,8 @@ async function recentIdeaSignatures(
       demo: true,
       publishClaimId: null,
       publishClaimExpiresAt: null,
+      reconcileClaimId: null,
+      reconcileClaimExpiresAt: null,
     });
     return publicationFrom(row);
   }
@@ -2855,30 +2858,95 @@ async function recentIdeaSignatures(
       );
     }
 
-    const accessToken = await input.publication.accessToken(access.ownerId);
-    if (!accessToken.trim()) {
-      throw new ApiError(409, "YOUTUBE_NOT_CONNECTED", "Connect a YouTube channel before reconciling.");
+    // Two reconciles of the same row would both list the channel and could
+    // disagree about the outcome. Claim the row with its version first, exactly
+    // like a confirmation; an expired claim is taken over because the channel
+    // lookup has no side effects.
+    const claimExpiresAt = Date.parse(String(row.data.reconcileClaimExpiresAt ?? ""));
+    if (
+      typeof row.data.reconcileClaimId === "string" &&
+      Number.isFinite(claimExpiresAt) &&
+      claimExpiresAt > now()
+    ) {
+      throw new ApiError(
+        409,
+        "PUBLICATION_RECONCILIATION_IN_PROGRESS",
+        "Another reconciliation is already checking this publication.",
+      );
     }
-    const outcome = await input.providers.reconcile({
-      accessToken,
-      title: String(row.data.title),
-      description: String(row.data.description ?? ""),
-      attemptedAt,
-    });
+    let claimed: StudioRow;
+    try {
+      claimed = await input.store.update(ownerId, "publication", row.id, {
+        ...row.data,
+        reconcileClaimId: randomUUID(),
+        reconcileClaimExpiresAt: new Date(now() + PUBLICATION_CLAIM_MS).toISOString(),
+      }, row.version);
+    } catch (error) {
+      if (error instanceof ApiError && error.code === "STUDIO_RECORD_STALE") {
+        const current = await input.store.get(ownerId, "publication", row.id);
+        if (current?.data.status === "published") {
+          return { publication: publicationFrom(current), reconciled: "published" };
+        }
+        throw new ApiError(
+          409,
+          "PUBLICATION_RECONCILIATION_IN_PROGRESS",
+          "Another reconciliation is already checking this publication.",
+        );
+      }
+      throw error;
+    }
+
+    const releaseClaim = async (): Promise<void> => {
+      await input.store.update(ownerId, "publication", row.id, {
+        ...claimed.data,
+        reconcileClaimId: null,
+        reconcileClaimExpiresAt: null,
+      }, claimed.version).catch(() => undefined);
+    };
+
+    let outcome: YouTubeReconcileOutcome;
+    try {
+      const accessToken = await input.publication.accessToken(access.ownerId);
+      if (!accessToken.trim()) {
+        throw new ApiError(409, "YOUTUBE_NOT_CONNECTED", "Connect a YouTube channel before reconciling.");
+      }
+      outcome = await input.providers.reconcile({
+        accessToken,
+        title: String(row.data.title),
+        description: String(row.data.description ?? ""),
+        attemptedAt,
+      });
+    } catch (error) {
+      // A failed lookup has no side effect, so release the claim for a retry.
+      await releaseClaim();
+      throw error;
+    }
 
     if (outcome.status === "published") {
-      const updated = await input.store.update(ownerId, "publication", row.id, {
-        ...row.data,
-        status: "published",
-        providerPostId: outcome.postId,
-        providerUrl: outcome.url,
-        confirmedAt: stamp(),
-        demo: false,
-        publishClaimId: null,
-        publishClaimExpiresAt: null,
-        publishAttemptedAt: null,
-      }, row.version);
-      return { publication: publicationFrom(updated), reconciled: "published" };
+      try {
+        const updated = await input.store.update(ownerId, "publication", row.id, {
+          ...claimed.data,
+          status: "published",
+          providerPostId: outcome.postId,
+          providerUrl: outcome.url,
+          confirmedAt: stamp(),
+          demo: false,
+          publishClaimId: null,
+          publishClaimExpiresAt: null,
+          publishAttemptedAt: null,
+          reconcileClaimId: null,
+          reconcileClaimExpiresAt: null,
+        }, claimed.version);
+        return { publication: publicationFrom(updated), reconciled: "published" };
+      } catch (error) {
+        if (error instanceof ApiError && error.code === "STUDIO_RECORD_STALE") {
+          const current = await input.store.get(ownerId, "publication", row.id);
+          if (current?.data.status === "published") {
+            return { publication: publicationFrom(current), reconciled: "published" };
+          }
+        }
+        throw error;
+      }
     }
     if (outcome.status === "not-found") {
       // A missing listing does not prove the upload failed: it may still be
@@ -2886,21 +2954,35 @@ async function recentIdeaSignatures(
       // draft would allow a retry that creates a duplicate, so it takes an
       // explicit owner confirmation for this attempt.
       if (!confirmedNotUploaded) {
+        await releaseClaim();
         throw new ApiError(
           409,
           "PUBLICATION_AMBIGUOUS",
           "No matching upload was found; the publication stays ambiguous so a retry cannot create a duplicate. The owner can reconcile again with confirmedNotUploaded: true if the upload is certain not to exist.",
         );
       }
-      const updated = await input.store.update(ownerId, "publication", row.id, {
-        ...row.data,
-        status: "draft",
-        publishClaimId: null,
-        publishClaimExpiresAt: null,
-        publishAttemptedAt: null,
-      }, row.version);
-      return { publication: publicationFrom(updated), reconciled: "not-uploaded" };
+      try {
+        const updated = await input.store.update(ownerId, "publication", row.id, {
+          ...claimed.data,
+          status: "draft",
+          publishClaimId: null,
+          publishClaimExpiresAt: null,
+          publishAttemptedAt: null,
+          reconcileClaimId: null,
+          reconcileClaimExpiresAt: null,
+        }, claimed.version);
+        return { publication: publicationFrom(updated), reconciled: "not-uploaded" };
+      } catch (error) {
+        if (error instanceof ApiError && error.code === "STUDIO_RECORD_STALE") {
+          const current = await input.store.get(ownerId, "publication", row.id);
+          if (current?.data.status === "published") {
+            return { publication: publicationFrom(current), reconciled: "published" };
+          }
+        }
+        throw error;
+      }
     }
+    await releaseClaim();
     throw new ApiError(
       409,
       "PUBLICATION_MULTIPLE_MATCHES",
