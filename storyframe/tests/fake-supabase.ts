@@ -1987,6 +1987,40 @@ export async function startFakeSupabase(
                 }
               }
             }
+            // Mirrors studio_records_publication_video_key: at most one
+            // published publication per owner may point at a video.
+            if (table === "studio_records") {
+              const nextData = body.data;
+              if (nextData && typeof nextData === "object") {
+                const candidate = nextData as Record<string, unknown>;
+                if (
+                  candidate.status === "published" &&
+                  typeof candidate.providerPostId === "string"
+                ) {
+                  for (const row of matched) {
+                    const conflict = data.some((other) => {
+                      if (other === row || other.owner_id !== row.owner_id) return false;
+                      if (other.kind !== "publication") return false;
+                      const otherData = other.data;
+                      if (!otherData || typeof otherData !== "object") return false;
+                      const value = otherData as Record<string, unknown>;
+                      return (
+                        value.status === "published" &&
+                        value.providerPostId === candidate.providerPostId
+                      );
+                    });
+                    if (conflict) {
+                      sendJson(response, 409, {
+                        code: "23505",
+                        message:
+                          'duplicate key value violates unique constraint "studio_records_publication_video_key"',
+                      });
+                      return;
+                    }
+                  }
+                }
+              }
+            }
             for (const row of matched) {
               for (const [key, value] of Object.entries(body)) {
                 if (key === "id" || key === "owner_id") continue;
