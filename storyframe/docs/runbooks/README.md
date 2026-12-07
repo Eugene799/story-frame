@@ -16,6 +16,13 @@ result, and a checked box here is not evidence that a hosted step ran.
 | Phase 22 | [Load and disaster recovery](phase-22-load-and-dr.md) | Measured staged load, a restore into an isolated target, and documented RPO/RTO. |
 | D6 | [Discovery audit](d6-discovery-audit.md) | Real provider evidence, metric/source review, and demo labels removed only where the data is live. |
 
+## Credentials
+
+[Credential rotation](credential-rotation.md) covers the Cloudflare API tokens
+and R2 access keys the app uses: where each value is stored (local `.env`,
+Render, and the connected integration), the replacement order, verification,
+and revoking the old value after a leak.
+
 ## Release
 
 [Release runbook](release.md) is the routine promotion path: push to
