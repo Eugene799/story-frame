@@ -115,6 +115,9 @@ Other commands:
 ```bash
 npm run check             # TypeScript type-check (app, server, scripts, tests)
 npm test                  # Vitest (109 files / 1,096 tests; mocked providers + fake Supabase)
+npm run setup:auth-email   # one-off: Resend DNS gate, Supabase SMTP + rate limit, then the account e2e
+npm run check:auth-email-dns # offline fixtures for the Resend DNS gate (also runs in npm test)
+npm run verify:auth-email  # read-only: hosted SMTP config, rate limit, and live Resend DNS
 npm run verify:local-gates # local fake-backed checks for Phase 17/22/D6 gates
 npm run verify:load -- --help # Phase 22 read-only load harness; --approve sends requests
 npm run verify:youtube-gate # YouTube OAuth preflight; --technical stays local, --discovery checks live migrations 41–42 and ledger reads
@@ -2834,8 +2837,8 @@ npm run e2e:account
 This check drives a real Chromium against the dev server and the configured Supabase project. It is **opt-in** and
 not part of CI because it needs a browser. Start `npm run dev` first, then provide `SUPABASE_URL`,
 `SUPABASE_SERVICE_ROLE_KEY`, and `SUPABASE_ANON_KEY` (or `SUPABASE_PUBLISHABLE_KEY`); set `SMOKE_BASE_URL` if the app
-is not on `http://127.0.0.1:3000`. Install Playwright once with `npm install --no-save playwright` and either run
-`npx playwright install chromium` or point `CHROME_BIN` at an existing Chromium build.
+is not on `http://127.0.0.1:3000/app`. Playwright is a devDependency, so `npm ci` provides the client; install the
+browser once with `npx playwright install chromium`, or point `CHROME_BIN` at an existing Chromium build.
 
 It starts with a `PREFLIGHT` line that asks Supabase which `redirect_to` it would actually use for the base origin;
 a `WARN` there means the origin is not allowlisted and emailed links would land on the project's Site URL. That is why

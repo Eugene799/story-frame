@@ -1,4 +1,5 @@
-import { loadEnvFile } from "node:process";
+import { readFileSync } from "node:fs";
+import { parseEnv } from "node:util";
 import { fileURLToPath } from "node:url";
 import {
   DEFAULT_YOUTUBE_GATE_FACTS_PATH,
@@ -9,6 +10,7 @@ import {
   formatDiscoveryGateReport,
   runDiscoveryGate,
 } from "../server/discovery-gate";
+import { buildGateEnv } from "./gate-env";
 
 /**
  * Usage:
@@ -27,12 +29,16 @@ import {
  */
 
 const envPath = fileURLToPath(new URL("../.env", import.meta.url));
+
+let fileEnv: NodeJS.ProcessEnv = {};
 try {
-  loadEnvFile(envPath);
+  fileEnv = parseEnv(readFileSync(envPath, "utf8"));
 } catch (error) {
   const code = (error as NodeJS.ErrnoException).code;
   if (code !== "ENOENT") console.warn(`[youtube-gate] Could not load ${envPath} (${code ?? "unknown error"}).`);
 }
+
+const gateEnv = buildGateEnv(fileEnv, process.env);
 
 const args = process.argv.slice(2);
 let technicalOnly = false;
@@ -79,13 +85,13 @@ for (let index = 0; index < args.length; index += 1) {
 }
 
 if (discoveryOnly) {
-  const discovery = await runDiscoveryGate({ env: process.env });
+  const discovery = await runDiscoveryGate({ env: gateEnv });
   console.log(json ? JSON.stringify(discovery, null, 2) : formatDiscoveryGateReport(discovery));
   process.exitCode = discovery.ok ? 0 : 1;
   process.exit();
 }
 
-const result = runYouTubeGate({ factsPath, technicalOnly });
+const result = runYouTubeGate({ env: gateEnv, factsPath, technicalOnly });
 if (json) {
   console.log(JSON.stringify(result, null, 2));
 } else {

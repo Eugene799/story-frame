@@ -36,6 +36,7 @@ const apiMocks = vi.hoisted(() => ({
   listPublications: vi.fn(),
   updatePublicationDraft: vi.fn(),
   cancelPublicationDraft: vi.fn(),
+  confirmPublication: vi.fn(),
   listPublicationCandidates: vi.fn(),
   reconcilePublication: vi.fn(),
   releasePublicationVideo: vi.fn(),
@@ -131,6 +132,16 @@ const DRAFT: Publication = {
   providerPostId: null,
   providerUrl: null,
   confirmedAt: null,
+};
+
+const SECOND_DRAFT: Publication = {
+  ...DRAFT,
+  id: "publication-2",
+  title: "The afternoon pour",
+  visibility: "unlisted",
+  scheduledAt: "2027-01-02T12:00:00.000Z",
+  projectVersion: 2,
+  renderFingerprint: "e".repeat(64),
 };
 
 const YOUTUBE_DISCONNECTED: YouTubeConnectionStatus = {
@@ -359,6 +370,12 @@ describe("StudioPanel fake expansion", () => {
     apiMocks.listPublications.mockResolvedValue([PUBLICATION]);
     apiMocks.updatePublicationDraft.mockResolvedValue(DRAFT);
     apiMocks.cancelPublicationDraft.mockResolvedValue({ ...DRAFT, status: "canceled" });
+    apiMocks.confirmPublication.mockResolvedValue({
+      ...DRAFT,
+      status: "published",
+      providerPostId: "fake-post-2",
+      confirmedAt: NOW,
+    });
     apiMocks.getPublicationAnalytics.mockResolvedValue(ANALYTICS);
     apiMocks.getYouTubeConnectionStatus.mockResolvedValue(YOUTUBE_DISCONNECTED);
     apiMocks.startYouTubeConnection.mockResolvedValue({
@@ -624,6 +641,68 @@ describe("StudioPanel fake expansion", () => {
     expect(await screen.findByText(/Canceled draft "Corrected draft title"/)).toBeTruthy();
     expect(screen.queryByRole("button", { name: "Confirm exact fake publication" })).toBeNull();
     expect(screen.queryByRole("button", { name: "Review draft" })).toBeNull();
+  });
+
+  it("closes the edit form when another draft is selected", async () => {
+    apiMocks.listPublications.mockResolvedValue([DRAFT, SECOND_DRAFT]);
+    apiMocks.updatePublicationDraft.mockImplementation(
+      async (_token: string, id: string, input: Partial<Publication>) => ({
+        ...(id === SECOND_DRAFT.id ? SECOND_DRAFT : DRAFT),
+        ...input,
+      }),
+    );
+
+    render(<StudioPanel getAccessToken={async () => "token"} />);
+    await screen.findByText("The three-minute coffee ritual");
+    fireEvent.click(screen.getByRole("tab", { name: "Publishing" }));
+
+    fireEvent.click((await screen.findAllByRole("button", { name: "Review draft" }))[0]);
+    fireEvent.click(screen.getByRole("button", { name: "Edit draft" }));
+    fireEvent.change(screen.getByLabelText("Draft title"), {
+      target: { value: "Edit meant for the first draft" },
+    });
+
+    fireEvent.click(screen.getAllByRole("button", { name: "Review draft" })[1]);
+    expect(screen.queryByLabelText("Draft title")).toBeNull();
+
+    fireEvent.click(screen.getByRole("button", { name: "Edit draft" }));
+    expect(screen.getByLabelText("Draft title")).toHaveValue("The afternoon pour");
+    fireEvent.click(screen.getByRole("button", { name: "Save draft" }));
+    await waitFor(() =>
+      expect(apiMocks.updatePublicationDraft).toHaveBeenCalledWith("token", SECOND_DRAFT.id, {
+        title: SECOND_DRAFT.title,
+        visibility: SECOND_DRAFT.visibility,
+        scheduledAt: SECOND_DRAFT.scheduledAt,
+        timezone: SECOND_DRAFT.timezone,
+      }),
+    );
+    expect(apiMocks.updatePublicationDraft).not.toHaveBeenCalledWith(
+      "token",
+      DRAFT.id,
+      expect.objectContaining({ title: "Edit meant for the first draft" }),
+    );
+  });
+
+  it("closes the edit form when the selected draft is confirmed", async () => {
+    apiMocks.listPublications.mockResolvedValue([DRAFT]);
+
+    render(<StudioPanel getAccessToken={async () => "token"} />);
+    await screen.findByText("The three-minute coffee ritual");
+    fireEvent.click(screen.getByRole("tab", { name: "Publishing" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Review draft" }));
+    fireEvent.click(screen.getByRole("button", { name: "Edit draft" }));
+    expect(screen.getByLabelText("Draft title")).toHaveValue(DRAFT.title);
+
+    fireEvent.click(screen.getByRole("button", { name: "Confirm exact fake publication" }));
+
+    await waitFor(() =>
+      expect(apiMocks.confirmPublication).toHaveBeenCalledWith(
+        "token",
+        DRAFT.id,
+        DRAFT.renderFingerprint,
+      ),
+    );
+    expect(screen.queryByLabelText("Draft title")).toBeNull();
   });
 
   it("reconciles an ambiguous publication and shows that it resolved", async () => {

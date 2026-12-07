@@ -360,7 +360,7 @@ export function StudioPanel({
   const [editDraftVisibility, setEditDraftVisibility] = useState<Publication["visibility"]>("private");
   const [editDraftScheduledAt, setEditDraftScheduledAt] = useState("");
   const [editDraftTimezone, setEditDraftTimezone] = useState("UTC");
-  const [cancelConfirmId, setCancelConfirmId] = useState<string | null>(null);
+  const [confirmingCancel, setConfirmingCancel] = useState(false);
   const [videoPick, setVideoPick] = useState("");
   const [analytics, setAnalytics] = useState<{
     publication: Publication;
@@ -375,6 +375,10 @@ export function StudioPanel({
     [projects, selectedProjectId],
   );
   const activeFormatPlan = formatPlans[0] ?? null;
+  const editingDraft =
+    publication && publication.id === editingPublicationId && publication.status === "draft"
+      ? publication
+      : null;
 
   const evidenceById = useMemo(
     () => new Map((discovery?.evidence ?? []).map((item) => [item.id, item])),
@@ -921,10 +925,19 @@ export function StudioPanel({
         scheduledAt,
         timezone: "UTC",
       });
-      setPublication(draft);
+      selectPublication(draft);
       setPublications((current) => [draft, ...current.filter((item) => item.id !== draft.id)]);
       setNotice("Draft created. Review the exact account, project version, metadata, visibility, and time before confirming.");
     });
+  }
+
+  /** Per-draft forms and confirmations never survive a selection change. */
+  function selectPublication(item: Publication | null) {
+    if (publication?.id !== item?.id) {
+      setEditingPublicationId(null);
+      setConfirmingCancel(false);
+    }
+    setPublication(item);
   }
 
   function beginDraftEdit(item: Publication) {
@@ -933,7 +946,7 @@ export function StudioPanel({
     setEditDraftVisibility(item.visibility);
     setEditDraftScheduledAt(item.scheduledAt);
     setEditDraftTimezone(item.timezone);
-    setCancelConfirmId(null);
+    setConfirmingCancel(false);
     setError(null);
     setNotice(null);
   }
@@ -943,10 +956,11 @@ export function StudioPanel({
   }
 
   async function saveDraftEdit() {
-    if (!editingPublicationId) return;
+    const draft = editingDraft;
+    if (!draft) return;
     await withBusy(async () => {
       const token = await getAccessToken();
-      const updated = await updatePublicationDraft(token, editingPublicationId, {
+      const updated = await updatePublicationDraft(token, draft.id, {
         title: editDraftTitle,
         visibility: editDraftVisibility,
         scheduledAt: editDraftScheduledAt,
@@ -968,7 +982,7 @@ export function StudioPanel({
       setPublications((current) => current.filter((entry) => entry.id !== canceled.id));
       setPublication((current) => (current?.id === canceled.id ? null : current));
       setEditingPublicationId((current) => (current === canceled.id ? null : current));
-      setCancelConfirmId(null);
+      setConfirmingCancel(false);
       setNotice(`Canceled draft "${canceled.title}". It cannot be confirmed.`);
     });
   }
@@ -979,12 +993,16 @@ export function StudioPanel({
       const token = await getAccessToken();
       try {
         const confirmed = await confirmPublication(token, publication.id, publication.renderFingerprint);
+        setEditingPublicationId(null);
+        setConfirmingCancel(false);
         setPublication(confirmed);
         setPublications((current) => current.map((item) => (item.id === confirmed.id ? confirmed : item)));
         setNotice("Fake publication confirmed server-side. No real account was posted to.");
       } catch (cause) {
         if (cause instanceof AiRequestError && cause.code === "PUBLICATION_AMBIGUOUS") {
           const ambiguous: Publication = { ...publication, status: "ambiguous" };
+          setEditingPublicationId(null);
+          setConfirmingCancel(false);
           setPublication(ambiguous);
           setPublications((current) =>
             current.map((item) => (item.id === ambiguous.id ? ambiguous : item)),
@@ -2154,7 +2172,7 @@ export function StudioPanel({
               Create draft
             </button>
           </div>
-          {editingPublicationId && (
+          {editingDraft && (
             <div className="studio-notice">
               <h4>Edit draft</h4>
               <label className="field">
@@ -2234,7 +2252,7 @@ export function StudioPanel({
                     >
                       Edit draft
                     </button>
-                    {cancelConfirmId === publication.id ? (
+                    {confirmingCancel ? (
                       <>
                         <button
                           type="button"
@@ -2247,7 +2265,7 @@ export function StudioPanel({
                         <button
                           type="button"
                           className="button-secondary"
-                          onClick={() => setCancelConfirmId(null)}
+                          onClick={() => setConfirmingCancel(false)}
                           disabled={busy}
                         >
                           Keep draft
@@ -2257,7 +2275,7 @@ export function StudioPanel({
                       <button
                         type="button"
                         className="button-secondary"
-                        onClick={() => setCancelConfirmId(publication.id)}
+                        onClick={() => setConfirmingCancel(true)}
                         disabled={busy}
                       >
                         Cancel draft
@@ -2300,7 +2318,7 @@ export function StudioPanel({
                     <button
                       type="button"
                       className="button-secondary button-small"
-                      onClick={() => setPublication(item)}
+                      onClick={() => selectPublication(item)}
                       disabled={busy}
                     >
                       Review draft
