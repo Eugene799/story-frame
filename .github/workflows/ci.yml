@@ -24,7 +24,23 @@ jobs:
         with:
           # The migration guard diffs the pushed commit against its base, so the
           # job needs the commit history rather than the default single commit.
+          # The secret scan below also reads the full history.
           fetch-depth: 0
+      # Scans committed history, not the untracked .env: a leaked value must be
+      # rotated even after it is deleted from the working tree.
+      - name: Secret scan (gitleaks, full history)
+        working-directory: ${{ github.workspace }}
+        env:
+          GITLEAKS_VERSION: 8.30.1
+        run: |
+          set -euo pipefail
+          base="https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}"
+          archive="gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+          curl -sSfL "$base/$archive" -o "/tmp/$archive"
+          curl -sSfL "$base/gitleaks_${GITLEAKS_VERSION}_checksums.txt" -o /tmp/gitleaks-checksums.txt
+          (cd /tmp && sha256sum -c --ignore-missing gitleaks-checksums.txt)
+          tar -xzf "/tmp/$archive" -C /tmp gitleaks
+          /tmp/gitleaks git --config .gitleaks.toml --redact --no-banner --verbose
       - uses: actions/setup-node@v4
         with:
           node-version: 26

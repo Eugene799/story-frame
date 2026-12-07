@@ -1,0 +1,19 @@
+# Default rules plus the two Cloudflare credentials this app stores in .env and
+# Render, which the generic rules do not identify reliably. Both require a
+# real-length value, so .env.example templates and the short test doubles under
+# storyframe/tests do not match.
+
+[extend]
+useDefault = true
+
+[[rules]]
+id = "cloudflare-api-token"
+description = "Cloudflare API token assigned to a setting"
+regex = '''(?i)(?:CLOUDFLARE_(?:AI_)?API_TOKEN|CF_API_TOKEN)["']?\s*[:=]\s*["']?([A-Za-z0-9_-]{30,})'''
+secretGroup = 1
+
+[[rules]]
+id = "r2-secret-access-key"
+description = "Cloudflare R2 secret access key assigned to a setting"
+regex = '''(?i)(?:R2_SECRET_ACCESS_KEY|CLOUDFLARE_SECRET_ACCESS_KEY)["']?\s*[:=]\s*["']?([A-Fa-f0-9]{64})'''
+secretGroup = 1

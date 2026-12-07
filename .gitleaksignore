@@ -1,0 +1,16 @@
+# Reviewed false positives (test doubles and one README example) in history.
+# Add a fingerprint only after confirming the value is fake; a real finding is
+# rotated, never ignored. Format: commit:path:rule:line
+3b936486005b1f7e5d069b1412668f7f6f32e1d5:storyframe/tests/discovery-gate.test.ts:gcp-api-key:8
+505a6d125ec52550cc21eaebbeb22bda0ef790f7:storyframe/tests/studio-providers.test.ts:gcp-api-key:11
+505a6d125ec52550cc21eaebbeb22bda0ef790f7:storyframe/tests/discovery-youtube.test.ts:gcp-api-key:18
+ae39cd46b7b088074e55ff1461ca46484b2c2456:storyframe/tests/webhook-delivery.test.ts:generic-api-key:29
+d471227b4b8e644054bf27f1eebd72ac7b7362f4:storyframe/tests/billing.test.ts:generic-api-key:270
+06da141362ef20ea3c726d03a65c2c83796afe1f:storyframe/tests/footage.test.ts:generic-api-key:451
+06da141362ef20ea3c726d03a65c2c83796afe1f:storyframe/tests/footage.test.ts:generic-api-key:500
+06da141362ef20ea3c726d03a65c2c83796afe1f:storyframe/tests/clip-export-routes.test.ts:generic-api-key:438
+06da141362ef20ea3c726d03a65c2c83796afe1f:storyframe/tests/clip-export-routes.test.ts:generic-api-key:757
+a6765f0e0b7e27a3897a9e73e6122b3246d8ea26:storyframe/tests/planning.test.ts:generic-api-key:715
+a6765f0e0b7e27a3897a9e73e6122b3246d8ea26:storyframe/tests/usage.test.ts:generic-api-key:436
+0c921033cff940f9e4a485df74438abf7aeb7e74:storyframe/tests/planning-panel.test.tsx:generic-api-key:743
+b7ad96670dd29d06bbeb1e74e1bfceb83d0d8bb2:storyframe/README.md:generic-api-key:419
