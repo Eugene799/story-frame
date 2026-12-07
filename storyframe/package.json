@@ -45,6 +45,7 @@
     "verify:youtube-gate": "tsx scripts/verify-youtube-gate.ts",
     "verify:auth-email": "node scripts/verify-auth-email.mjs",
     "monitor:discovery-quota": "tsx scripts/monitor-discovery-quota.ts",
+    "verify:gates": "tsx scripts/verify-gates.ts",
     "verify:local-gates": "vitest run tests/local-gates.test.ts",
     "verify:load": "tsx scripts/verify-load.ts",
     "audit:media": "tsx scripts/audit-media.ts",
