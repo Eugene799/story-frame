@@ -3,7 +3,7 @@
 // See the README section "Browser account end-to-end check".
 import { randomBytes } from "node:crypto";
 
-const baseURL = process.env.SMOKE_BASE_URL ?? "http://127.0.0.1:3000";
+const baseURL = process.env.SMOKE_BASE_URL ?? "http://127.0.0.1:3000/app";
 // The app asks Supabase to return to `window.location.origin`, which never has a
 // trailing slash, so that is the value the allowlist has to contain.
 const baseOrigin = new URL(baseURL).origin;
