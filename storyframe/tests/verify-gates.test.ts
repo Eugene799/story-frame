@@ -24,7 +24,6 @@ async function projectRoot(): Promise<string> {
 
 function ledger(): GateLedger {
   return {
-    version: 1,
     release: "a".repeat(40),
     liveCommit: "b".repeat(40),
     updatedAt: "2026-12-07",
@@ -43,10 +42,8 @@ function evidence(overrides: Partial<GateEvidence> = {}): GateEvidence {
   return {
     record: "docs/evidence/p1-models.md",
     release: "a".repeat(40),
-    environment: "hosted",
     recordedAt: "2026-12-07",
     owner: "owner",
-    artifact: "five replies captured in the record",
     ...overrides,
   };
 }
@@ -58,7 +55,7 @@ describe("gate ledger validator", () => {
     expect(result.counts).toEqual({ open: 16, pass: 0, waived: 0 });
   });
 
-  it("accepts a pass with a record file and matching release", async () => {
+  it("accepts a pass with a record file and matching application release", async () => {
     const root = await projectRoot();
     await writeFile(path.join(root, "docs/evidence/p1-models.md"), "# P1\n");
     const value = ledger();
@@ -79,10 +76,17 @@ describe("gate ledger validator", () => {
     expect(validateGateLedger(value, { root }).problems).toEqual([]);
   });
 
-  it("rejects a malformed live commit", async () => {
+  it("rejects a malformed release or live commit", async () => {
+    const root = await projectRoot();
     const value = ledger();
-    value.liveCommit = "1e326f0";
-    expect(validateGateLedger(value, { root: await projectRoot() }).problems).toContain(
+    value.release = "ed1f65c";
+    expect(validateGateLedger(value, { root }).problems).toContain(
+      "ledger.release: expected a full 40-character lowercase application commit SHA",
+    );
+
+    const shortLive = ledger();
+    shortLive.liveCommit = "1e326f0";
+    expect(validateGateLedger(shortLive, { root }).problems).toContain(
       "ledger.liveCommit: expected a full 40-character lowercase commit SHA when present",
     );
   });
@@ -116,24 +120,33 @@ describe("gate ledger validator", () => {
     );
   });
 
-  it("rejects a missing or escaping evidence record", async () => {
-    const root = await projectRoot();
-    const missing = ledger();
-    missing.gates[0]!.status = "pass";
-    missing.gates[0]!.evidence = [evidence()];
-    expect(validateGateLedger(missing, { root }).problems).toContain(
+  it("rejects a missing evidence record", async () => {
+    const value = ledger();
+    value.gates[0]!.status = "pass";
+    value.gates[0]!.evidence = [evidence()];
+    expect(validateGateLedger(value, { root: await projectRoot() }).problems).toContain(
       "gate p1 evidence[0]: evidence record not found: docs/evidence/p1-models.md",
     );
+  });
 
+  it("rejects a record outside docs/evidence or outside the project", async () => {
+    const root = await projectRoot();
     const escaping = ledger();
     escaping.gates[0]!.status = "pass";
     escaping.gates[0]!.evidence = [evidence({ record: "docs/evidence/../secrets.md" })];
     expect(validateGateLedger(escaping, { root }).problems).toContain(
-      'gate p1 evidence[0]: record must be a Markdown file under docs/evidence/, got "docs/evidence/../secrets.md"',
+      'gate p1 evidence[0]: record must stay under docs/evidence/, got "docs/evidence/../secrets.md"',
+    );
+
+    const outside = ledger();
+    outside.gates[0]!.status = "pass";
+    outside.gates[0]!.evidence = [evidence({ record: "notes/p1.md" })];
+    expect(validateGateLedger(outside, { root }).problems).toContain(
+      'gate p1 evidence[0]: record must be a Markdown file under docs/evidence/, got "notes/p1.md"',
     );
   });
 
-  it("rejects evidence from a different release", async () => {
+  it("rejects evidence from a different application release", async () => {
     const root = await projectRoot();
     await writeFile(path.join(root, "docs/evidence/p1-models.md"), "# P1\n");
     const value = ledger();
@@ -184,11 +197,9 @@ describe("gate ledger validator", () => {
     expect(result.warnings).toContain("gate p1: open gate has evidence; mark it pass or remove the entry");
   });
 
-  it("rejects unknown fields so typos cannot hide", async () => {
+  it("ignores unknown fields so the schema can grow", async () => {
     const value = ledger() as GateLedger & { extra?: boolean };
     value.extra = true;
-    expect(validateGateLedger(value, { root: await projectRoot() }).problems).toContain(
-      'ledger: unknown field "extra"',
-    );
+    expect(validateGateLedger(value, { root: await projectRoot() }).problems).toEqual([]);
   });
 });

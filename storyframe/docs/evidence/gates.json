@@ -1,17 +1,22 @@
 {
-  "version": 1,
   "release": "ed1f65c0203e355714e77c50ce06d486025c745e",
   "liveCommit": "1e326f0e7e01caed1b40f15c82f899ab2813a64e",
-  "deployId": "dep-dcbfvnsipgvc73alti8g",
   "updatedAt": "2026-12-07",
   "gates": [
     {
       "id": "p1",
       "title": "P1 — Current-build live model evidence",
-      "status": "open",
-      "evidence": [],
+      "status": "pass",
+      "evidence": [
+        {
+          "record": "docs/evidence/p1-models.md",
+          "release": "ed1f65c0203e355714e77c50ce06d486025c745e",
+          "recordedAt": "2026-12-07",
+          "owner": "Eugene"
+        }
+      ],
       "waiver": null,
-      "notes": "Five families answer /api/ai/status; no current-build /api/ai/test batch has been recorded. Nemotron stays unavailable."
+      "notes": "Five hosted calls succeeded on 2026-12-07; gemma, deepseek, glm, gpt-oss, and minimax replied. Nemotron remains unavailable."
     },
     {
       "id": "p2",

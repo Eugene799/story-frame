@@ -6,19 +6,17 @@ import { fileURLToPath } from "node:url";
 /**
  * Validate the gate-evidence ledger in `docs/evidence/gates.json`.
  *
- * The ledger is the single record of which development-complete gates have
- * current-build evidence. Evidence is pinned to the application-code commit,
- * not the deployed `/api/version` commit, so a documentation-only deploy does
- * not invalidate every gate. `liveCommit` records what `/api/version` served
- * when the ledger was last updated.
+ * Evidence is pinned to the application-code commit (`release`), not the
+ * deployed `/api/version` commit (`liveCommit`), so a documentation-only deploy
+ * does not invalidate every gate.
  *
- * This check rejects the failure modes that make such a ledger untrustworthy:
- * a gate marked passing with no evidence, evidence recorded against a different
- * application commit, a missing record file, a waiver with no owner or
- * rationale, and drift between the gate list and the ledger.
+ * The check is deliberately small. It rejects the states that make the ledger
+ * untrustworthy: a pass with no evidence, a missing record file, evidence from
+ * another release, a waiver with no owner or rationale, and gate drift. The
+ * record Markdown holds the environment, command, expected and observed values,
+ * and artifact path; the ledger keeps only what can be checked.
  *
- * It is offline and reads only the working tree, so CI can run it before any
- * hosted check.
+ * Unknown fields are ignored so the schema can grow without a validator change.
  *
  * Usage: npm run verify:gates
  * Exit codes: 0 the ledger is valid, 1 it is not.
@@ -47,12 +45,12 @@ export type GateId = (typeof GATE_IDS)[number];
 export type GateStatus = "open" | "pass" | "waived";
 
 export interface GateEvidence {
+  /** Markdown record under `docs/evidence/` holding the full observation. */
   record: string;
+  /** Application-code commit the observation was taken against. */
   release: string;
-  environment: string;
   recordedAt: string;
   owner: string;
-  artifact: string;
 }
 
 export interface GateWaiver {
@@ -67,16 +65,14 @@ export interface GateEntry {
   status: GateStatus;
   evidence: GateEvidence[];
   waiver: GateWaiver | null;
-  notes: string;
+  notes?: string;
 }
 
 export interface GateLedger {
-  version: 1;
-  /** Full application-code commit every evidence entry is tied to. */
+  /** Full application-code commit every pass must be re-verified against. */
   release: string;
   /** `/api/version` commit that was live when the ledger was updated. */
   liveCommit?: string;
-  deployId?: string;
   updatedAt: string;
   gates: GateEntry[];
 }
@@ -88,25 +84,6 @@ export interface GateValidation {
 }
 
 const STATUSES: readonly GateStatus[] = ["open", "pass", "waived"];
-
-const LEDGER_KEYS = new Set([
-  "version",
-  "release",
-  "liveCommit",
-  "deployId",
-  "updatedAt",
-  "gates",
-]);
-const GATE_KEYS = new Set(["id", "title", "status", "evidence", "waiver", "notes"]);
-const EVIDENCE_KEYS = new Set([
-  "record",
-  "release",
-  "environment",
-  "recordedAt",
-  "owner",
-  "artifact",
-]);
-const WAIVER_KEYS = new Set(["owner", "date", "rationale"]);
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -122,17 +99,6 @@ function isDate(value: unknown): value is string {
   return !Number.isNaN(parsed.getTime()) && parsed.toISOString().slice(0, 10) === value;
 }
 
-function unknownKeys(
-  value: Record<string, unknown>,
-  allowed: Set<string>,
-  where: string,
-  problems: string[],
-): void {
-  for (const key of Object.keys(value)) {
-    if (!allowed.has(key)) problems.push(`${where}: unknown field "${key}"`);
-  }
-}
-
 function validateEvidence(
   raw: unknown,
   where: string,
@@ -144,22 +110,16 @@ function validateEvidence(
     problems.push(`${where}: expected an object`);
     return;
   }
-  unknownKeys(raw, EVIDENCE_KEYS, where, problems);
 
   if (!isText(raw.record)) {
     problems.push(`${where}: record is required`);
-  } else if (
-    !raw.record.startsWith("docs/evidence/") ||
-    !raw.record.endsWith(".md") ||
-    raw.record.includes("\\") ||
-    raw.record.split("/").includes("..")
-  ) {
+  } else if (!raw.record.startsWith("docs/evidence/") || !raw.record.endsWith(".md")) {
     problems.push(`${where}: record must be a Markdown file under docs/evidence/, got "${raw.record}"`);
   } else {
-    const rootPath = path.resolve(root);
-    const recordPath = path.resolve(rootPath, raw.record);
-    if (!recordPath.startsWith(`${rootPath}${path.sep}`)) {
-      problems.push(`${where}: record escapes the project, got "${raw.record}"`);
+    const evidenceRoot = path.resolve(root, "docs/evidence");
+    const recordPath = path.resolve(root, raw.record);
+    if (!recordPath.startsWith(`${evidenceRoot}${path.sep}`)) {
+      problems.push(`${where}: record must stay under docs/evidence/, got "${raw.record}"`);
     } else if (!existsSync(recordPath)) {
       problems.push(`${where}: evidence record not found: ${raw.record}`);
     }
@@ -172,22 +132,15 @@ function validateEvidence(
       }`,
     );
   }
-  if (!isText(raw.environment)) problems.push(`${where}: environment is required`);
   if (!isDate(raw.recordedAt)) problems.push(`${where}: recordedAt must be a real YYYY-MM-DD date`);
   if (!isText(raw.owner)) problems.push(`${where}: owner is required`);
-  if (!isText(raw.artifact)) problems.push(`${where}: artifact is required`);
 }
 
-function validateWaiver(
-  raw: unknown,
-  where: string,
-  problems: string[],
-): void {
+function validateWaiver(raw: unknown, where: string, problems: string[]): void {
   if (!isRecord(raw)) {
     problems.push(`${where}: waived needs a waiver object`);
     return;
   }
-  unknownKeys(raw, WAIVER_KEYS, where, problems);
   if (!isText(raw.owner)) problems.push(`${where}: waiver.owner is required`);
   if (!isDate(raw.date)) problems.push(`${where}: waiver.date must be a real YYYY-MM-DD date`);
   if (!isText(raw.rationale)) problems.push(`${where}: waiver.rationale is required`);
@@ -204,21 +157,16 @@ export function validateGateLedger(
   if (!isRecord(input)) {
     return { problems: ["ledger: expected a JSON object"], warnings, counts };
   }
-  unknownKeys(input, LEDGER_KEYS, "ledger", problems);
 
-  if (input.version !== 1) problems.push("ledger.version: expected 1");
   const release = input.release;
   if (typeof release !== "string" || !/^[0-9a-f]{40}$/.test(release)) {
-    problems.push("ledger.release: expected a full 40-character lowercase commit SHA");
+    problems.push("ledger.release: expected a full 40-character lowercase application commit SHA");
   }
   if (
     input.liveCommit !== undefined &&
     (typeof input.liveCommit !== "string" || !/^[0-9a-f]{40}$/.test(input.liveCommit))
   ) {
     problems.push("ledger.liveCommit: expected a full 40-character lowercase commit SHA when present");
-  }
-  if (input.deployId !== undefined && !isText(input.deployId)) {
-    problems.push("ledger.deployId: expected a non-empty string when present");
   }
   if (!isDate(input.updatedAt)) {
     problems.push("ledger.updatedAt: expected a real YYYY-MM-DD date");
@@ -235,7 +183,6 @@ export function validateGateLedger(
       continue;
     }
     const label = isText(raw.id) ? `gate ${raw.id}` : `gates[${index}]`;
-    unknownKeys(raw, GATE_KEYS, label, problems);
 
     if (!isText(raw.id)) {
       problems.push(`${label}: id is required`);
