@@ -21,10 +21,17 @@
     {
       "id": "p2",
       "title": "P2 — Hosted two-account isolation and session lifecycle",
-      "status": "open",
-      "evidence": [],
+      "status": "pass",
+      "evidence": [
+        {
+          "record": "docs/evidence/p2-isolation.md",
+          "release": "ed1f65c0203e355714e77c50ce06d486025c745e",
+          "recordedAt": "2026-12-07",
+          "owner": "Eugene"
+        }
+      ],
       "waiver": null,
-      "notes": "No two-account hosted isolation run on this build."
+      "notes": "Two hosted accounts passed 74 isolation and session checks on 2026-12-07. Billing used an owner-scoped seeded subscription because the hosted provider is Stripe; no provider session was created."
     },
     {
       "id": "p3",
