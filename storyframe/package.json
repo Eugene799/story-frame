@@ -38,6 +38,8 @@
     "check:runbook": "tsx scripts/check-runbook-state.ts",
     "deploy:env": "tsx scripts/sync-deploy-env.ts",
     "e2e:account": "node scripts/e2e-account.mjs",
+    "setup:auth-email": "node scripts/setup-auth-email.mjs",
+    "check:auth-email-dns": "node scripts/check-auth-email-dns.mjs",
     "verify:sql": "tsx scripts/verify-sql.ts",
     "verify:launch": "tsx scripts/verify-launch.ts",
     "verify:youtube-gate": "tsx scripts/verify-youtube-gate.ts",
