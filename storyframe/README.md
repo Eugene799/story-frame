@@ -117,6 +117,7 @@ npm run check             # TypeScript type-check (app, server, scripts, tests)
 npm test                  # Vitest (109 files / 1,096 tests; mocked providers + fake Supabase)
 npm run setup:auth-email   # one-off: Resend DNS gate, Supabase SMTP + rate limit, then the account e2e
 npm run check:auth-email-dns # offline fixtures for the Resend DNS gate (also runs in npm test)
+npm run verify:auth-email  # read-only: hosted SMTP config, rate limit, and live Resend DNS
 npm run verify:local-gates # local fake-backed checks for Phase 17/22/D6 gates
 npm run verify:load -- --help # Phase 22 read-only load harness; --approve sends requests
 npm run verify:youtube-gate # YouTube OAuth preflight; --technical stays local, --discovery checks live migrations 41–42 and ledger reads

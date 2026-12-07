@@ -43,6 +43,7 @@
     "verify:sql": "tsx scripts/verify-sql.ts",
     "verify:launch": "tsx scripts/verify-launch.ts",
     "verify:youtube-gate": "tsx scripts/verify-youtube-gate.ts",
+    "verify:auth-email": "node scripts/verify-auth-email.mjs",
     "monitor:discovery-quota": "tsx scripts/monitor-discovery-quota.ts",
     "verify:local-gates": "vitest run tests/local-gates.test.ts",
     "verify:load": "tsx scripts/verify-load.ts",
