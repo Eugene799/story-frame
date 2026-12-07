@@ -1,0 +1,137 @@
+{
+  "version": 1,
+  "release": "ed1f65c0203e355714e77c50ce06d486025c745e",
+  "liveCommit": "1e326f0e7e01caed1b40f15c82f899ab2813a64e",
+  "deployId": "dep-dcbfvnsipgvc73alti8g",
+  "updatedAt": "2026-12-07",
+  "gates": [
+    {
+      "id": "p1",
+      "title": "P1 — Current-build live model evidence",
+      "status": "open",
+      "evidence": [],
+      "waiver": null,
+      "notes": "Five families answer /api/ai/status; no current-build /api/ai/test batch has been recorded. Nemotron stays unavailable."
+    },
+    {
+      "id": "p2",
+      "title": "P2 — Hosted two-account isolation and session lifecycle",
+      "status": "open",
+      "evidence": [],
+      "waiver": null,
+      "notes": "No two-account hosted isolation run on this build."
+    },
+    {
+      "id": "p3",
+      "title": "P3 — Hosted private R2 media",
+      "status": "open",
+      "evidence": [],
+      "waiver": null,
+      "notes": "No presigned upload, playback, or shared-reference deletion observed on this build."
+    },
+    {
+      "id": "p8-p12b",
+      "title": "P8 / P12B — Live narration and speech-to-text",
+      "status": "open",
+      "evidence": [],
+      "waiver": null,
+      "notes": "No live narration or speech-to-text job on this build."
+    },
+    {
+      "id": "p6-p7",
+      "title": "P6 / P7 — Live stock search/import and image generation",
+      "status": "open",
+      "evidence": [],
+      "waiver": null,
+      "notes": "Provider health reports working, including Leonardo, but no stock import or generated image exists for this build."
+    },
+    {
+      "id": "p9-p16d",
+      "title": "P9 / P16D — Real render, 90-second export, and both canvases",
+      "status": "open",
+      "evidence": [],
+      "waiver": null,
+      "notes": "VIDEO_MAX_SECONDS is still 60; no 90-second render, square MP4, or horizontal MP4 has been inspected."
+    },
+    {
+      "id": "p10-p11",
+      "title": "P10 / P11 — End-to-end Mode A and Mode B",
+      "status": "open",
+      "evidence": [],
+      "waiver": null,
+      "notes": "Depends on P9; no end-to-end mode export has been downloaded and inspected."
+    },
+    {
+      "id": "p14-p15",
+      "title": "P14 / P15 — Real cost trace and hosted billing",
+      "status": "open",
+      "evidence": [],
+      "waiver": null,
+      "notes": "No cost reconciliation or hosted Stripe test-mode checkout, webhook, and cancellation run."
+    },
+    {
+      "id": "p16a-p16b",
+      "title": "P16A / P16B — Large hosted restore and real invitation email",
+      "status": "open",
+      "evidence": [],
+      "waiver": null,
+      "notes": "No large hosted restore; RESEND_FROM_EMAIL is absent, so no invitation has been delivered."
+    },
+    {
+      "id": "p18",
+      "title": "P18 — Live long-form through a ready MP4",
+      "status": "open",
+      "evidence": [],
+      "waiver": null,
+      "notes": "Requires a JSON2Video plan allowing at least 120 seconds per movie; not run."
+    },
+    {
+      "id": "d1-d6",
+      "title": "D1–D5 / D6 — Live evidence path and the production discovery audit",
+      "status": "open",
+      "evidence": [],
+      "waiver": null,
+      "notes": "YOUTUBE_DISCOVERY_MODE is absent; discovery remains demo-labeled and the D6 runbook is open."
+    },
+    {
+      "id": "p20",
+      "title": "P20 — YouTube publishing and analytics on a test channel",
+      "status": "open",
+      "evidence": [],
+      "waiver": null,
+      "notes": "Publishing and analytics contracts are demo-only; no authorized channel or real metrics."
+    },
+    {
+      "id": "p21",
+      "title": "P21 — Public API job and webhook delivery",
+      "status": "open",
+      "evidence": [],
+      "waiver": null,
+      "notes": "POST /api/public/jobs still records demo:true; no signed webhook delivery or retry observed."
+    },
+    {
+      "id": "p17",
+      "title": "P17 — Hosted launch audit",
+      "status": "open",
+      "evidence": [],
+      "waiver": null,
+      "notes": "The Phase 17 runbook rows are open; live legal pages still contain 35 and 21 bracketed placeholders."
+    },
+    {
+      "id": "p22",
+      "title": "P22 — Measured load and disaster recovery",
+      "status": "open",
+      "evidence": [],
+      "waiver": null,
+      "notes": "No hosted load window, multi-instance measurement, or isolated restore."
+    },
+    {
+      "id": "scope",
+      "title": "Scope, demo labels, and deferred decisions",
+      "status": "open",
+      "evidence": [],
+      "waiver": null,
+      "notes": "The P19 translation decision and whether P20–P22 are launch scope or optional remain unrecorded."
+    }
+  ]
+}

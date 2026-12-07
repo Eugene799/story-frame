@@ -62,6 +62,9 @@ jobs:
           fi
           npm run check:migrations -- --base "$MIGRATION_BASE_REF"
       - run: npm run check
+      # Fails when a gate claims a pass without current-build evidence, or when
+      # the ledger and the gate list drift.
+      - run: npm run verify:gates
       - run: npm test
       - run: npm run build
       # Applies every migration to in-memory PostgreSQL (PGlite) and asserts RLS,
